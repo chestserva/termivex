@@ -5,6 +5,7 @@ pub mod commands;
 pub mod local;
 pub mod manager;
 pub mod nested;
+pub mod watch;
 pub mod wsl;
 
 use crate::error::{AppError, AppResult};

@@ -2,6 +2,7 @@
 
 use super::local::LocalFs;
 use super::nested::nested_program;
+use super::watch::LocalWatcher;
 use super::wsl::{linux_to_unc, unc_to_linux, wsl_cwd};
 use super::{files_err, FileEntry, FileStat, FilesContext, FilesTarget, FsBackend, ERR_UNSUPPORTED};
 use crate::error::AppResult;
@@ -55,6 +56,15 @@ pub struct FilesManager {
     wsl: Arc<LocalFs>,
     /// Distro of each WSL tab, learned by `context()` (avoids running wsl.exe per file op)
     wsl_distros: Mutex<HashMap<String, String>>,
+    /// One folder watcher per local tab with an open Files panel
+    watchers: Mutex<HashMap<String, LocalWatcher>>,
+}
+
+/// Payload of the `files-changed` event.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct FilesChangedPayload {
+    pub session_id: String,
+    pub paths: Vec<String>,
 }
 
 impl Default for FilesManager {
@@ -69,6 +79,54 @@ impl FilesManager {
             local: Arc::new(LocalFs { use_recycle_bin: true }),
             wsl: Arc::new(LocalFs { use_recycle_bin: false }),
             wsl_distros: Mutex::new(HashMap::new()),
+            watchers: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Watch a local tab's expanded folders and open files; changes are emitted as
+    /// `files-changed`. Other tab kinds poll instead, so this is a no-op for them.
+    pub fn watch(
+        &self,
+        app: &AppState,
+        handle: tauri::AppHandle,
+        session_id: &str,
+        dirs: &[String],
+        files: &[String],
+    ) -> AppResult<()> {
+        if !self.is_local(app, session_id) {
+            return Ok(());
+        }
+        let mut watchers = self
+            .watchers
+            .lock()
+            .map_err(|_| files_err("WATCH", "watcher lock poisoned"))?;
+        if !watchers.contains_key(session_id) {
+            let sid = session_id.to_string();
+            let watcher = LocalWatcher::new(move |paths| {
+                use tauri::Emitter;
+                let _ = handle.emit(
+                    "files-changed",
+                    FilesChangedPayload {
+                        session_id: sid.clone(),
+                        paths,
+                    },
+                );
+            })?;
+            watchers.insert(session_id.to_string(), watcher);
+        }
+        if let Some(watcher) = watchers.get_mut(session_id) {
+            watcher.set_paths(dirs, files)?;
+        }
+        Ok(())
+    }
+
+    /// Drop everything held for a closed terminal tab.
+    pub fn forget(&self, session_id: &str) {
+        if let Ok(mut w) = self.watchers.lock() {
+            w.remove(session_id);
+        }
+        if let Ok(mut d) = self.wsl_distros.lock() {
+            d.remove(session_id);
         }
     }
 

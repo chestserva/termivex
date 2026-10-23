@@ -216,6 +216,7 @@ async fn resize_terminal_session(
 
 #[tauri::command]
 async fn close_terminal_session(state: State<'_, AppState>, session_id: String) -> AppResult<()> {
+    state.files.forget(&session_id);
     if session_id.starts_with("pty-") {
         state.pty.close(&session_id)
     } else {
@@ -486,6 +487,7 @@ pub fn run() {
             files::commands::files_delete,
             files::commands::files_stat,
             files::commands::files_reveal,
+            files::commands::files_watch,
             connect_ssh_session,
             write_terminal_session,
             resize_terminal_session,

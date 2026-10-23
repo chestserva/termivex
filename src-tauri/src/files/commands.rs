@@ -105,6 +105,20 @@ pub async fn files_stat(
     Ok(out)
 }
 
+/// Replace the watched folders/files of a local tab (no-op for WSL/SSH, which poll).
+#[tauri::command]
+pub fn files_watch(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    target: FilesTarget,
+    dirs: Vec<String>,
+    files: Vec<String>,
+) -> AppResult<()> {
+    state
+        .files
+        .watch(&state, app, &target.session_id, &dirs, &files)
+}
+
 /// Opens Windows Explorer with the item selected (local tabs only).
 #[tauri::command]
 pub fn files_reveal(
