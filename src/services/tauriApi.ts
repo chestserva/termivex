@@ -6,6 +6,8 @@ import type {
   HostInput,
   PortForwardRule,
   PortForwardStatus,
+  ProjectInput,
+  ProjectRecord,
   SftpEntry,
   SnippetRecord,
   SshConfigHost,
@@ -52,6 +54,13 @@ export const tauriApi = {
     invoke<string>("spawn_ssh_config_host", { hostAlias, cols, rows }),
   spawnLocalShell: (shellType: string | null, cols: number, rows: number) =>
     invoke<string>("spawn_local_shell", { shellType, cols, rows }),
+  // Projects (one-click local terminal in a saved folder)
+  listProjects: () => invoke<ProjectRecord[]>("list_projects"),
+  saveProject: (input: ProjectInput) => invoke<ProjectRecord>("save_project", { input }),
+  deleteProject: (id: string) => invoke<void>("delete_project", { id }),
+  openProject: (id: string, cols: number, rows: number) =>
+    invoke<string>("open_project", { id, cols, rows }),
+
   connectSshSession: (hostId: string, cols: number, rows: number) =>
     invoke<string>("connect_ssh_session", { hostId, cols, rows }),
   writeTerminalSession: (sessionId: string, data: string) =>

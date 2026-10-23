@@ -27,6 +27,7 @@ interface TerminalWorkspaceProps {
   onTabDisconnected: (sessionId: string, reason: string) => void;
   onCloseTabById: (tabId: string) => void;
   onRetryConnectSsh?: (tab: WorkspaceTab) => void;
+  onTabCwd?: (sessionId: string, cwd: string) => void;
 }
 
 interface XtermInstance {
@@ -76,7 +77,10 @@ export const TerminalWorkspace: React.FC<TerminalWorkspaceProps> = ({
   onTabDisconnected,
   onCloseTabById,
   onRetryConnectSsh,
+  onTabCwd,
 }) => {
+  const onTabCwdRef = useRef(onTabCwd);
+  onTabCwdRef.current = onTabCwd;
   const hostContainerRef = useRef<HTMLDivElement | null>(null);
   const instancesRef = useRef<Map<string, XtermInstance>>(new Map());
   const pendingOutputRef = useRef<Map<string, string[]>>(new Map());
@@ -316,6 +320,16 @@ export const TerminalWorkspace: React.FC<TerminalWorkspaceProps> = ({
         term.loadAddon(fitAddon);
         term.loadAddon(searchAddon);
         term.open(innerEl);
+
+        // Current-folder reports (OSC 9;9;"<path>") emitted by the prompt hooks
+        // installed in pty_manager.rs. Used to prefill "Add to Project".
+        const cwdSessionId = tab.id;
+        term.parser.registerOscHandler(9, (data) => {
+          if (!data.startsWith("9;")) return false;
+          const cwd = data.slice(2).replace(/^"(.*)"$/, "$1").trim();
+          if (cwd) onTabCwdRef.current?.(cwdSessionId, cwd);
+          return true;
+        });
 
         // Flush any output or exit notice that arrived before Xterm mounted
         const queuedOutput = pendingOutputRef.current.get(tab.id);

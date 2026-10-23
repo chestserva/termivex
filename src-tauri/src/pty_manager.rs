@@ -117,6 +117,15 @@ pub fn parse_user_ssh_config() -> AppResult<Vec<SshConfigHost>> {
     Ok(results)
 }
 
+/// Wraps the user's existing PowerShell prompt so every prompt also emits
+/// `OSC 9;9;"<cwd>"` (the Windows Terminal convention). PowerShell's `cd` doesn't
+/// change the process working directory, so this is how the UI learns a tab's folder.
+/// Uses `[char]34` instead of literal quotes to survive Windows argv quoting.
+const POWERSHELL_CWD_HOOK: &str = "$global:__terminuxPrompt=$function:prompt;function global:prompt{[Console]::Write([char]27+']9;9;'+[char]34+$PWD.ProviderPath+[char]34+[char]7);& $global:__terminuxPrompt}";
+
+/// Same OSC 9;9 report for cmd.exe via its PROMPT variable (`$e` = ESC, `$P` = cwd).
+const CMD_PROMPT_WITH_CWD: &str = "$e]9;9;$P$e\\$P$G";
+
 struct PtySessionHandle {
     master: Box<dyn MasterPty + Send>,
     writer: Box<dyn Write + Send>,
@@ -139,9 +148,20 @@ impl PtyManager {
         &self,
         app: AppHandle,
         shell_type: Option<String>,
+        cwd: Option<String>,
         cols: u16,
         rows: u16,
     ) -> AppResult<String> {
+        let requested_cwd = cwd
+            .map(|c| c.trim().to_string())
+            .filter(|c| !c.is_empty());
+        let is_wsl = shell_type.as_deref() == Some("wsl");
+        if let Some(dir) = &requested_cwd {
+            if !is_wsl && !std::path::Path::new(dir).is_dir() {
+                return Err(AppError::Pty(format!("Folder not found: {dir}")));
+            }
+        }
+
         let pty_system = native_pty_system();
         let pair = pty_system
             .openpty(PtySize {
@@ -166,8 +186,32 @@ impl PtyManager {
         };
 
         let mut cmd = CommandBuilder::new(program);
-        if let Ok(home) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
-            cmd.cwd(home);
+        match program {
+            "powershell.exe" => {
+                cmd.args(["-NoExit", "-Command", POWERSHELL_CWD_HOOK]);
+            }
+            "cmd.exe" => {
+                cmd.env("PROMPT", CMD_PROMPT_WITH_CWD);
+            }
+            "wsl.exe" => {
+                // WSL resolves Linux paths (~/x, /mnt/d/x) itself
+                if let Some(dir) = &requested_cwd {
+                    cmd.args(["--cd", dir.as_str()]);
+                }
+            }
+            _ => {}
+        }
+
+        let home = std::env::var("USERPROFILE")
+            .or_else(|_| std::env::var("HOME"))
+            .ok();
+        let start_dir = if is_wsl {
+            home
+        } else {
+            requested_cwd.or(home)
+        };
+        if let Some(dir) = start_dir {
+            cmd.cwd(dir);
         }
 
         let mut child = pair

@@ -13,6 +13,9 @@ import {
   Square,
   Copy,
   Server,
+  MoreHorizontal,
+  FolderPlus,
+  Pencil,
 } from "lucide-react";
 import type { WorkspaceTab } from "../types/models";
 import { tauriApi } from "../services/tauriApi";
@@ -26,6 +29,7 @@ interface TopTabBarProps {
   onSelectTab: (tabId: string) => void;
   onCloseTab: (tabId: string, e: React.MouseEvent) => void;
   onRenameTab: (tabId: string, customTitle: string) => void;
+  onAddTabToProject: (tab: WorkspaceTab) => void;
   onNewLocalTerminal: () => void;
   onToggleSidebar: () => void;
 }
@@ -39,9 +43,13 @@ export const TopTabBar: React.FC<TopTabBarProps> = ({
   onSelectTab,
   onCloseTab,
   onRenameTab,
+  onAddTabToProject,
   onNewLocalTerminal,
   onToggleSidebar,
 }) => {
+  // "⋯" tab menu, positioned from the clicked button so it can't be clipped by the tab strip
+  const [tabMenu, setTabMenu] = useState<{ tabId: string; x: number; y: number } | null>(null);
+  const menuTab = tabMenu ? tabs.find((t) => t.id === tabMenu.tabId) : undefined;
   const [isMaximized, setIsMaximized] = useState(false);
   const [vaultDropdownOpen, setVaultDropdownOpen] = useState(false);
   const dragOriginRef = React.useRef<{ x: number; y: number } | null>(null);
@@ -315,6 +323,28 @@ export const TopTabBar: React.FC<TopTabBarProps> = ({
               {tab.kind === "local" && (
                 <Terminal className="w-3.5 h-3.5 shrink-0 opacity-80" />
               )}
+              {!isRenaming && (
+                <button
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    const rect = e.currentTarget.getBoundingClientRect();
+                    setTabMenu((curr) =>
+                      curr?.tabId === tab.id
+                        ? null
+                        : { tabId: tab.id, x: rect.left, y: rect.bottom + 6 }
+                    );
+                  }}
+                  onDoubleClick={(e) => e.stopPropagation()}
+                  className={`order-last ml-auto p-0.5 rounded hover:bg-raised-2 text-current transition cursor-pointer shrink-0 ${
+                    isSelected || tabMenu?.tabId === tab.id
+                      ? "opacity-80 hover:opacity-100"
+                      : "opacity-0 group-hover:opacity-80"
+                  }`}
+                  title="Tab menu"
+                >
+                  <MoreHorizontal className="w-3.5 h-3.5" />
+                </button>
+              )}
               {isRenaming ? (
                 <input
                   autoFocus
@@ -341,6 +371,62 @@ export const TopTabBar: React.FC<TopTabBarProps> = ({
             </div>
           );
         })}
+
+        {tabMenu && menuTab && (
+          <>
+            <div
+              data-no-drag
+              onClick={() => setTabMenu(null)}
+              onContextMenu={(e) => {
+                e.preventDefault();
+                setTabMenu(null);
+              }}
+              className="fixed inset-0 z-40"
+            />
+            <div
+              data-no-drag
+              style={{ left: tabMenu.x, top: tabMenu.y }}
+              className="fixed z-50 w-52 rounded-xl bg-canvas border border-line shadow-2xl p-1.5 text-xs"
+            >
+              {menuTab.kind === "local" && (
+                <button
+                  onClick={() => {
+                    setTabMenu(null);
+                    onAddTabToProject(menuTab);
+                  }}
+                  className="w-full px-2.5 py-2 rounded-lg flex items-center gap-2.5 text-soft hover:text-fg hover:bg-surface transition cursor-pointer"
+                >
+                  <FolderPlus className="w-3.5 h-3.5 text-accent-soft" />
+                  Add to Project
+                </button>
+              )}
+              <button
+                onClick={() => {
+                  setTabMenu(null);
+                  startRename(menuTab);
+                }}
+                className="w-full px-2.5 py-2 rounded-lg flex items-center gap-2.5 text-soft hover:text-fg hover:bg-surface transition cursor-pointer"
+              >
+                <Pencil className="w-3.5 h-3.5 text-muted" />
+                Rename tab
+                <span className="ml-auto text-[10px] text-faint">
+                  Double-click
+                </span>
+              </button>
+              <div className="h-px bg-line-subtle my-1 mx-1" />
+              <button
+                onClick={(e) => {
+                  setTabMenu(null);
+                  onCloseTab(menuTab.id, e);
+                }}
+                className="w-full px-2.5 py-2 rounded-lg flex items-center gap-2.5 text-soft hover:text-danger-soft hover:bg-danger/15 transition cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" />
+                Close tab
+              </button>
+            </div>
+          </>
+        )}
 
         {/* Quick "+" New Terminal Tab Button */}
         <button

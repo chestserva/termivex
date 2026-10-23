@@ -103,6 +103,24 @@ pub struct SnippetRecord {
     pub created_at: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProjectRecord {
+    pub id: String,
+    pub name: String,
+    pub path: String,
+    pub shell: String, // "powershell" | "cmd" | "wsl"
+    pub created_at: String,
+    pub last_opened_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProjectInput {
+    pub id: Option<String>,
+    pub name: String,
+    pub path: String,
+    pub shell: String,
+}
+
 pub struct VaultDb {
     conn: Mutex<Connection>,
     crypto: VaultCrypto,
@@ -188,6 +206,15 @@ impl VaultDb {
                 command TEXT NOT NULL,
                 category TEXT NOT NULL DEFAULT 'General',
                 created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS projects (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                path TEXT NOT NULL,
+                shell TEXT NOT NULL DEFAULT 'powershell',
+                created_at TEXT NOT NULL,
+                last_opened_at TEXT
             );
             ",
         )?;
@@ -756,5 +783,168 @@ impl VaultDb {
             .map_err(|_| AppError::Crypto("Database mutex poisoned".into()))?;
         conn.execute("DELETE FROM snippets WHERE id = ?1", params![id])?;
         Ok(())
+    }
+
+    // --- PROJECTS (local terminal shortcuts) ---
+    pub fn list_projects(&self) -> AppResult<Vec<ProjectRecord>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::Crypto("Database mutex poisoned".into()))?;
+        let mut stmt = conn.prepare(
+            "SELECT id, name, path, shell, created_at, last_opened_at FROM projects ORDER BY name COLLATE NOCASE ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(ProjectRecord {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                path: row.get(2)?,
+                shell: row.get(3)?,
+                created_at: row.get(4)?,
+                last_opened_at: row.get(5)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_project(&self, id: &str) -> AppResult<ProjectRecord> {
+        self.list_projects()?
+            .into_iter()
+            .find(|p| p.id == id)
+            .ok_or_else(|| AppError::NotFound(format!("Project {id} not found")))
+    }
+
+    pub fn save_project(&self, input: ProjectInput) -> AppResult<ProjectRecord> {
+        let name = input.name.trim();
+        let path = input.path.trim();
+        if name.is_empty() {
+            return Err(AppError::InvalidInput("Project name cannot be empty".into()));
+        }
+        if path.is_empty() {
+            return Err(AppError::InvalidInput("Project folder cannot be empty".into()));
+        }
+        let shell = match input.shell.as_str() {
+            "powershell" | "cmd" | "wsl" => input.shell.as_str(),
+            other => {
+                return Err(AppError::InvalidInput(format!("Unsupported shell: {other}")))
+            }
+        };
+        // WSL paths (~/x, /mnt/d/x) live inside Linux, so only Windows shells are checked on disk.
+        if shell != "wsl" && !std::path::Path::new(path).is_dir() {
+            return Err(AppError::InvalidInput(format!("Folder not found: {path}")));
+        }
+
+        let id = input.id.unwrap_or_else(|| Uuid::new_v4().to_string());
+        let now = Utc::now().to_rfc3339();
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::Crypto("Database mutex poisoned".into()))?;
+        conn.execute(
+            "INSERT INTO projects (id, name, path, shell, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(id) DO UPDATE SET
+                name = excluded.name,
+                path = excluded.path,
+                shell = excluded.shell",
+            params![&id, name, path, shell, &now],
+        )?;
+        drop(conn);
+        self.get_project(&id)
+    }
+
+    pub fn touch_project_opened(&self, id: &str) -> AppResult<()> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::Crypto("Database mutex poisoned".into()))?;
+        conn.execute(
+            "UPDATE projects SET last_opened_at = ?1 WHERE id = ?2",
+            params![Utc::now().to_rfc3339(), id],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_project(&self, id: &str) -> AppResult<()> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::Crypto("Database mutex poisoned".into()))?;
+        conn.execute("DELETE FROM projects WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_db() -> (VaultDb, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("terminux-test-{}", Uuid::new_v4()));
+        let db = VaultDb::open(dir.join("vault.sqlite3")).expect("open db");
+        (db, dir)
+    }
+
+    #[test]
+    fn test_project_save_list_update_delete() {
+        let (db, dir) = temp_db();
+        let folder = dir.to_string_lossy().to_string();
+
+        let saved = db
+            .save_project(ProjectInput {
+                id: None,
+                name: "  terminux-dev ".into(),
+                path: folder.clone(),
+                shell: "powershell".into(),
+            })
+            .expect("save");
+        assert_eq!(saved.name, "terminux-dev");
+        assert_eq!(db.list_projects().unwrap().len(), 1);
+
+        let renamed = db
+            .save_project(ProjectInput {
+                id: Some(saved.id.clone()),
+                name: "renamed".into(),
+                path: folder,
+                shell: "cmd".into(),
+            })
+            .expect("update");
+        assert_eq!(renamed.name, "renamed");
+        assert_eq!(renamed.shell, "cmd");
+        assert_eq!(renamed.created_at, saved.created_at);
+
+        db.touch_project_opened(&saved.id).unwrap();
+        assert!(db.get_project(&saved.id).unwrap().last_opened_at.is_some());
+
+        db.delete_project(&saved.id).unwrap();
+        assert!(db.list_projects().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn test_project_rejects_missing_windows_folder_but_allows_wsl_paths() {
+        let (db, dir) = temp_db();
+        let missing = dir.join("does-not-exist").to_string_lossy().to_string();
+
+        let err = db.save_project(ProjectInput {
+            id: None,
+            name: "x".into(),
+            path: missing,
+            shell: "powershell".into(),
+        });
+        assert!(err.is_err());
+
+        let wsl = db.save_project(ProjectInput {
+            id: None,
+            name: "homelab".into(),
+            path: "~/homelab".into(),
+            shell: "wsl".into(),
+        });
+        assert!(wsl.is_ok());
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { Fingerprint, Clock, ShieldCheck, Server } from "lucide-react";
 import { Sidebar, type NavSection } from "./components/Sidebar";
 import { TopTabBar } from "./components/TopTabBar";
@@ -8,13 +8,18 @@ import { SftpDualPane } from "./components/SftpDualPane";
 import { KeychainView } from "./components/KeychainView";
 import { PortForwardView } from "./components/PortForwardView";
 import { SnippetsView } from "./components/SnippetsView";
+import { ProjectsView, SHELL_LABELS } from "./components/ProjectsView";
+import { ProjectDialog } from "./components/ProjectDialog";
 import { tauriApi } from "./services/tauriApi";
 import type {
   HostConfig,
   HostGroup,
   HostInput,
+  LocalShell,
   PortForwardRule,
   PortForwardStatus,
+  ProjectInput,
+  ProjectRecord,
   SnippetRecord,
   SshConfigHost,
   SshKeyRecord,
@@ -42,11 +47,19 @@ export const App: React.FC = () => {
     []
   );
   const [snippets, setSnippets] = useState<SnippetRecord[]>([]);
+  const [projects, setProjects] = useState<ProjectRecord[]>([]);
+  const [projectDialog, setProjectDialog] = useState<{
+    title: string;
+    initial: ProjectInput;
+  } | null>(null);
+  // Latest folder reported by each local tab's prompt (OSC 9;9). A ref, not state:
+  // it changes on every prompt and only matters when "Add to Project" opens.
+  const tabCwdRef = useRef<Map<string, string>>(new Map());
   const [bannerError, setBannerError] = useState<string | null>(null);
 
   const refreshVault = useCallback(async () => {
     try {
-      const [g, h, cfgH, k, pf, st, sn] = await Promise.all([
+      const [g, h, cfgH, k, pf, st, sn, pr] = await Promise.all([
         tauriApi.listGroups(),
         tauriApi.listHosts(),
         tauriApi.listSshConfigHosts().catch(() => []),
@@ -54,6 +67,7 @@ export const App: React.FC = () => {
         tauriApi.listPortForwards(),
         tauriApi.listPortForwardStatuses(),
         tauriApi.listSnippets(),
+        tauriApi.listProjects(),
       ]);
       setGroups(g);
       setHosts(h);
@@ -62,6 +76,7 @@ export const App: React.FC = () => {
       setPortForwards(pf);
       setForwardStatuses(st);
       setSnippets(sn);
+      setProjects(pr);
     } catch (err) {
       setBannerError(`Failed to load Vault: ${String(err)}`);
     }
@@ -118,9 +133,7 @@ export const App: React.FC = () => {
   }, [refreshVault]);
 
   // --- Terminal & Session Launchers ---
-  const handleQuickLocalShell = async (
-    shell: "powershell" | "cmd" | "wsl" = "powershell"
-  ) => {
+  const handleQuickLocalShell = async (shell: LocalShell = "powershell") => {
     setBannerError(null);
     try {
       const sessionId = await tauriApi.spawnLocalShell(shell, 110, 32);
@@ -134,6 +147,7 @@ export const App: React.FC = () => {
         title: labelMap[shell],
         subtitle: "Local ConPTY",
         kind: "local",
+        shellType: shell,
         connected: true,
         status: "connected",
       };
@@ -143,6 +157,73 @@ export const App: React.FC = () => {
       setBannerError(`Failed to spawn Local Shell (${shell}): ${String(err)}`);
     }
   };
+
+  // --- Projects: one-click local terminal already inside the project folder ---
+  const handleOpenProject = async (project: ProjectRecord) => {
+    setBannerError(null);
+    try {
+      const sessionId = await tauriApi.openProject(project.id, 110, 32);
+      const newTab: WorkspaceTab = {
+        id: sessionId,
+        title: project.name,
+        subtitle: `${SHELL_LABELS[project.shell]} • ${project.path}`,
+        kind: "local",
+        shellType: project.shell,
+        connected: true,
+        status: "connected",
+      };
+      setTabs((prev) => [...prev, newTab]);
+      setActiveTabId(sessionId);
+    } catch (err) {
+      setBannerError(`Failed to open project "${project.name}": ${String(err)}`);
+    }
+  };
+
+  const handleAddTabToProject = (tab: WorkspaceTab) => {
+    setProjectDialog({
+      title: "Add to Project",
+      initial: {
+        id: null,
+        name: tab.customTitle ?? tab.title,
+        path: tabCwdRef.current.get(tab.id) ?? "",
+        shell: tab.shellType ?? "powershell",
+      },
+    });
+  };
+
+  const handleNewProject = () => {
+    setProjectDialog({
+      title: "New Project",
+      initial: { id: null, name: "", path: "", shell: "powershell" },
+    });
+  };
+
+  const handleEditProject = (project: ProjectRecord) => {
+    setProjectDialog({
+      title: "Edit Project",
+      initial: {
+        id: project.id,
+        name: project.name,
+        path: project.path,
+        shell: project.shell,
+      },
+    });
+  };
+
+  const handleSubmitProject = async (input: ProjectInput) => {
+    await tauriApi.saveProject(input); // throws -> ProjectDialog shows the error
+    setProjectDialog(null);
+    setProjects(await tauriApi.listProjects());
+  };
+
+  const handleDeleteProject = async (id: string) => {
+    await tauriApi.deleteProject(id);
+    setProjects(await tauriApi.listProjects());
+  };
+
+  const handleTabCwd = useCallback((sessionId: string, cwd: string) => {
+    tabCwdRef.current.set(sessionId, cwd);
+  }, []);
 
   const handleConnectSshConfig = async (cfg: SshConfigHost) => {
     setBannerError(null);
@@ -367,6 +448,7 @@ export const App: React.FC = () => {
     if (!tabId.startsWith("connecting-")) {
       await tauriApi.closeTerminalSession(tabId).catch(() => {});
     }
+    tabCwdRef.current.delete(tabId);
     setTabs((prev) => {
       const remaining = prev.filter((t) => t.id !== tabId);
       if (activeTabId === tabId) {
@@ -548,6 +630,15 @@ export const App: React.FC = () => {
         </div>
       )}
 
+      {projectDialog && (
+        <ProjectDialog
+          title={projectDialog.title}
+          initial={projectDialog.initial}
+          onSubmit={handleSubmitProject}
+          onClose={() => setProjectDialog(null)}
+        />
+      )}
+
       {/* 1. Unified Full-Width Frameless Titlebar + Tab Bar */}
       <TopTabBar
         tabs={tabs}
@@ -566,6 +657,7 @@ export const App: React.FC = () => {
         onSelectTab={(tabId) => setActiveTabId(tabId)}
         onCloseTab={handleCloseTab}
         onRenameTab={handleRenameTab}
+        onAddTabToProject={handleAddTabToProject}
         onNewLocalTerminal={() => handleQuickLocalShell("powershell")}
         onToggleSidebar={() => setSidebarCollapsed((c) => !c)}
       />
@@ -603,6 +695,7 @@ export const App: React.FC = () => {
             onTabDisconnected={handleTabDisconnected}
             onCloseTabById={closeTabById}
             onRetryConnectSsh={handleRetryConnectSsh}
+            onTabCwd={handleTabCwd}
           />
 
           {/* Persistent SFTP Dual-Pane Workspace (stays connected when switching tabs) */}
@@ -660,6 +753,16 @@ export const App: React.FC = () => {
                   onDeleteHost={handleDeleteHost}
                   onSaveGroup={handleSaveGroup}
                   onDeleteGroup={handleDeleteGroup}
+                />
+              )}
+
+              {activeSection === "projects" && (
+                <ProjectsView
+                  projects={projects}
+                  onOpenProject={handleOpenProject}
+                  onNewProject={handleNewProject}
+                  onEditProject={handleEditProject}
+                  onDeleteProject={handleDeleteProject}
                 />
               )}
 

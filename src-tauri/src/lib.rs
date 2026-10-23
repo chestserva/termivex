@@ -8,8 +8,8 @@ pub mod sftp_manager;
 pub mod ssh_manager;
 
 use db::{
-    HostConfig, HostGroup, HostInput, PortForwardInput, PortForwardRule, SnippetRecord,
-    SshKeyRecord, VaultDb,
+    HostConfig, HostGroup, HostInput, PortForwardInput, PortForwardRule, ProjectInput,
+    ProjectRecord, SnippetRecord, SshKeyRecord, VaultDb,
 };
 use error::AppResult;
 use forward_manager::{ForwardManager, PortForwardStatus};
@@ -131,7 +131,40 @@ fn spawn_local_shell(
     cols: u16,
     rows: u16,
 ) -> AppResult<String> {
-    state.pty.spawn_local_shell(app, shell_type, cols, rows)
+    state.pty.spawn_local_shell(app, shell_type, None, cols, rows)
+}
+
+// --- PROJECTS (one-click local terminal in a saved folder) ---
+#[tauri::command]
+fn list_projects(state: State<'_, AppState>) -> AppResult<Vec<ProjectRecord>> {
+    state.db.list_projects()
+}
+
+#[tauri::command]
+fn save_project(state: State<'_, AppState>, input: ProjectInput) -> AppResult<ProjectRecord> {
+    state.db.save_project(input)
+}
+
+#[tauri::command]
+fn delete_project(state: State<'_, AppState>, id: String) -> AppResult<()> {
+    state.db.delete_project(&id)
+}
+
+#[tauri::command]
+fn open_project(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+    cols: u16,
+    rows: u16,
+) -> AppResult<String> {
+    let project = state.db.get_project(&id)?;
+    let session_id =
+        state
+            .pty
+            .spawn_local_shell(app, Some(project.shell), Some(project.path), cols, rows)?;
+    let _ = state.db.touch_project_opened(&id);
+    Ok(session_id)
 }
 
 #[tauri::command]
@@ -434,6 +467,10 @@ pub fn run() {
             list_ssh_config_hosts,
             spawn_ssh_config_host,
             spawn_local_shell,
+            list_projects,
+            save_project,
+            delete_project,
+            open_project,
             connect_ssh_session,
             write_terminal_session,
             resize_terminal_session,

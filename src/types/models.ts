@@ -76,6 +76,24 @@ export interface SnippetRecord {
   created_at: string;
 }
 
+export type LocalShell = "powershell" | "cmd" | "wsl";
+
+export interface ProjectRecord {
+  id: string;
+  name: string;
+  path: string;
+  shell: LocalShell;
+  created_at: string;
+  last_opened_at?: string | null;
+}
+
+export interface ProjectInput {
+  id?: string | null;
+  name: string;
+  path: string;
+  shell: LocalShell;
+}
+
 export interface SftpEntry {
   name: string;
   path: string;
@@ -102,6 +120,7 @@ export interface WorkspaceTab {
   customTitle?: string; // user-chosen name (double-click tab to rename); title stays the original
   subtitle?: string;
   kind: "ssh" | "local" | "sftp";
+  shellType?: LocalShell; // local tabs only
   hostId?: string;
   address?: string;
   port?: number;

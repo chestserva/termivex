@@ -6,10 +6,12 @@ import {
   Braces,
   Fingerprint,
   Clock,
+  FolderOpen,
 } from "lucide-react";
 
 export type NavSection =
   | "hosts"
+  | "projects"
   | "sftp"
   | "keychain"
   | "port-forwarding"
@@ -44,6 +46,11 @@ export const Sidebar: React.FC<SidebarProps> = ({
       id: "hosts",
       label: "Hosts",
       icon: <Server className="w-4 h-4" />,
+    },
+    {
+      id: "projects",
+      label: "Projects",
+      icon: <FolderOpen className="w-4 h-4" />,
     },
     {
       id: "keychain",
