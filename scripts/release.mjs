@@ -38,7 +38,10 @@ function step(msg) {
 }
 
 function run(cmd, args, opts = {}) {
-  const res = spawnSync(cmd, args, { cwd: root, stdio: "inherit", shell: process.platform === "win32", ...opts });
+  // Only npm needs a shell on Windows (npm.cmd). A shell joins args unquoted, which
+  // would split `git commit -m "Release vX"` into pathspecs — so never use it for others.
+  const shell = process.platform === "win32" && cmd === "npm";
+  const res = spawnSync(cmd, args, { cwd: root, stdio: "inherit", shell, ...opts });
   return res.status === 0;
 }
 
@@ -182,7 +185,7 @@ const rcloneEnv = {
   RCLONE_CONFIG_R2_NO_CHECK_BUCKET: "true",
 };
 const upload = (src, dest, extra = []) =>
-  run("rclone", ["copyto", src, `r2:${bucket}/${dest}`, ...extra], { env: rcloneEnv, shell: false });
+  run("rclone", ["copyto", src, `r2:${bucket}/${dest}`, ...extra], { env: rcloneEnv });
 
 step(`Uploading ${tag} to R2`);
 if (!upload(installerPath, `${tag}/${installerName}`) || !upload(sigPath, `${tag}/${installerName}.sig`)) {
