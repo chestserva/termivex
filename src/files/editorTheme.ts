@@ -26,16 +26,21 @@ const chrome = EditorView.theme(
     },
     ".cm-content": { caretColor: "var(--color-accent)" },
     ".cm-cursor, .cm-dropCursor": { borderLeftColor: "var(--color-accent)", borderLeftWidth: "2px" },
-    "&.cm-focused .cm-selectionBackground, .cm-selectionBackground, ::selection": {
-      backgroundColor: "color-mix(in srgb, var(--color-accent) 30%, transparent)",
-    },
+    // Must match the base theme's selector specificity, or its near-black "#233" wins and
+    // a selection is practically invisible on the warm background.
+    "&.cm-focused > .cm-scroller > .cm-selectionLayer .cm-selectionBackground, .cm-selectionLayer .cm-selectionBackground, .cm-content ::selection":
+      {
+        background: "color-mix(in srgb, var(--color-accent) 38%, var(--color-canvas))",
+      },
     ".cm-gutters": {
       backgroundColor: "var(--color-chrome)",
       color: "var(--color-faint)",
       border: "none",
       borderRight: "1px solid var(--color-line-subtle)",
     },
-    ".cm-activeLine": { backgroundColor: "color-mix(in srgb, var(--color-raised) 45%, transparent)" },
+    // Lines sit above the selection layer: keep the active line faint so a selection
+    // on the cursor's line still shows through.
+    ".cm-activeLine": { backgroundColor: "color-mix(in srgb, var(--color-raised) 22%, transparent)" },
     ".cm-activeLineGutter": { backgroundColor: "var(--color-surface)", color: "var(--color-soft)" },
     ".cm-matchingBracket": {
       backgroundColor: "color-mix(in srgb, var(--color-accent) 22%, transparent)",
