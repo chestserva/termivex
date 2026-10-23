@@ -198,10 +198,15 @@ export const TerminalWorkspace: React.FC<TerminalWorkspaceProps> = ({
     activeTerminalTab?.status === "error";
 
   // --- Files panel (one per tab, kept mounted so open files survive tab switches) ---
+  // Keyed by the tab's stable filesKey (its id changes when a dropped SSH tab reconnects).
+  // A panel stays mounted once opened — closing it only hides it — so open editors and
+  // their unsaved drafts are never thrown away by the Files button.
   const [filesOpen, setFilesOpen] = useState<Record<string, boolean>>({});
+  const [filesMounted, setFilesMounted] = useState<Record<string, boolean>>({});
+  const activeFilesKey = activeTerminalTab ? activeTerminalTab.filesKey ?? activeTerminalTab.id : null;
   const [filesWidth, setFilesWidth] = useState<number>(readStoredWidth);
   const filesRowRef = useRef<HTMLDivElement | null>(null);
-  const activeFilesOpen = Boolean(activeTabId && filesOpen[activeTabId]);
+  const activeFilesOpen = Boolean(activeFilesKey && filesOpen[activeFilesKey]);
   const activeTarget = useMemo(
     () =>
       activeTerminalTab && activeTerminalTab.status === "connected"
@@ -798,10 +803,11 @@ export const TerminalWorkspace: React.FC<TerminalWorkspaceProps> = ({
 
           <div className="flex items-center gap-1.5">
             <button
-              onClick={() =>
-                activeTabId &&
-                setFilesOpen((prev) => ({ ...prev, [activeTabId]: !prev[activeTabId] }))
-              }
+              onClick={() => {
+                if (!activeFilesKey) return;
+                setFilesMounted((prev) => (prev[activeFilesKey] ? prev : { ...prev, [activeFilesKey]: true }));
+                setFilesOpen((prev) => ({ ...prev, [activeFilesKey]: !prev[activeFilesKey] }));
+              }}
               disabled={Boolean(filesBlocked) && !activeFilesOpen}
               title={filesBlocked ?? "Browse and edit files in this terminal's folder"}
               className={`px-2.5 py-1 rounded flex items-center gap-1 transition border ${
@@ -911,22 +917,27 @@ export const TerminalWorkspace: React.FC<TerminalWorkspaceProps> = ({
             />
           )}
           {terminalTabs
-            .filter((t) => filesOpen[t.id])
-            .map((t) => (
-              <div
-                key={t.id}
-                className="h-full shrink-0 overflow-hidden"
-                style={{ width: filesWidth, display: t.id === activeTabId ? "block" : "none" }}
-              >
-                <FilesPanel
-                  ref={(handle) => registerFilesPanel?.(t.id, handle)}
-                  tab={t}
-                  context={t.id === activeTabId ? activeContext : null}
-                  visible={t.id === activeTabId}
-                  onDirtyChange={onFilesDirtyChange ?? noopDirty}
-                />
-              </div>
-            ))}
+            .filter((t) => filesMounted[t.filesKey ?? t.id])
+            .map((t) => {
+              const key = t.filesKey ?? t.id;
+              const shown = t.id === activeTabId && Boolean(filesOpen[key]);
+              return (
+                <div
+                  key={key}
+                  className="h-full shrink-0 overflow-hidden"
+                  style={{ width: filesWidth, display: shown ? "block" : "none" }}
+                >
+                  <FilesPanel
+                    ref={(handle) => registerFilesPanel?.(key, handle)}
+                    panelKey={key}
+                    tab={t}
+                    context={t.id === activeTabId ? activeContext : null}
+                    visible={shown}
+                    onDirtyChange={onFilesDirtyChange ?? noopDirty}
+                  />
+                </div>
+              );
+            })}
 
           {snippetsOpen && (
             <div className="w-72 border-l border-line-subtle bg-canvas flex flex-col h-full shrink-0">

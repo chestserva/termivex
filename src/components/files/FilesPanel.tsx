@@ -11,7 +11,7 @@ import {
 import { AlertTriangle, FileCode, FolderTree, Trash2, X } from "lucide-react";
 import { tauriApi } from "../../services/tauriApi";
 import type { FilesContext, WorkspaceTab } from "../../types/models";
-import { isDirty, openFilesReducer, type OpenFile } from "../../files/openFiles";
+import { isDirty, openFilesReducer, saveBlockedReason, type OpenFile } from "../../files/openFiles";
 import { baseName } from "../../files/paths";
 import { languageForPath } from "../../files/language";
 import { useFileSync } from "../../files/useFileSync";
@@ -28,7 +28,9 @@ interface FilesPanelProps {
   tab: WorkspaceTab;
   context: FilesContext | null;
   visible: boolean;
-  onDirtyChange: (sessionId: string, dirtyPaths: string[]) => void;
+  /** Stable per-tab key (survives an SSH reconnect changing tab.id) */
+  panelKey: string;
+  onDirtyChange: (panelKey: string, dirtyPaths: string[]) => void;
 }
 
 function errorText(err: unknown): string {
@@ -36,7 +38,7 @@ function errorText(err: unknown): string {
 }
 
 export const FilesPanel = forwardRef<FilesPanelHandle, FilesPanelProps>(
-  ({ tab, context: liveContext, visible, onDirtyChange }, ref) => {
+  ({ tab, panelKey, context: liveContext, visible, onDirtyChange }, ref) => {
     // Hidden panels get no context updates; keep the last one so the tree and editors
     // stay mounted (and keep their state) across tab switches.
     const lastContextRef = useRef<FilesContext | null>(null);
@@ -74,9 +76,9 @@ export const FilesPanel = forwardRef<FilesPanelHandle, FilesPanelProps>(
     // Report unsaved files to App (close / quit / update guard)
     const dirtyKey = openFiles.filter(isDirty).map((f) => f.path).join("\n");
     useEffect(() => {
-      onDirtyChange(tab.id, dirtyKey ? dirtyKey.split("\n") : []);
-    }, [dirtyKey, tab.id, onDirtyChange]);
-    useEffect(() => () => onDirtyChange(tab.id, []), [tab.id, onDirtyChange]);
+      onDirtyChange(panelKey, dirtyKey ? dirtyKey.split("\n") : []);
+    }, [dirtyKey, panelKey, onDirtyChange]);
+    useEffect(() => () => onDirtyChange(panelKey, []), [panelKey, onDirtyChange]);
 
     const openFile = useCallback(
       async (path: string) => {
@@ -100,10 +102,18 @@ export const FilesPanel = forwardRef<FilesPanelHandle, FilesPanelProps>(
       async (path: string): Promise<boolean> => {
         const f = openRef.current.find((o) => o.path === path);
         if (!f) return true;
+        const blocked = saveBlockedReason(f);
+        if (blocked) {
+          setActivePath(f.path);
+          setNotice(blocked);
+          return false;
+        }
         const expected = f.overwriteOnSave || f.status === "deleted" ? null : f.mtimeMs;
+        // Capture what is written: typing can continue while the save is in flight
+        const text = f.draft;
         try {
-          const stat = await tauriApi.filesWrite(target, f.path, f.draft, f.lineEnding, expected);
-          dispatch({ type: "saved", path: f.path, stat });
+          const stat = await tauriApi.filesWrite(target, f.path, text, f.lineEnding, expected);
+          dispatch({ type: "saved", path: f.path, text, stat });
           return true;
         } catch (err) {
           if (String(err).startsWith("CONFLICT")) {

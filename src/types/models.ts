@@ -167,6 +167,9 @@ export interface WorkspaceTab {
   id: string; // session_id or temporary connecting tab id
   title: string;
   customTitle?: string; // user-chosen name (double-click tab to rename); title stays the original
+  /** Stable identity for per-tab UI state (Files panel). `id` changes when a dropped SSH
+   *  tab reconnects; this doesn't. Defaults to the first id the tab had. */
+  filesKey?: string;
   subtitle?: string;
   kind: "ssh" | "local" | "sftp";
   shellType?: LocalShell; // local tabs only

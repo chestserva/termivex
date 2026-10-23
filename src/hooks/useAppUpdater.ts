@@ -65,7 +65,7 @@ export function useAppUpdater(beforeInstall?: () => Promise<boolean>) {
     let downloaded = 0;
     setState((prev) => ({ ...prev, status: "downloading", progress: 0, error: undefined }));
     try {
-      await update.downloadAndInstall((event) => {
+      await update.download((event) => {
         if (event.event === "Started") {
           total = event.data.contentLength ?? 0;
         } else if (event.event === "Progress") {
@@ -74,10 +74,15 @@ export function useAppUpdater(beforeInstall?: () => Promise<boolean>) {
             const progress = Math.min(100, Math.round((downloaded / total) * 100));
             setState((prev) => (prev.progress === progress ? prev : { ...prev, progress }));
           }
-        } else {
-          setState((prev) => ({ ...prev, status: "installing", progress: 100 }));
         }
       });
+      // Edits made while downloading would be killed by the installer: ask again now
+      if (beforeInstallRef.current && !(await beforeInstallRef.current())) {
+        setState((prev) => ({ ...prev, status: "available", progress: undefined }));
+        return;
+      }
+      setState((prev) => ({ ...prev, status: "installing", progress: 100 }));
+      await update.install();
       // On Windows the NSIS installer closes and reopens the app itself; this is the fallback.
       await relaunch();
     } catch (err) {

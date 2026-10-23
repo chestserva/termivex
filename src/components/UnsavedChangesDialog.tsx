@@ -21,7 +21,7 @@ export const UnsavedChangesDialog: React.FC<UnsavedChangesDialogProps> = ({
   <div
     className="fixed inset-0 z-[60] bg-black/60 backdrop-blur-xs flex items-center justify-center p-4"
     onKeyDown={(e) => {
-      if (e.key === "Escape" && !saving) onCancel();
+      if (e.key === "Escape") onCancel();
     }}
   >
     <div className="w-full max-w-md rounded-xl bg-canvas border border-line p-5 shadow-2xl">
@@ -30,7 +30,7 @@ export const UnsavedChangesDialog: React.FC<UnsavedChangesDialogProps> = ({
           <AlertTriangle className="w-4 h-4 text-warn" />
           Save changes before closing?
         </h3>
-        <button onClick={onCancel} disabled={saving} className="text-muted hover:text-fg cursor-pointer">
+        <button onClick={onCancel} className="text-muted hover:text-fg cursor-pointer">
           <X className="w-4 h-4" />
         </button>
       </div>
@@ -45,9 +45,9 @@ export const UnsavedChangesDialog: React.FC<UnsavedChangesDialogProps> = ({
         ))}
       </ul>
       <div className="flex justify-end gap-2 pt-4">
+        {/* Cancel stays available: a save over a slow SSH link can take a while */}
         <button
           onClick={onCancel}
-          disabled={saving}
           className="px-3.5 py-1.5 rounded-lg bg-surface text-soft text-xs cursor-pointer disabled:opacity-50"
         >
           Cancel

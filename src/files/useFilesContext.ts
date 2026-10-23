@@ -14,33 +14,39 @@ export function useFilesContext(
   oscCwd: string | undefined,
   active: boolean
 ): FilesContext | null {
-  const [ctx, setCtx] = useState<FilesContext | null>(null);
+  // Tagged with its session so a tab switch never hands the new tab the old tab's folder
+  // (or its delete wording) for the render before the first poll lands.
+  const [state, setState] = useState<{ sessionId: string; ctx: FilesContext } | null>(null);
   const sessionId = target?.session_id;
   const hostId = target?.host_id;
 
   useEffect(() => {
-    setCtx(null);
-  }, [sessionId]);
-
-  useEffect(() => {
     if (!sessionId || !active) return;
     let cancelled = false;
+    let inFlight = false;
     const poll = () => {
+      // A slow link must not stack requests: skip the tick while one is still running
+      if (inFlight) return;
+      inFlight = true;
       tauriApi
         .filesContext({ session_id: sessionId, host_id: hostId ?? null })
         .then((next) => {
           if (cancelled) return;
-          setCtx((prev) =>
+          setState((prev) =>
             prev &&
-            prev.kind === next.kind &&
-            prev.cwd === next.cwd &&
-            prev.home === next.home &&
-            prev.reason === next.reason
+            prev.sessionId === sessionId &&
+            prev.ctx.kind === next.kind &&
+            prev.ctx.cwd === next.cwd &&
+            prev.ctx.home === next.home &&
+            prev.ctx.reason === next.reason
               ? prev
-              : next
+              : { sessionId, ctx: next }
           );
         })
-        .catch(() => {});
+        .catch(() => {})
+        .finally(() => {
+          inFlight = false;
+        });
     };
     poll();
     const timer = setInterval(poll, POLL_MS);
@@ -50,6 +56,7 @@ export function useFilesContext(
     };
   }, [sessionId, hostId, active]);
 
+  const ctx = state && state.sessionId === sessionId ? state.ctx : null;
   if (!ctx) return null;
   if (ctx.kind === "local") {
     const cwd = oscCwd ?? ctx.home ?? null;

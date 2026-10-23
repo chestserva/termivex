@@ -330,6 +330,7 @@ export const App: React.FC = () => {
             ? {
                 ...t,
                 id: sessionId,
+                filesKey: t.filesKey ?? t.id,
                 connected: true,
                 status: "connected",
                 progressPercent: 100,
@@ -405,6 +406,7 @@ export const App: React.FC = () => {
             ? {
                 ...t,
                 id: sessionId,
+                filesKey: t.filesKey ?? t.id,
                 connected: true,
                 status: "connected",
                 progressPercent: 100,
@@ -505,7 +507,8 @@ export const App: React.FC = () => {
   };
 
   const closeTabById = async (tabId: string) => {
-    if (!(await confirmUnsaved([tabId]))) return;
+    const closing = tabs.find((t) => t.id === tabId);
+    if (!(await confirmUnsaved([closing?.filesKey ?? tabId]))) return;
     if (!tabId.startsWith("connecting-")) {
       await tauriApi.closeTerminalSession(tabId).catch(() => {});
     }
@@ -700,21 +703,24 @@ export const App: React.FC = () => {
           files={unsavedPrompt.files}
           saving={savingUnsaved}
           onSave={async () => {
+            const prompt = unsavedPrompt;
             setSavingUnsaved(true);
             const results = await Promise.all(
-              unsavedPrompt.sessionIds.map(
+              prompt.sessionIds.map(
                 (id) => filesPanelsRef.current.get(id)?.saveAll() ?? Promise.resolve(true)
               )
             );
             setSavingUnsaved(false);
-            setUnsavedPrompt(null);
-            unsavedPrompt.resolve(results.every(Boolean));
+            // The user may have cancelled while saving; don't close a newer prompt
+            setUnsavedPrompt((cur) => (cur === prompt ? null : cur));
+            prompt.resolve(results.every(Boolean));
           }}
           onDiscard={() => {
             setUnsavedPrompt(null);
             unsavedPrompt.resolve(true);
           }}
           onCancel={() => {
+            setSavingUnsaved(false);
             setUnsavedPrompt(null);
             unsavedPrompt.resolve(false);
           }}

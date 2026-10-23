@@ -101,8 +101,19 @@ export function useFileSync({
     const interval = kind ? POLL_MS[kind] : undefined;
     if (!interval || !visible) return;
     let cancelled = false;
+    let inFlight = false;
     const dirs = expandedKey ? expandedKey.split("\n") : [];
     const tick = async () => {
+      // On a slow link a tick can outlast the interval: never run two at once
+      if (inFlight) return;
+      inFlight = true;
+      try {
+        await pollOnce();
+      } finally {
+        inFlight = false;
+      }
+    };
+    const pollOnce = async () => {
       await checkOpenFiles();
       let changed = false;
       for (const dir of dirs) {

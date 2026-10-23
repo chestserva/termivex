@@ -346,6 +346,8 @@ export const FileTree: React.FC<FileTreeProps> = ({
     </button>
   );
 
+  // UNC paths (network shares) have no Recycle Bin even in a local tab
+  const permanentDelete = deleteIsPermanent || (confirmDelete?.path.startsWith("\\\\") ?? false);
   const menuTarget = menu?.entry ?? null;
   const menuFolder = menuTarget ? (menuTarget.is_dir ? menuTarget.path : parentPath(style, menuTarget.path) ?? root) : root;
 
@@ -466,14 +468,14 @@ export const FileTree: React.FC<FileTreeProps> = ({
 
       {confirmDelete && (
         <ConfirmDialog
-          title={deleteIsPermanent ? "Delete permanently?" : "Move to Recycle Bin?"}
+          title={permanentDelete ? "Delete permanently?" : "Move to Recycle Bin?"}
           danger
-          confirmLabel={deleteIsPermanent ? "Delete" : "Move to Recycle Bin"}
+          confirmLabel={permanentDelete ? "Delete" : "Move to Recycle Bin"}
           message={
             <>
               <span className="font-mono text-soft break-all">{confirmDelete.name}</span>
               {confirmDelete.is_dir && " and everything inside it"}
-              {deleteIsPermanent ? (
+              {permanentDelete ? (
                 <span className="block mt-2 text-danger-soft">This can't be undone.</span>
               ) : (
                 <span className="block mt-2">You can restore it from the Recycle Bin.</span>

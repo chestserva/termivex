@@ -16,13 +16,21 @@ export interface OpenFile {
 export type OpenFilesAction =
   | { type: "opened"; file: FileContent & { path: string } }
   | { type: "edited"; path: string; draft: string }
-  | { type: "saved"; path: string; stat: FileStat }
+  /** `text` is what was written; the draft may have moved on while the save ran */
+  | { type: "saved"; path: string; text: string; stat: FileStat }
   | { type: "diskChanged"; path: string; content: FileContent }
   | { type: "diskDeleted"; path: string }
   | { type: "keepMine"; path: string }
   | { type: "reload"; path: string; content: FileContent }
   | { type: "renamed"; from: string; to: string }
   | { type: "closed"; path: string };
+
+/** Why Ctrl+S must not write right now, or null when saving is fine. */
+export function saveBlockedReason(f: OpenFile): string | null {
+  return f.status === "conflict"
+    ? "This file changed on disk — choose Reload or Keep mine before saving."
+    : null;
+}
 
 /** Unsaved typing that closing the editor would lose. A clean file deleted on disk isn't dirty. */
 export function isDirty(f: OpenFile): boolean {
@@ -86,10 +94,10 @@ export function openFilesReducer(state: OpenFile[], action: OpenFilesAction): Op
     case "saved":
       return update(state, action.path, (f) => ({
         ...f,
-        savedText: f.draft,
+        savedText: action.text,
         mtimeMs: action.stat.mtime_ms ?? null,
         size: action.stat.size,
-        status: "clean",
+        status: f.draft === action.text ? "clean" : "dirty",
         overwriteOnSave: false,
       }));
 

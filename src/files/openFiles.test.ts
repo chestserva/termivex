@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { FileContent } from "../types/models";
-import { isDirty, openFilesReducer, type OpenFile } from "./openFiles";
+import { isDirty, openFilesReducer, saveBlockedReason, type OpenFile } from "./openFiles";
 
 const PATH = "D:\\proj\\a.ts";
 
@@ -45,6 +45,7 @@ describe("openFilesReducer", () => {
     state = openFilesReducer(state, {
       type: "saved",
       path: PATH,
+      text: "mine",
       stat: { path: PATH, exists: true, is_dir: false, size: 4, mtime_ms: 300 },
     });
     expect(state[0]).toMatchObject({ status: "clean", overwriteOnSave: false, mtimeMs: 300, savedText: "mine" });
@@ -68,6 +69,7 @@ describe("openFilesReducer", () => {
     state = openFilesReducer(state, {
       type: "saved",
       path: PATH,
+      text: "mine",
       stat: { path: PATH, exists: true, is_dir: false, size: 4, mtime_ms: 300 },
     });
     const after = openFilesReducer(state, {
@@ -90,5 +92,30 @@ describe("openFilesReducer", () => {
     expect(state[0].path).toBe("D:\\proj\\b.ts");
     state = openFilesReducer(state, { type: "closed", path: "D:\\proj\\b.ts" });
     expect(state).toEqual([]);
+  });
+
+  // Final review #5: keystrokes typed while a save is in flight are not on disk yet
+  it("keeps edits typed during a save marked unsaved", () => {
+    let state = openFilesReducer(opened(), { type: "edited", path: PATH, draft: "two" });
+    // save of "two" starts; the user keeps typing
+    state = openFilesReducer(state, { type: "edited", path: PATH, draft: "two!" });
+    state = openFilesReducer(state, {
+      type: "saved",
+      path: PATH,
+      text: "two",
+      stat: { path: PATH, exists: true, is_dir: false, size: 3, mtime_ms: 300 },
+    });
+    expect(state[0]).toMatchObject({ savedText: "two", draft: "two!", status: "dirty" });
+    expect(isDirty(state[0])).toBe(true);
+  });
+
+  // Final review #6: Ctrl+S must not overwrite a disk change the user hasn't resolved
+  it("blocks saving while a conflict is unresolved", () => {
+    let state = openFilesReducer(opened(), { type: "edited", path: PATH, draft: "mine" });
+    expect(saveBlockedReason(state[0])).toBeNull();
+    state = openFilesReducer(state, { type: "diskChanged", path: PATH, content: content("theirs", 200) });
+    expect(saveBlockedReason(state[0])).toMatch(/Reload or Keep mine/);
+    state = openFilesReducer(state, { type: "keepMine", path: PATH });
+    expect(saveBlockedReason(state[0])).toBeNull();
   });
 });
