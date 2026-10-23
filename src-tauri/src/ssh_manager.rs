@@ -320,12 +320,7 @@ pub async fn connect_and_authenticate(
 
     for next_hop in chain.iter().skip(1) {
         let jump_channel = current_handle
-            .channel_open_direct_tcpip(
-                &next_hop.address,
-                next_hop.port as u32,
-                "127.0.0.1",
-                22,
-            )
+            .channel_open_direct_tcpip(&next_hop.address, next_hop.port as u32, "127.0.0.1", 22)
             .await
             .map_err(|e| {
                 AppError::Ssh(format!(
@@ -431,10 +426,7 @@ fn spawn_proxy_command_stream(
     }
 
     let raw_prog = tokens[0].trim_matches('"');
-    let args: Vec<&str> = tokens[1..]
-        .iter()
-        .map(|s| s.trim_matches('"'))
-        .collect();
+    let args: Vec<&str> = tokens[1..].iter().map(|s| s.trim_matches('"')).collect();
 
     let resolved_prog = if raw_prog.eq_ignore_ascii_case("cloudflared")
         || raw_prog.eq_ignore_ascii_case("cloudflared.exe")
@@ -499,8 +491,7 @@ pub async fn connect_and_authenticate_ssh_config(
     let entry = entries
         .into_iter()
         .find(|e| {
-            e.alias.eq_ignore_ascii_case(host_alias)
-                || e.hostname.eq_ignore_ascii_case(host_alias)
+            e.alias.eq_ignore_ascii_case(host_alias) || e.hostname.eq_ignore_ascii_case(host_alias)
         })
         .ok_or_else(|| {
             AppError::NotFound(format!(
@@ -521,13 +512,8 @@ pub async fn connect_and_authenticate_ssh_config(
     });
 
     let mut handle = if let Some(ref proxy_cmd) = entry.proxy_command {
-        let proxy_stream = spawn_proxy_command_stream(
-            proxy_cmd,
-            &entry.hostname,
-            entry.port,
-            &username,
-            &home,
-        )?;
+        let proxy_stream =
+            spawn_proxy_command_stream(proxy_cmd, &entry.hostname, entry.port, &username, &home)?;
         client::connect_stream(ssh_config, proxy_stream, ClientHandler)
             .await
             .map_err(|e| {
@@ -557,7 +543,9 @@ pub async fn connect_and_authenticate_ssh_config(
     }
     if !home.is_empty() {
         for default_name in ["id_ed25519", "id_rsa", "id_ecdsa"] {
-            let p = std::path::PathBuf::from(&home).join(".ssh").join(default_name);
+            let p = std::path::PathBuf::from(&home)
+                .join(".ssh")
+                .join(default_name);
             if p.exists() && !candidate_key_paths.contains(&p) {
                 candidate_key_paths.push(p);
             }
@@ -588,10 +576,7 @@ pub async fn connect_and_authenticate_ssh_config(
         let key_pair = match decode_secret_key(pem.trim(), None) {
             Ok(kp) => kp,
             Err(e) => {
-                last_err = Some(format!(
-                    "Failed to decode key {}: {e}",
-                    key_path.display()
-                ));
+                last_err = Some(format!("Failed to decode key {}: {e}", key_path.display()));
                 continue;
             }
         };
@@ -608,10 +593,7 @@ pub async fn connect_and_authenticate_ssh_config(
                 ));
             }
             Err(e) => {
-                last_err = Some(format!(
-                    "Auth error with key {}: {e}",
-                    key_path.display()
-                ));
+                last_err = Some(format!("Auth error with key {}: {e}", key_path.display()));
             }
         }
     }
@@ -620,7 +602,9 @@ pub async fn connect_and_authenticate_ssh_config(
     if let Ok(vault_keys) = db.list_ssh_keys() {
         for vk in vault_keys {
             if let Ok(dec) = db.get_decrypted_ssh_key(&vk.id) {
-                if let Ok(kp) = decode_secret_key(dec.private_key_pem.trim(), dec.passphrase.as_deref()) {
+                if let Ok(kp) =
+                    decode_secret_key(dec.private_key_pem.trim(), dec.passphrase.as_deref())
+                {
                     let key_with_alg = PrivateKeyWithHashAlg::new(Arc::new(kp), best_hash);
                     if let Ok(res) = handle.authenticate_publickey(&username, key_with_alg).await {
                         if res.success() {

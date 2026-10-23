@@ -152,9 +152,7 @@ impl PtyManager {
         cols: u16,
         rows: u16,
     ) -> AppResult<String> {
-        let requested_cwd = cwd
-            .map(|c| c.trim().to_string())
-            .filter(|c| !c.is_empty());
+        let requested_cwd = cwd.map(|c| c.trim().to_string()).filter(|c| !c.is_empty());
         let is_wsl = shell_type.as_deref() == Some("wsl");
         if let Some(dir) = &requested_cwd {
             if !is_wsl && !std::path::Path::new(dir).is_dir() {
@@ -205,11 +203,7 @@ impl PtyManager {
         let home = std::env::var("USERPROFILE")
             .or_else(|_| std::env::var("HOME"))
             .ok();
-        let start_dir = if is_wsl {
-            home
-        } else {
-            requested_cwd.or(home)
-        };
+        let start_dir = if is_wsl { home } else { requested_cwd.or(home) };
         if let Some(dir) = start_dir {
             cmd.cwd(dir);
         }

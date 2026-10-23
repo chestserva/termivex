@@ -181,7 +181,11 @@ impl ForwardManager {
             }
 
             let _ = handle
-                .disconnect(Disconnect::ByApplication, "Local port forward stopped", "en")
+                .disconnect(
+                    Disconnect::ByApplication,
+                    "Local port forward stopped",
+                    "en",
+                )
                 .await;
             if let Ok(mut g) = tunnels_ref.lock() {
                 g.remove(&rule_id);

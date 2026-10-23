@@ -224,10 +224,26 @@ impl VaultDb {
         if snippet_count == 0 {
             let now = Utc::now().to_rfc3339();
             let defaults = [
-                ("System Resource Overview", "uname -a && uptime && df -h && free -m", "Diagnostics"),
-                ("Active Listening Ports", "ss -tulpn || netstat -tulpn", "Networking"),
-                ("Docker Containers Status", "docker ps --format 'table {{.Names}}\\t{{.Status}}\\t{{.Ports}}'", "Docker"),
-                ("Tail Systemd Journal", "journalctl -xe -n 50 --no-pager", "Logs"),
+                (
+                    "System Resource Overview",
+                    "uname -a && uptime && df -h && free -m",
+                    "Diagnostics",
+                ),
+                (
+                    "Active Listening Ports",
+                    "ss -tulpn || netstat -tulpn",
+                    "Networking",
+                ),
+                (
+                    "Docker Containers Status",
+                    "docker ps --format 'table {{.Names}}\\t{{.Status}}\\t{{.Ports}}'",
+                    "Docker",
+                ),
+                (
+                    "Tail Systemd Journal",
+                    "journalctl -xe -n 50 --no-pager",
+                    "Logs",
+                ),
             ];
             for (label, cmd, cat) in defaults {
                 conn.execute(
@@ -270,9 +286,8 @@ impl VaultDb {
             .conn
             .lock()
             .map_err(|_| AppError::Crypto("Database mutex poisoned".into()))?;
-        let mut stmt = conn.prepare(
-            "SELECT id, name, icon, color, created_at FROM groups ORDER BY name ASC",
-        )?;
+        let mut stmt =
+            conn.prepare("SELECT id, name, icon, color, created_at FROM groups ORDER BY name ASC")?;
         let rows = stmt.query_map([], |row| {
             Ok(HostGroup {
                 id: row.get(0)?,
@@ -289,7 +304,13 @@ impl VaultDb {
         Ok(out)
     }
 
-    pub fn save_group(&self, id: Option<String>, name: String, icon: String, color: String) -> AppResult<HostGroup> {
+    pub fn save_group(
+        &self,
+        id: Option<String>,
+        name: String,
+        icon: String,
+        color: String,
+    ) -> AppResult<HostGroup> {
         let conn = self
             .conn
             .lock()
@@ -316,7 +337,10 @@ impl VaultDb {
             .conn
             .lock()
             .map_err(|_| AppError::Crypto("Database mutex poisoned".into()))?;
-        conn.execute("UPDATE hosts SET group_id = NULL WHERE group_id = ?1", params![id])?;
+        conn.execute(
+            "UPDATE hosts SET group_id = NULL WHERE group_id = ?1",
+            params![id],
+        )?;
         conn.execute("DELETE FROM groups WHERE id = ?1", params![id])?;
         Ok(())
     }
@@ -408,7 +432,9 @@ impl VaultDb {
 
     pub fn save_host(&self, input: HostInput) -> AppResult<HostConfig> {
         if input.address.trim().is_empty() {
-            return Err(AppError::InvalidInput("Host address cannot be empty".into()));
+            return Err(AppError::InvalidInput(
+                "Host address cannot be empty".into(),
+            ));
         }
         let id = input.id.unwrap_or_else(|| Uuid::new_v4().to_string());
         let now = Utc::now().to_rfc3339();
@@ -478,7 +504,10 @@ impl VaultDb {
             .lock()
             .map_err(|_| AppError::Crypto("Database mutex poisoned".into()))?;
         conn.execute("DELETE FROM port_forwards WHERE host_id = ?1", params![id])?;
-        conn.execute("UPDATE hosts SET jump_host_id = NULL WHERE jump_host_id = ?1", params![id])?;
+        conn.execute(
+            "UPDATE hosts SET jump_host_id = NULL WHERE jump_host_id = ?1",
+            params![id],
+        )?;
         conn.execute("DELETE FROM hosts WHERE id = ?1", params![id])?;
         Ok(())
     }
@@ -633,7 +662,10 @@ impl VaultDb {
             .conn
             .lock()
             .map_err(|_| AppError::Crypto("Database mutex poisoned".into()))?;
-        conn.execute("UPDATE hosts SET ssh_key_id = NULL WHERE ssh_key_id = ?1", params![id])?;
+        conn.execute(
+            "UPDATE hosts SET ssh_key_id = NULL WHERE ssh_key_id = ?1",
+            params![id],
+        )?;
         conn.execute("DELETE FROM ssh_keys WHERE id = ?1", params![id])?;
         Ok(())
     }
@@ -822,15 +854,21 @@ impl VaultDb {
         let name = input.name.trim();
         let path = input.path.trim();
         if name.is_empty() {
-            return Err(AppError::InvalidInput("Project name cannot be empty".into()));
+            return Err(AppError::InvalidInput(
+                "Project name cannot be empty".into(),
+            ));
         }
         if path.is_empty() {
-            return Err(AppError::InvalidInput("Project folder cannot be empty".into()));
+            return Err(AppError::InvalidInput(
+                "Project folder cannot be empty".into(),
+            ));
         }
         let shell = match input.shell.as_str() {
             "powershell" | "cmd" | "wsl" => input.shell.as_str(),
             other => {
-                return Err(AppError::InvalidInput(format!("Unsupported shell: {other}")))
+                return Err(AppError::InvalidInput(format!(
+                    "Unsupported shell: {other}"
+                )))
             }
         };
         // WSL paths (~/x, /mnt/d/x) live inside Linux, so only Windows shells are checked on disk.

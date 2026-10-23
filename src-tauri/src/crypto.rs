@@ -123,9 +123,7 @@ pub fn generate_ssh_keypair(algorithm: &str, comment: &str) -> AppResult<Generat
     }
 
     let pub_key = priv_key.public_key();
-    let fingerprint = pub_key
-        .fingerprint(ssh_key::HashAlg::Sha256)
-        .to_string();
+    let fingerprint = pub_key.fingerprint(ssh_key::HashAlg::Sha256).to_string();
     let public_key_openssh = pub_key
         .to_openssh()
         .map_err(|e| AppError::Crypto(format!("Failed to serialize public key: {e}")))?;
@@ -152,9 +150,7 @@ pub fn inspect_private_key(
 
     let pub_key = key.public_key();
     let alg = key.algorithm().to_string();
-    let fingerprint = pub_key
-        .fingerprint(ssh_key::HashAlg::Sha256)
-        .to_string();
+    let fingerprint = pub_key.fingerprint(ssh_key::HashAlg::Sha256).to_string();
     let pub_openssh = format!("{} {}", alg, pub_key.public_key_base64());
 
     Ok((alg, pub_openssh, fingerprint))
@@ -185,4 +181,3 @@ mod tests {
         assert_eq!(fp, pair.fingerprint);
     }
 }
-

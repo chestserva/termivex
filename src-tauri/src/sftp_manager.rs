@@ -51,7 +51,11 @@ impl SftpManager {
         }
     }
 
-    pub async fn connect_sftp(&self, db: &VaultDb, host_id: &str) -> AppResult<SftpConnectResponse> {
+    pub async fn connect_sftp(
+        &self,
+        db: &VaultDb,
+        host_id: &str,
+    ) -> AppResult<SftpConnectResponse> {
         let handle = connect_and_authenticate(db, host_id).await?;
         let channel = handle
             .channel_open_session()
