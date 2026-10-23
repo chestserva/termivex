@@ -18,7 +18,13 @@ export interface UpdaterState {
  * every 6 hours. Lives at App level so a download keeps going while the
  * sidebar (which shows the update button) is hidden behind a terminal tab.
  */
-export function useAppUpdater() {
+/**
+ * `beforeInstall` runs when the user confirms an update; returning false (e.g. they
+ * cancelled the unsaved-files prompt) aborts before anything is downloaded.
+ */
+export function useAppUpdater(beforeInstall?: () => Promise<boolean>) {
+  const beforeInstallRef = useRef(beforeInstall);
+  beforeInstallRef.current = beforeInstall;
   const updateRef = useRef<Update | null>(null);
   const [state, setState] = useState<UpdaterState>({ status: "idle" });
   const [appVersion, setAppVersion] = useState<string | undefined>();
@@ -54,6 +60,7 @@ export function useAppUpdater() {
   const installUpdate = useCallback(async () => {
     const update = updateRef.current;
     if (!update) return;
+    if (beforeInstallRef.current && !(await beforeInstallRef.current())) return;
     let total = 0;
     let downloaded = 0;
     setState((prev) => ({ ...prev, status: "downloading", progress: 0, error: undefined }));

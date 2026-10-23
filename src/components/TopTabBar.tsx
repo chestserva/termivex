@@ -32,6 +32,7 @@ interface TopTabBarProps {
   onAddTabToProject: (tab: WorkspaceTab) => void;
   onNewLocalTerminal: () => void;
   onToggleSidebar: () => void;
+  onRequestClose?: () => void;
 }
 
 export const TopTabBar: React.FC<TopTabBarProps> = ({
@@ -46,6 +47,7 @@ export const TopTabBar: React.FC<TopTabBarProps> = ({
   onAddTabToProject,
   onNewLocalTerminal,
   onToggleSidebar,
+  onRequestClose,
 }) => {
   // "⋯" tab menu, positioned from the clicked button so it can't be clipped by the tab strip
   const [tabMenu, setTabMenu] = useState<{ tabId: string; x: number; y: number } | null>(null);
@@ -120,6 +122,11 @@ export const TopTabBar: React.FC<TopTabBarProps> = ({
   };
 
   const handleCloseWindow = async () => {
+    // App decides (it may ask about unsaved files first)
+    if (onRequestClose) {
+      onRequestClose();
+      return;
+    }
     try {
       await getCurrentWindow().close();
     } catch {

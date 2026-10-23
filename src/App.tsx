@@ -1,4 +1,5 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import { Fingerprint, Clock, ShieldCheck, Server } from "lucide-react";
 import { Sidebar, type NavSection } from "./components/Sidebar";
 import { TopTabBar } from "./components/TopTabBar";
@@ -11,6 +12,8 @@ import { SnippetsView } from "./components/SnippetsView";
 import { ProjectsView, SHELL_LABELS } from "./components/ProjectsView";
 import { ProjectDialog } from "./components/ProjectDialog";
 import { useAppUpdater } from "./hooks/useAppUpdater";
+import { UnsavedChangesDialog } from "./components/UnsavedChangesDialog";
+import type { FilesPanelHandle } from "./components/files/FilesPanel";
 import { tauriApi } from "./services/tauriApi";
 import type {
   HostConfig,
@@ -30,7 +33,62 @@ import type {
 export const App: React.FC = () => {
   // Startup Loading Animation State
   const [appReady, setAppReady] = useState(false);
-  const { updater, installUpdate, appVersion } = useAppUpdater();
+
+  // --- Unsaved editor files (Files panel): ask before anything closes them ---
+  const filesPanelsRef = useRef<Map<string, FilesPanelHandle>>(new Map());
+  const dirtyFilesRef = useRef<Record<string, string[]>>({});
+  const [unsavedPrompt, setUnsavedPrompt] = useState<{
+    files: string[];
+    sessionIds: string[];
+    resolve: (proceed: boolean) => void;
+  } | null>(null);
+  const [savingUnsaved, setSavingUnsaved] = useState(false);
+
+  const registerFilesPanel = useCallback((sessionId: string, handle: FilesPanelHandle | null) => {
+    if (handle) filesPanelsRef.current.set(sessionId, handle);
+    else filesPanelsRef.current.delete(sessionId);
+  }, []);
+
+  const handleFilesDirtyChange = useCallback((sessionId: string, dirtyPaths: string[]) => {
+    if (dirtyPaths.length > 0) dirtyFilesRef.current[sessionId] = dirtyPaths;
+    else delete dirtyFilesRef.current[sessionId];
+  }, []);
+
+  /** Resolves true when it's OK to close (nothing unsaved, saved, or discarded). */
+  const confirmUnsaved = useCallback(
+    (sessionIds?: string[]) =>
+      new Promise<boolean>((resolve) => {
+        const ids = (sessionIds ?? Object.keys(dirtyFilesRef.current)).filter(
+          (id) => (dirtyFilesRef.current[id]?.length ?? 0) > 0
+        );
+        if (ids.length === 0) {
+          resolve(true);
+          return;
+        }
+        setUnsavedPrompt({ files: ids.flatMap((id) => dirtyFilesRef.current[id]), sessionIds: ids, resolve });
+      }),
+    []
+  );
+
+  const { updater, installUpdate, appVersion } = useAppUpdater(() => confirmUnsaved());
+
+  const requestCloseWindow = useCallback(async () => {
+    if (await confirmUnsaved()) await getCurrentWindow().destroy();
+  }, [confirmUnsaved]);
+
+  // Alt+F4 / taskbar close: let it through when nothing is unsaved, otherwise ask first
+  useEffect(() => {
+    const unlisten = getCurrentWindow().onCloseRequested((event) => {
+      if (Object.keys(dirtyFilesRef.current).length === 0) return;
+      event.preventDefault();
+      confirmUnsaved().then((ok) => {
+        if (ok) getCurrentWindow().destroy();
+      });
+    });
+    return () => {
+      unlisten.then((fn) => fn()).catch(() => {});
+    };
+  }, [confirmUnsaved]);
 
   // Navigation & Multi-Tab State
   const [activeSection, setActiveSection] = useState<NavSection>("hosts");
@@ -447,6 +505,7 @@ export const App: React.FC = () => {
   };
 
   const closeTabById = async (tabId: string) => {
+    if (!(await confirmUnsaved([tabId]))) return;
     if (!tabId.startsWith("connecting-")) {
       await tauriApi.closeTerminalSession(tabId).catch(() => {});
     }
@@ -636,6 +695,32 @@ export const App: React.FC = () => {
         </div>
       )}
 
+      {unsavedPrompt && (
+        <UnsavedChangesDialog
+          files={unsavedPrompt.files}
+          saving={savingUnsaved}
+          onSave={async () => {
+            setSavingUnsaved(true);
+            const results = await Promise.all(
+              unsavedPrompt.sessionIds.map(
+                (id) => filesPanelsRef.current.get(id)?.saveAll() ?? Promise.resolve(true)
+              )
+            );
+            setSavingUnsaved(false);
+            setUnsavedPrompt(null);
+            unsavedPrompt.resolve(results.every(Boolean));
+          }}
+          onDiscard={() => {
+            setUnsavedPrompt(null);
+            unsavedPrompt.resolve(true);
+          }}
+          onCancel={() => {
+            setUnsavedPrompt(null);
+            unsavedPrompt.resolve(false);
+          }}
+        />
+      )}
+
       {projectDialog && (
         <ProjectDialog
           title={projectDialog.title}
@@ -666,6 +751,7 @@ export const App: React.FC = () => {
         onAddTabToProject={handleAddTabToProject}
         onNewLocalTerminal={() => handleQuickLocalShell("powershell")}
         onToggleSidebar={() => setSidebarCollapsed((c) => !c)}
+        onRequestClose={requestCloseWindow}
       />
 
       {/* 2. Body: Left Sidebar + Right Main Content */}
@@ -706,6 +792,8 @@ export const App: React.FC = () => {
             onRetryConnectSsh={handleRetryConnectSsh}
             onTabCwd={handleTabCwd}
             tabCwds={tabCwds}
+            onFilesDirtyChange={handleFilesDirtyChange}
+            registerFilesPanel={registerFilesPanel}
           />
 
           {/* Persistent SFTP Dual-Pane Workspace (stays connected when switching tabs) */}
