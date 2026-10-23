@@ -26,7 +26,12 @@ impl client::Handler for ClientHandler {
 struct ActiveSshSession {
     write_half: Arc<tokio::sync::Mutex<ChannelWriteHalf<client::Msg>>>,
     handle: Arc<tokio::sync::Mutex<Handle<ClientHandler>>>,
+    /// Vault host id, or "sshcfg:<alias>" — lets the Files panel reconnect after a drop
+    host_id: Option<String>,
 }
+
+/// Shared handle of a live SSH terminal session (Files panel opens SFTP/exec on it).
+pub type SessionHandle = Arc<tokio::sync::Mutex<Handle<ClientHandler>>>;
 
 pub struct SshManager {
     sessions: Arc<Mutex<HashMap<String, ActiveSshSession>>>,
@@ -63,8 +68,17 @@ impl SshManager {
             rows,
             host.startup_command.as_deref(),
             None,
+            Some(host_id.to_string()),
         )
         .await
+    }
+
+    /// The connection behind a terminal session, plus the host it came from.
+    pub fn session_handle(&self, session_id: &str) -> Option<(SessionHandle, Option<String>)> {
+        let guard = self.sessions.lock().ok()?;
+        guard
+            .get(session_id)
+            .map(|s| (s.handle.clone(), s.host_id.clone()))
     }
 
     pub async fn connect_ssh_config_session(
@@ -79,10 +93,19 @@ impl SshManager {
         let banner = format!(
             "\x1b[38;5;42m● [~/.ssh/config] Connected to '{host_alias}' via Terminux Native SSH\x1b[0m\r\n"
         );
-        self.open_pty_shell_from_handle(app, handle, cols, rows, None, Some(banner))
-            .await
+        self.open_pty_shell_from_handle(
+            app,
+            handle,
+            cols,
+            rows,
+            None,
+            Some(banner),
+            Some(format!("sshcfg:{host_alias}")),
+        )
+        .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn open_pty_shell_from_handle(
         &self,
         app: AppHandle,
@@ -91,6 +114,7 @@ impl SshManager {
         rows: u16,
         startup_command: Option<&str>,
         welcome_banner: Option<String>,
+        host_id: Option<String>,
     ) -> AppResult<String> {
         let channel = handle
             .channel_open_session()
@@ -135,6 +159,7 @@ impl SshManager {
                 ActiveSshSession {
                     write_half: write_half_arc,
                     handle: handle_arc,
+                    host_id,
                 },
             );
         }

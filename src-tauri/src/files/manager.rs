@@ -2,7 +2,10 @@
 
 use super::local::LocalFs;
 use super::nested::nested_program;
+use super::sftp::{open_sftp, ssh_shell_cwd, SftpFs};
 use super::watch::LocalWatcher;
+use crate::ssh_manager::{connect_and_authenticate, ClientHandler};
+use russh::client::Handle;
 use super::wsl::{linux_to_unc, unc_to_linux, wsl_cwd};
 use super::{files_err, FileEntry, FileStat, FilesContext, FilesTarget, FsBackend, ERR_UNSUPPORTED};
 use crate::error::AppResult;
@@ -58,6 +61,21 @@ pub struct FilesManager {
     wsl_distros: Mutex<HashMap<String, String>>,
     /// One folder watcher per local tab with an open Files panel
     watchers: Mutex<HashMap<String, LocalWatcher>>,
+    /// SFTP per SSH tab (key: session id), or per host after the tab's connection dropped
+    /// (key: "host:<id>", which also owns that standalone connection)
+    sftp: Mutex<HashMap<String, SftpEntry>>,
+    /// Remote home per SSH tab
+    ssh_homes: Mutex<HashMap<String, String>>,
+    /// Host each SSH tab came from, remembered while its connection is alive so a save
+    /// after a drop can reconnect even when the UI has no host id (~/.ssh/config tabs)
+    ssh_hosts: Mutex<HashMap<String, String>>,
+}
+
+#[derive(Clone)]
+struct SftpEntry {
+    fs: Arc<SftpFs>,
+    /// Keeps a reconnect-for-save connection alive (None when riding the tab's connection)
+    _own_connection: Option<Arc<Handle<ClientHandler>>>,
 }
 
 /// Payload of the `files-changed` event.
@@ -80,7 +98,97 @@ impl FilesManager {
             wsl: Arc::new(LocalFs { use_recycle_bin: false }),
             wsl_distros: Mutex::new(HashMap::new()),
             watchers: Mutex::new(HashMap::new()),
+            sftp: Mutex::new(HashMap::new()),
+            ssh_homes: Mutex::new(HashMap::new()),
+            ssh_hosts: Mutex::new(HashMap::new()),
         }
+    }
+
+    fn cached_sftp(&self, key: &str) -> Option<SftpEntry> {
+        self.sftp.lock().ok().and_then(|m| m.get(key).cloned())
+    }
+
+    /// SFTP for an SSH tab: its own connection while alive; after a drop, a fresh
+    /// connection to the same Vault host so unsaved edits can still be saved.
+    async fn ssh_backend(&self, app: &AppState, target: &FilesTarget) -> AppResult<Arc<SftpFs>> {
+        let id = target.session_id.as_str();
+        if let Some((handle, host)) = app.ssh.session_handle(id) {
+            if let (Some(host), Ok(mut m)) = (host, self.ssh_hosts.lock()) {
+                m.insert(id.to_string(), host);
+            }
+            if let Some(entry) = self.cached_sftp(id) {
+                return Ok(entry.fs);
+            }
+            let session = {
+                let guard = handle.lock().await;
+                open_sftp(&guard).await?
+            };
+            let fs = Arc::new(SftpFs { sftp: Arc::new(session) });
+            if let Ok(mut m) = self.sftp.lock() {
+                m.insert(id.to_string(), SftpEntry { fs: fs.clone(), _own_connection: None });
+            }
+            return Ok(fs);
+        }
+
+        // The tab's connection is gone: its cached SFTP channel died with it
+        if let Ok(mut m) = self.sftp.lock() {
+            m.remove(id);
+        }
+        let remembered = self.ssh_hosts.lock().ok().and_then(|m| m.get(id).cloned());
+        let Some(host_id) = target
+            .host_id
+            .clone()
+            .filter(|h| !h.is_empty())
+            .or(remembered)
+        else {
+            return Err(files_err(ERR_UNSUPPORTED, "This SSH session has ended"));
+        };
+        let host_id = host_id.as_str();
+        let key = format!("host:{host_id}");
+        if let Some(entry) = self.cached_sftp(&key) {
+            return Ok(entry.fs);
+        }
+        let handle = connect_and_authenticate(&app.db, host_id).await?;
+        let session = open_sftp(&handle).await?;
+        let fs = Arc::new(SftpFs { sftp: Arc::new(session) });
+        if let Ok(mut m) = self.sftp.lock() {
+            m.insert(
+                key,
+                SftpEntry { fs: fs.clone(), _own_connection: Some(Arc::new(handle)) },
+            );
+        }
+        Ok(fs)
+    }
+
+    async fn ssh_context(&self, app: &AppState, target: &FilesTarget) -> AppResult<FilesContext> {
+        let id = target.session_id.as_str();
+        let Some((handle, _)) = app.ssh.session_handle(id) else {
+            return Ok(Self::unsupported("This SSH session has ended."));
+        };
+        let fs = self.ssh_backend(app, target).await?;
+        let cached_home = self.ssh_homes.lock().ok().and_then(|m| m.get(id).cloned());
+        let home = match cached_home {
+            Some(h) => h,
+            None => {
+                let h = fs.sftp.canonicalize(".").await.unwrap_or_else(|_| "/".into());
+                if let Ok(mut m) = self.ssh_homes.lock() {
+                    m.insert(id.to_string(), h.clone());
+                }
+                h
+            }
+        };
+        // Until proven on a real server (plan Checkpoint B) a failed lookup falls back to home
+        let cwd = {
+            let guard = handle.lock().await;
+            ssh_shell_cwd(&guard).await.ok().flatten()
+        };
+        Ok(FilesContext {
+            kind: "ssh".into(),
+            cwd: Some(cwd.unwrap_or_else(|| home.clone())),
+            home: Some(home),
+            path_style: "posix".into(),
+            reason: None,
+        })
     }
 
     /// Watch a local tab's expanded folders and open files; changes are emitted as
@@ -128,6 +236,15 @@ impl FilesManager {
         if let Ok(mut d) = self.wsl_distros.lock() {
             d.remove(session_id);
         }
+        if let Ok(mut s) = self.sftp.lock() {
+            s.remove(session_id);
+        }
+        if let Ok(mut h) = self.ssh_homes.lock() {
+            h.remove(session_id);
+        }
+        if let Ok(mut h) = self.ssh_hosts.lock() {
+            h.remove(session_id);
+        }
     }
 
     fn unsupported(reason: &str) -> FilesContext {
@@ -155,6 +272,9 @@ impl FilesManager {
         let id = target.session_id.as_str();
         if id.starts_with("pty-sshcfg-") {
             return Ok(Self::unsupported(SSHCFG_REASON));
+        }
+        if id.starts_with("ssh-") {
+            return self.ssh_context(app, target).await;
         }
         if !id.starts_with("pty-") {
             return Ok(Self::unsupported("Files isn't available for this tab yet."));
@@ -208,6 +328,10 @@ impl FilesManager {
         target: &FilesTarget,
     ) -> AppResult<(Arc<dyn FsBackend>, PathMapper)> {
         let id = target.session_id.as_str();
+        if id.starts_with("ssh-") {
+            let fs: Arc<dyn FsBackend> = self.ssh_backend(app, target).await?;
+            return Ok((fs, PathMapper::Identity));
+        }
         let info = if id.starts_with("pty-") && !id.starts_with("pty-sshcfg-") {
             app.pty.session_info(id)
         } else {
