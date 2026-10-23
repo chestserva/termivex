@@ -16,9 +16,27 @@ import {
   KeyRound,
   RotateCw,
   ImagePlus,
+  FolderTree,
 } from "lucide-react";
 import { tauriApi } from "../services/tauriApi";
 import type { SnippetRecord, WorkspaceTab } from "../types/models";
+import { FilesPanel, type FilesPanelHandle } from "./files/FilesPanel";
+import { useFilesContext } from "../files/useFilesContext";
+
+const noopDirty = () => {};
+
+const FILES_WIDTH_KEY = "terminux.filesPanelWidth";
+const FILES_WIDTH_DEFAULT = 560;
+const FILES_WIDTH_MIN = 320;
+
+function readStoredWidth(): number {
+  try {
+    const v = Number(localStorage.getItem(FILES_WIDTH_KEY));
+    return Number.isFinite(v) && v >= FILES_WIDTH_MIN ? v : FILES_WIDTH_DEFAULT;
+  } catch {
+    return FILES_WIDTH_DEFAULT;
+  }
+}
 
 interface TerminalWorkspaceProps {
   tabs: WorkspaceTab[];
@@ -28,6 +46,10 @@ interface TerminalWorkspaceProps {
   onCloseTabById: (tabId: string) => void;
   onRetryConnectSsh?: (tab: WorkspaceTab) => void;
   onTabCwd?: (sessionId: string, cwd: string) => void;
+  /** Latest OSC 9;9 folder per local tab */
+  tabCwds?: Record<string, string>;
+  onFilesDirtyChange?: (sessionId: string, dirtyPaths: string[]) => void;
+  registerFilesPanel?: (sessionId: string, handle: FilesPanelHandle | null) => void;
 }
 
 interface XtermInstance {
@@ -78,6 +100,9 @@ export const TerminalWorkspace: React.FC<TerminalWorkspaceProps> = ({
   onCloseTabById,
   onRetryConnectSsh,
   onTabCwd,
+  tabCwds,
+  onFilesDirtyChange,
+  registerFilesPanel,
 }) => {
   const onTabCwdRef = useRef(onTabCwd);
   onTabCwdRef.current = onTabCwd;
@@ -171,6 +196,60 @@ export const TerminalWorkspace: React.FC<TerminalWorkspaceProps> = ({
   const isConnectingOrError =
     activeTerminalTab?.status === "connecting" ||
     activeTerminalTab?.status === "error";
+
+  // --- Files panel (one per tab, kept mounted so open files survive tab switches) ---
+  const [filesOpen, setFilesOpen] = useState<Record<string, boolean>>({});
+  const [filesWidth, setFilesWidth] = useState<number>(readStoredWidth);
+  const filesRowRef = useRef<HTMLDivElement | null>(null);
+  const activeFilesOpen = Boolean(activeTabId && filesOpen[activeTabId]);
+  const activeTarget = useMemo(
+    () =>
+      activeTerminalTab && activeTerminalTab.status === "connected"
+        ? { session_id: activeTerminalTab.id, host_id: activeTerminalTab.hostId ?? null }
+        : null,
+    [activeTerminalTab?.id, activeTerminalTab?.hostId, activeTerminalTab?.status]
+  );
+  // Local tabs are polled even with the panel closed so the Files button knows about a
+  // nested ssh/wsl; WSL/SSH lookups are heavier and only run while the panel is open.
+  const pollContext =
+    Boolean(activeTarget) &&
+    (activeFilesOpen || (activeTerminalTab?.kind === "local" && activeTerminalTab.shellType !== "wsl"));
+  const activeContext = useFilesContext(
+    activeTarget,
+    activeTabId ? tabCwds?.[activeTabId] : undefined,
+    pollContext
+  );
+  const filesBlocked =
+    activeContext?.kind === "nested" || activeContext?.kind === "unsupported"
+      ? activeContext.reason ?? "Files isn't available here"
+      : null;
+
+  const startFilesResize = (e: React.MouseEvent) => {
+    e.preventDefault();
+    const row = filesRowRef.current;
+    if (!row) return;
+    const onMove = (ev: MouseEvent) => {
+      const rect = row.getBoundingClientRect();
+      const max = Math.max(FILES_WIDTH_MIN, rect.width * 0.7);
+      setFilesWidth(Math.round(Math.min(max, Math.max(FILES_WIDTH_MIN, rect.right - ev.clientX))));
+    };
+    const onUp = () => {
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+      document.body.style.cursor = "";
+      setFilesWidth((w) => {
+        try {
+          localStorage.setItem(FILES_WIDTH_KEY, String(w));
+        } catch {
+          // per-viewer convenience only
+        }
+        return w;
+      });
+    };
+    document.body.style.cursor = "col-resize";
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+  };
 
   // Native OS Drag-and-Drop listener (Greenshot bottom-right popup & Windows Explorer file drops)
   useEffect(() => {
@@ -718,6 +797,25 @@ export const TerminalWorkspace: React.FC<TerminalWorkspaceProps> = ({
           </div>
 
           <div className="flex items-center gap-1.5">
+            <button
+              onClick={() =>
+                activeTabId &&
+                setFilesOpen((prev) => ({ ...prev, [activeTabId]: !prev[activeTabId] }))
+              }
+              disabled={Boolean(filesBlocked) && !activeFilesOpen}
+              title={filesBlocked ?? "Browse and edit files in this terminal's folder"}
+              className={`px-2.5 py-1 rounded flex items-center gap-1 transition border ${
+                activeFilesOpen
+                  ? "bg-accent-strong/20 text-accent-soft border-accent/40 cursor-pointer"
+                  : filesBlocked
+                  ? "text-faint border-transparent cursor-not-allowed"
+                  : "hover:bg-surface text-soft border-line cursor-pointer"
+              }`}
+            >
+              <FolderTree className="w-3.5 h-3.5" />
+              <span>Files</span>
+            </button>
+
             {searchOpen && (
               <form onSubmit={handleSearch} className="flex items-center gap-1">
                 <input
@@ -799,11 +897,36 @@ export const TerminalWorkspace: React.FC<TerminalWorkspaceProps> = ({
           </div>
         </div>
 
-        <div className="flex-1 flex overflow-hidden relative bg-canvas">
+        <div ref={filesRowRef} className="flex-1 flex overflow-hidden relative bg-canvas">
           <div
             ref={hostContainerRef}
-            className="flex-1 h-full overflow-hidden bg-canvas"
+            className="flex-1 min-w-0 h-full overflow-hidden bg-canvas"
           />
+
+          {activeFilesOpen && (
+            <div
+              onMouseDown={startFilesResize}
+              title="Drag to resize"
+              className="w-1 shrink-0 bg-line-subtle hover:bg-accent/60 cursor-col-resize transition-colors"
+            />
+          )}
+          {terminalTabs
+            .filter((t) => filesOpen[t.id])
+            .map((t) => (
+              <div
+                key={t.id}
+                className="h-full shrink-0 overflow-hidden"
+                style={{ width: filesWidth, display: t.id === activeTabId ? "block" : "none" }}
+              >
+                <FilesPanel
+                  ref={(handle) => registerFilesPanel?.(t.id, handle)}
+                  tab={t}
+                  context={t.id === activeTabId ? activeContext : null}
+                  visible={t.id === activeTabId}
+                  onDirtyChange={onFilesDirtyChange ?? noopDirty}
+                />
+              </div>
+            ))}
 
           {snippetsOpen && (
             <div className="w-72 border-l border-line-subtle bg-canvas flex flex-col h-full shrink-0">

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useState } from "react";
 import { Fingerprint, Clock, ShieldCheck, Server } from "lucide-react";
 import { Sidebar, type NavSection } from "./components/Sidebar";
 import { TopTabBar } from "./components/TopTabBar";
@@ -54,9 +54,9 @@ export const App: React.FC = () => {
     title: string;
     initial: ProjectInput;
   } | null>(null);
-  // Latest folder reported by each local tab's prompt (OSC 9;9). A ref, not state:
-  // it changes on every prompt and only matters when "Add to Project" opens.
-  const tabCwdRef = useRef<Map<string, string>>(new Map());
+  // Latest folder reported by each local tab's prompt (OSC 9;9). State, because the
+  // Files panel follows it live; updated only when the folder actually changes.
+  const [tabCwds, setTabCwds] = useState<Record<string, string>>({});
   const [bannerError, setBannerError] = useState<string | null>(null);
 
   const refreshVault = useCallback(async () => {
@@ -187,7 +187,7 @@ export const App: React.FC = () => {
       initial: {
         id: null,
         name: tab.customTitle ?? tab.title,
-        path: tabCwdRef.current.get(tab.id) ?? "",
+        path: tabCwds[tab.id] ?? "",
         shell: tab.shellType ?? "powershell",
       },
     });
@@ -224,7 +224,7 @@ export const App: React.FC = () => {
   };
 
   const handleTabCwd = useCallback((sessionId: string, cwd: string) => {
-    tabCwdRef.current.set(sessionId, cwd);
+    setTabCwds((prev) => (prev[sessionId] === cwd ? prev : { ...prev, [sessionId]: cwd }));
   }, []);
 
   const handleConnectSshConfig = async (cfg: SshConfigHost) => {
@@ -450,7 +450,11 @@ export const App: React.FC = () => {
     if (!tabId.startsWith("connecting-")) {
       await tauriApi.closeTerminalSession(tabId).catch(() => {});
     }
-    tabCwdRef.current.delete(tabId);
+    setTabCwds((prev) => {
+      if (!(tabId in prev)) return prev;
+      const { [tabId]: _closed, ...rest } = prev;
+      return rest;
+    });
     setTabs((prev) => {
       const remaining = prev.filter((t) => t.id !== tabId);
       if (activeTabId === tabId) {
@@ -701,6 +705,7 @@ export const App: React.FC = () => {
             onCloseTabById={closeTabById}
             onRetryConnectSsh={handleRetryConnectSsh}
             onTabCwd={handleTabCwd}
+            tabCwds={tabCwds}
           />
 
           {/* Persistent SFTP Dual-Pane Workspace (stays connected when switching tabs) */}

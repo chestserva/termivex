@@ -8,6 +8,9 @@ interface ConfirmDialogProps {
   danger?: boolean;
   onConfirm: () => void;
   onCancel: () => void;
+  /** Optional middle action, e.g. "Discard" next to "Save" */
+  secondaryLabel?: string;
+  onSecondary?: () => void;
 }
 
 /** Same modal look as ProjectDialog / Snippets. Escape cancels, Enter confirms. */
@@ -18,6 +21,8 @@ export const ConfirmDialog: React.FC<ConfirmDialogProps> = ({
   danger,
   onConfirm,
   onCancel,
+  secondaryLabel,
+  onSecondary,
 }) => (
   <div
     className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4"
@@ -40,6 +45,14 @@ export const ConfirmDialog: React.FC<ConfirmDialogProps> = ({
         >
           Cancel
         </button>
+        {secondaryLabel && onSecondary && (
+          <button
+            onClick={onSecondary}
+            className="px-3.5 py-1.5 rounded-lg bg-surface hover:bg-raised text-danger-soft text-xs cursor-pointer"
+          >
+            {secondaryLabel}
+          </button>
+        )}
         <button
           autoFocus
           onClick={onConfirm}
