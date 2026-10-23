@@ -78,6 +78,55 @@ export interface SnippetRecord {
 
 export type LocalShell = "powershell" | "cmd" | "wsl";
 
+// --- Files panel (mirrors src-tauri/src/files/mod.rs) ---
+export type PathStyle = "windows" | "posix";
+
+export interface FilesTarget {
+  session_id: string;
+  host_id?: string | null;
+}
+
+export interface FileEntry {
+  name: string;
+  path: string;
+  is_dir: boolean;
+  is_symlink: boolean;
+  size: number;
+  mtime_ms?: number | null;
+}
+
+export interface FileContent {
+  text: string; // LF-normalized
+  line_ending: "lf" | "crlf";
+  size: number;
+  mtime_ms?: number | null;
+}
+
+export interface FileStat {
+  path: string;
+  exists: boolean;
+  is_dir: boolean;
+  size: number;
+  mtime_ms?: number | null;
+}
+
+export interface DeleteOutcome {
+  recycled: boolean;
+}
+
+export interface FilesContext {
+  kind: "local" | "wsl" | "ssh" | "unsupported" | "nested";
+  cwd?: string | null;
+  home?: string | null;
+  path_style: PathStyle;
+  reason?: string | null;
+}
+
+export interface FilesChangedEvent {
+  session_id: string;
+  paths: string[];
+}
+
 export interface ProjectRecord {
   id: string;
   name: string;

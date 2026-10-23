@@ -1,6 +1,13 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, UnlistenFn } from "@tauri-apps/api/event";
 import type {
+  DeleteOutcome,
+  FileContent,
+  FileEntry,
+  FilesChangedEvent,
+  FilesContext,
+  FilesTarget,
+  FileStat,
   HostConfig,
   HostGroup,
   HostInput,
@@ -139,6 +146,34 @@ export const tauriApi = {
   windowMinimize: () => invoke<void>("window_minimize"),
   windowToggleMaximize: () => invoke<void>("window_toggle_maximize"),
   windowClose: () => invoke<void>("window_close"),
+
+  // Files panel (src-tauri/src/files/commands.rs)
+  filesContext: (target: FilesTarget) => invoke<FilesContext>("files_context", { target }),
+  filesList: (target: FilesTarget, path: string) =>
+    invoke<FileEntry[]>("files_list", { target, path }),
+  filesRead: (target: FilesTarget, path: string) =>
+    invoke<FileContent>("files_read", { target, path }),
+  filesWrite: (
+    target: FilesTarget,
+    path: string,
+    text: string,
+    lineEnding: "lf" | "crlf",
+    expectedMtimeMs: number | null
+  ) => invoke<FileStat>("files_write", { target, path, text, lineEnding, expectedMtimeMs }),
+  filesCreate: (target: FilesTarget, path: string, isDir: boolean) =>
+    invoke<void>("files_create", { target, path, isDir }),
+  filesRename: (target: FilesTarget, from: string, to: string) =>
+    invoke<void>("files_rename", { target, from, to }),
+  filesDelete: (target: FilesTarget, path: string, isDir: boolean) =>
+    invoke<DeleteOutcome>("files_delete", { target, path, isDir }),
+  filesStat: (target: FilesTarget, paths: string[]) =>
+    invoke<FileStat[]>("files_stat", { target, paths }),
+  filesWatch: (target: FilesTarget, dirs: string[], files: string[]) =>
+    invoke<void>("files_watch", { target, dirs, files }),
+  filesReveal: (target: FilesTarget, path: string) =>
+    invoke<void>("files_reveal", { target, path }),
+  onFilesChanged: (cb: (ev: FilesChangedEvent) => void): Promise<UnlistenFn> =>
+    listen<FilesChangedEvent>("files-changed", (e) => cb(e.payload)),
 
   // Event Listeners
   onTerminalOutput: (cb: (ev: TerminalOutputEvent) => void): Promise<UnlistenFn> =>
