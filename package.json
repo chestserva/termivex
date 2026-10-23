@@ -1,7 +1,7 @@
 {
   "name": "terminux",
   "private": true,
-  "version": "0.1.2",
+  "version": "0.2.0",
   "description": "Modern SSH, SFTP, Keychain, Port Forwarding & Terminal Manager built with Rust & Tauri v2",
   "type": "module",
   "scripts": {
