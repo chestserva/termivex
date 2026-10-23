@@ -130,6 +130,17 @@ struct PtySessionHandle {
     master: Box<dyn MasterPty + Send>,
     writer: Box<dyn Write + Send>,
     killer: Box<dyn portable_pty::ChildKiller + Send + Sync>,
+    /// "powershell" | "cmd" | "wsl" | "bash" | "sshcfg"
+    shell: String,
+    /// Windows PID of the shell (used to detect a nested ssh/wsl for the Files panel)
+    pid: Option<u32>,
+}
+
+/// What the Files panel needs to know about a PTY tab.
+#[derive(Debug, Clone)]
+pub struct PtySessionInfo {
+    pub shell: String,
+    pub pid: Option<u32>,
 }
 
 #[derive(Clone, Default)]
@@ -183,6 +194,9 @@ impl PtyManager {
             }
         };
 
+        // Created before spawning: WSL tabs carry it into Linux as their session tag.
+        let session_id = format!("pty-{}", Uuid::new_v4());
+
         let mut cmd = CommandBuilder::new(program);
         match program {
             "powershell.exe" => {
@@ -196,9 +210,13 @@ impl PtyManager {
                 if let Some(dir) = &requested_cwd {
                     cmd.args(["--cd", dir.as_str()]);
                 }
+                // Tag the Linux shell so files::wsl::wsl_cwd can find its folder
+                cmd.env("TERMINUX_SESSION", &session_id);
+                cmd.env("WSLENV", "TERMINUX_SESSION");
             }
             _ => {}
         }
+        let shell_name = program.trim_end_matches(".exe").to_string();
 
         let home = std::env::var("USERPROFILE")
             .or_else(|_| std::env::var("HOME"))
@@ -213,6 +231,7 @@ impl PtyManager {
             .spawn_command(cmd)
             .map_err(|e| AppError::Pty(format!("Failed to spawn {program}: {e}")))?;
         let killer = child.clone_killer();
+        let pid = child.process_id();
 
         let mut reader = pair
             .master
@@ -223,7 +242,6 @@ impl PtyManager {
             .take_writer()
             .map_err(|e| AppError::Pty(format!("Failed to take PTY writer: {e}")))?;
 
-        let session_id = format!("pty-{}", Uuid::new_v4());
         {
             let mut guard = self
                 .sessions
@@ -235,6 +253,8 @@ impl PtyManager {
                     master: pair.master,
                     writer,
                     killer,
+                    shell: shell_name,
+                    pid,
                 },
             );
         }
@@ -341,6 +361,8 @@ impl PtyManager {
                     master: pair.master,
                     writer,
                     killer,
+                    shell: "sshcfg".to_string(),
+                    pid: child.process_id(),
                 },
             );
         }
@@ -391,6 +413,14 @@ impl PtyManager {
         });
 
         Ok(session_id)
+    }
+
+    pub fn session_info(&self, session_id: &str) -> Option<PtySessionInfo> {
+        let guard = self.sessions.lock().ok()?;
+        guard.get(session_id).map(|s| PtySessionInfo {
+            shell: s.shell.clone(),
+            pid: s.pid,
+        })
     }
 
     pub fn write(&self, session_id: &str, data: &str) -> AppResult<()> {

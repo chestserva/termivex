@@ -1,7 +1,11 @@
 //! Files panel backends: one API over local disk, WSL (UNC paths) and SFTP.
 //! Errors that the UI reacts to are `AppError::Files("<CODE>: <message>")`.
 
+pub mod commands;
 pub mod local;
+pub mod manager;
+pub mod nested;
+pub mod wsl;
 
 use crate::error::{AppError, AppResult};
 use async_trait::async_trait;
@@ -58,6 +62,20 @@ pub struct FileStat {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DeleteOutcome {
     pub recycled: bool,
+}
+
+/// What the panel should show for a tab right now.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FilesContext {
+    /// "local" | "wsl" | "ssh" | "unsupported" | "nested"
+    pub kind: String,
+    /// Folder the tab's shell is in (None for local tabs: the UI tracks it via OSC 9;9).
+    pub cwd: Option<String>,
+    pub home: Option<String>,
+    /// "windows" | "posix"
+    pub path_style: String,
+    /// Why the panel is unavailable (unsupported / nested).
+    pub reason: Option<String>,
 }
 
 #[async_trait]

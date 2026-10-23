@@ -28,6 +28,7 @@ pub struct AppState {
     pub ssh: SshManager,
     pub sftp: SftpManager,
     pub forward: ForwardManager,
+    pub files: files::manager::FilesManager,
 }
 
 // --- GROUPS ---
@@ -446,6 +447,7 @@ pub fn run() {
                 ssh: SshManager::new(),
                 sftp: SftpManager::new(),
                 forward: ForwardManager::new(),
+                files: files::manager::FilesManager::new(),
             });
 
             if let Some(main_win) = app.get_webview_window("main") {
@@ -475,6 +477,15 @@ pub fn run() {
             save_project,
             delete_project,
             open_project,
+            files::commands::files_context,
+            files::commands::files_list,
+            files::commands::files_read,
+            files::commands::files_write,
+            files::commands::files_create,
+            files::commands::files_rename,
+            files::commands::files_delete,
+            files::commands::files_stat,
+            files::commands::files_reveal,
             connect_ssh_session,
             write_terminal_session,
             resize_terminal_session,
