@@ -14,7 +14,9 @@ use db::{
 use error::AppResult;
 use forward_manager::{ForwardManager, PortForwardStatus};
 use pty_manager::PtyManager;
-use sftp_manager::{list_local_dir as list_local_fs, DirListResponse, SftpConnectResponse, SftpManager};
+use sftp_manager::{
+    list_local_dir as list_local_fs, DirListResponse, SftpConnectResponse, SftpManager,
+};
 use ssh_manager::SshManager;
 use std::sync::Arc;
 use tauri::{AppHandle, Manager, State};
@@ -131,7 +133,9 @@ fn spawn_local_shell(
     cols: u16,
     rows: u16,
 ) -> AppResult<String> {
-    state.pty.spawn_local_shell(app, shell_type, None, cols, rows)
+    state
+        .pty
+        .spawn_local_shell(app, shell_type, None, cols, rows)
 }
 
 // --- PROJECTS (one-click local terminal in a saved folder) ---
@@ -209,10 +213,7 @@ async fn resize_terminal_session(
 }
 
 #[tauri::command]
-async fn close_terminal_session(
-    state: State<'_, AppState>,
-    session_id: String,
-) -> AppResult<()> {
+async fn close_terminal_session(state: State<'_, AppState>, session_id: String) -> AppResult<()> {
     if session_id.starts_with("pty-") {
         state.pty.close(&session_id)
     } else {
@@ -425,6 +426,8 @@ fn window_close(app: AppHandle) {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_process::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
             let app_data_dir = app
                 .path()

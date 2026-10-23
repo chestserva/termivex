@@ -10,6 +10,7 @@ import { PortForwardView } from "./components/PortForwardView";
 import { SnippetsView } from "./components/SnippetsView";
 import { ProjectsView, SHELL_LABELS } from "./components/ProjectsView";
 import { ProjectDialog } from "./components/ProjectDialog";
+import { useAppUpdater } from "./hooks/useAppUpdater";
 import { tauriApi } from "./services/tauriApi";
 import type {
   HostConfig,
@@ -29,6 +30,7 @@ import type {
 export const App: React.FC = () => {
   // Startup Loading Animation State
   const [appReady, setAppReady] = useState(false);
+  const { updater, installUpdate, appVersion } = useAppUpdater();
 
   // Navigation & Multi-Tab State
   const [activeSection, setActiveSection] = useState<NavSection>("hosts");
@@ -671,6 +673,9 @@ export const App: React.FC = () => {
             setActiveTabId(null);
           }}
           activeTunnelCount={activeTunnelCount}
+          appVersion={appVersion}
+          updater={updater}
+          onInstallUpdate={installUpdate}
           collapsed={activeTabId !== null ? !sidebarCollapsed : sidebarCollapsed}
         />
 

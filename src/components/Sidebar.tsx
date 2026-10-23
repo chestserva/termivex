@@ -8,6 +8,8 @@ import {
   Clock,
   FolderOpen,
 } from "lucide-react";
+import { UpdateButton } from "./UpdateButton";
+import type { UpdaterState } from "../hooks/useAppUpdater";
 
 export type NavSection =
   | "hosts"
@@ -24,6 +26,9 @@ interface SidebarProps {
   onSelectSection: (section: NavSection) => void;
   activeTunnelCount: number;
   collapsed?: boolean;
+  appVersion?: string;
+  updater: UpdaterState;
+  onInstallUpdate: () => void;
 }
 
 export const Sidebar: React.FC<SidebarProps> = ({
@@ -31,6 +36,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onSelectSection,
   activeTunnelCount,
   collapsed = false,
+  appVersion,
+  updater,
+  onInstallUpdate,
 }) => {
   if (collapsed) {
     return null;
@@ -111,9 +119,12 @@ export const Sidebar: React.FC<SidebarProps> = ({
         })}
       </nav>
 
-      {/* Subtle Terminux Rust Engine Badge at Bottom */}
+      {/* App identity + update badge (badge only appears when an update exists) */}
       <div className="px-3 py-2 flex items-center justify-between text-[11px] text-faint">
-        <div className="flex items-center gap-2">
+        <div
+          className="flex items-center gap-2"
+          title={appVersion ? `Terminux v${appVersion}` : undefined}
+        >
           <img
             src="/app-icon.png"
             alt="Terminux"
@@ -124,9 +135,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
           />
           <span className="font-medium text-muted">Terminux</span>
         </div>
-        <span className="text-[10px] px-1.5 py-0.5 rounded bg-surface text-muted font-mono">
-          v0.1
-        </span>
+        <UpdateButton updater={updater} onInstall={onInstallUpdate} />
       </div>
     </aside>
   );
