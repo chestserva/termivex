@@ -26,6 +26,10 @@ pub enum AppError {
 
     #[error("Invalid input: {0}")]
     InvalidInput(String),
+
+    /// Already formatted as "<CODE>: <message>" (see files::ERR_*) so the UI can match the code.
+    #[error("{0}")]
+    Files(String),
 }
 
 impl Serialize for AppError {

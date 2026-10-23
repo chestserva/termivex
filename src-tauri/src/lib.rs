@@ -2,6 +2,7 @@ pub mod clipboard_manager;
 pub mod crypto;
 pub mod db;
 pub mod error;
+pub mod files;
 pub mod forward_manager;
 pub mod pty_manager;
 pub mod sftp_manager;
