@@ -1,22 +1,22 @@
 //! Is a local tab currently running a nested `ssh` / `wsl`? Then its folder isn't local
 //! any more and the Files panel must switch off (spec: "Nested sessions disable Files").
 
-/// Lower-cased exe names of every process below `root_pid` (children, grandchildren, ...).
+use std::collections::HashMap;
+
+/// pid -> (parent pid, lower-cased exe name), from one consistent snapshot.
 #[cfg(windows)]
-pub fn descendant_names(root_pid: u32) -> Vec<String> {
-    use std::collections::HashMap;
+fn process_table() -> HashMap<u32, (u32, String)> {
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
         TH32CS_SNAPPROCESS,
     };
 
-    // pid -> (parent pid, exe name), from one consistent snapshot
     let mut procs: HashMap<u32, (u32, String)> = HashMap::new();
     unsafe {
         let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
         if snapshot == INVALID_HANDLE_VALUE {
-            return Vec::new();
+            return procs;
         }
         let mut entry: PROCESSENTRY32W = std::mem::zeroed();
         entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
@@ -36,7 +36,27 @@ pub fn descendant_names(root_pid: u32) -> Vec<String> {
         }
         CloseHandle(snapshot);
     }
+    procs
+}
 
+#[cfg(not(windows))]
+fn process_table() -> HashMap<u32, (u32, String)> {
+    HashMap::new()
+}
+
+/// Exe names of the processes started directly by `parent_pid`.
+pub fn child_names(parent_pid: u32) -> Vec<String> {
+    process_table()
+        .into_iter()
+        // pid != parent guards against the System Idle Process (0 -> 0) loop
+        .filter(|(pid, (ppid, _))| *ppid == parent_pid && *pid != parent_pid)
+        .map(|(_, (_, name))| name)
+        .collect()
+}
+
+/// Exe names of every process below `root_pid` (children, grandchildren, ...).
+pub fn descendant_names(root_pid: u32) -> Vec<String> {
+    let procs = process_table();
     let mut names = Vec::new();
     let mut frontier = vec![root_pid];
     while let Some(parent) = frontier.pop() {
@@ -51,14 +71,11 @@ pub fn descendant_names(root_pid: u32) -> Vec<String> {
     names
 }
 
-#[cfg(not(windows))]
-pub fn descendant_names(_root_pid: u32) -> Vec<String> {
-    Vec::new()
-}
-
-/// `Some("ssh")` / `Some("wsl")` when that program runs anywhere under the tab's shell.
-pub fn nested_program(root_pid: u32) -> Option<String> {
-    let names = descendant_names(root_pid);
+/// `Some("ssh")` / `Some("wsl")` when the user typed that program into the tab's shell,
+/// i.e. it runs as a *direct* child. Tools that use ssh internally (git push/fetch over
+/// SSH: git.exe -> ssh.exe) are grandchildren and don't count.
+pub fn nested_program(shell_pid: u32) -> Option<String> {
+    let names = child_names(shell_pid);
     if names.iter().any(|n| n == "ssh.exe") {
         Some("ssh".to_string())
     } else if names.iter().any(|n| n == "wsl.exe") {
@@ -71,6 +88,33 @@ pub fn nested_program(root_pid: u32) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Final review #10: typing `ssh` makes ssh.exe a direct child of the shell (nested);
+    /// `git push` runs ssh.exe as a grandchild (git -> ssh) and must not disable Files.
+    #[test]
+    fn only_a_direct_ssh_child_counts_as_nested() {
+        let ssh = "ssh.exe -o BatchMode=yes -o ConnectTimeout=8 user@192.0.2.1";
+        let mut typed = std::process::Command::new("cmd.exe")
+            .args(["/c", ssh])
+            .spawn()
+            .expect("spawn typed ssh");
+        let mut via_tool = std::process::Command::new("cmd.exe")
+            .args(["/c", &format!("cmd.exe /c {ssh}")])
+            .spawn()
+            .expect("spawn ssh via another program");
+        std::thread::sleep(std::time::Duration::from_millis(1200));
+
+        let typed_nested = nested_program(typed.id());
+        let tool_nested = nested_program(via_tool.id());
+        let tool_children = child_names(via_tool.id());
+        let _ = typed.kill();
+        let _ = via_tool.kill();
+        // the inner processes outlive cmd /c; clean them up by name is not safe, they exit on timeout
+
+        assert_eq!(typed_nested.as_deref(), Some("ssh"));
+        assert_eq!(tool_nested, None, "grandchild ssh (like git push) is not nested");
+        assert_eq!(tool_children, vec!["cmd.exe".to_string()]);
+    }
 
     #[test]
     fn detects_child_program() {

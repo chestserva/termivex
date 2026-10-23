@@ -2,7 +2,12 @@
 
 use super::local::LocalFs;
 use super::nested::nested_program;
-use super::sftp::{open_sftp, ssh_shell_cwd, SftpFs};
+use super::sftp::{open_sftp, open_sftp_on, ssh_shell_cwd_on, SftpFs};
+use std::time::Duration;
+
+/// Bounds for SSH round trips so a slow or dead link never hangs the panel or tab close.
+const SSH_CWD_TIMEOUT: Duration = Duration::from_secs(5);
+const SSH_SFTP_TIMEOUT: Duration = Duration::from_secs(15);
 use super::watch::LocalWatcher;
 use crate::ssh_manager::{connect_and_authenticate, ClientHandler};
 use russh::client::Handle;
@@ -69,6 +74,15 @@ pub struct FilesManager {
     /// Host each SSH tab came from, remembered while its connection is alive so a save
     /// after a drop can reconnect even when the UI has no host id (~/.ssh/config tabs)
     ssh_hosts: Mutex<HashMap<String, String>>,
+    /// Kind of each local/WSL tab, kept after its shell exits so open editors stay saveable
+    known: Mutex<HashMap<String, KnownTab>>,
+}
+
+/// What a local PTY tab was, remembered until the tab is closed.
+#[derive(Debug, Clone, PartialEq)]
+pub enum KnownTab {
+    Local,
+    Wsl(String),
 }
 
 #[derive(Clone)]
@@ -101,6 +115,7 @@ impl FilesManager {
             sftp: Mutex::new(HashMap::new()),
             ssh_homes: Mutex::new(HashMap::new()),
             ssh_hosts: Mutex::new(HashMap::new()),
+            known: Mutex::new(HashMap::new()),
         }
     }
 
@@ -119,10 +134,17 @@ impl FilesManager {
             if let Some(entry) = self.cached_sftp(id) {
                 return Ok(entry.fs);
             }
-            let session = {
+            // Hold the connection lock only to open the channel; the handshake runs unlocked
+            let channel = {
                 let guard = handle.lock().await;
-                open_sftp(&guard).await?
+                guard
+                    .channel_open_session()
+                    .await
+                    .map_err(|e| files_err("SSH", format!("Failed to open SFTP channel: {e}")))?
             };
+            let session = tokio::time::timeout(SSH_SFTP_TIMEOUT, open_sftp_on(channel))
+                .await
+                .map_err(|_| files_err("SSH", "SFTP did not respond in time"))??;
             let fs = Arc::new(SftpFs { sftp: Arc::new(session) });
             if let Ok(mut m) = self.sftp.lock() {
                 m.insert(id.to_string(), SftpEntry { fs: fs.clone(), _own_connection: None });
@@ -149,7 +171,9 @@ impl FilesManager {
             return Ok(entry.fs);
         }
         let handle = connect_and_authenticate(&app.db, host_id).await?;
-        let session = open_sftp(&handle).await?;
+        let session = tokio::time::timeout(SSH_SFTP_TIMEOUT, open_sftp(&handle))
+            .await
+            .map_err(|_| files_err("SSH", "SFTP did not respond in time"))??;
         let fs = Arc::new(SftpFs { sftp: Arc::new(session) });
         if let Ok(mut m) = self.sftp.lock() {
             m.insert(
@@ -178,10 +202,14 @@ impl FilesManager {
             }
         };
         // Until proven on a real server (plan Checkpoint B) a failed lookup falls back to home
-        let cwd = {
-            let guard = handle.lock().await;
-            ssh_shell_cwd(&guard).await.ok().flatten()
+        let cwd = async {
+            let channel = {
+                let guard = handle.lock().await;
+                guard.channel_open_session().await.ok()?
+            };
+            ssh_shell_cwd_on(channel).await.ok().flatten()
         };
+        let cwd = tokio::time::timeout(SSH_CWD_TIMEOUT, cwd).await.ok().flatten();
         Ok(FilesContext {
             kind: "ssh".into(),
             cwd: Some(cwd.unwrap_or_else(|| home.clone())),
@@ -244,6 +272,9 @@ impl FilesManager {
         }
         if let Ok(mut h) = self.ssh_hosts.lock() {
             h.remove(session_id);
+        }
+        if let Ok(mut k) = self.known.lock() {
+            k.remove(session_id);
         }
     }
 
@@ -344,11 +375,32 @@ impl FilesManager {
                     Some(d) => d,
                     None => self.lookup_wsl(id).await?.distro,
                 };
+                self.remember(id, KnownTab::Wsl(distro.clone()));
                 Ok((self.wsl.clone(), PathMapper::Wsl { distro }))
             }
-            Some(_) => Ok((self.local.clone(), PathMapper::Identity)),
-            None => Err(files_err(ERR_UNSUPPORTED, "Files isn't available for this tab")),
+            Some(_) => {
+                self.remember(id, KnownTab::Local);
+                Ok((self.local.clone(), PathMapper::Identity))
+            }
+            // The shell exited but the tab (and its editors) is still open
+            None => self.known_backend(id).ok_or_else(|| {
+                files_err(ERR_UNSUPPORTED, "Files isn't available for this tab")
+            }),
         }
+    }
+
+    pub fn remember(&self, session_id: &str, kind: KnownTab) {
+        if let Ok(mut k) = self.known.lock() {
+            k.insert(session_id.to_string(), kind);
+        }
+    }
+
+    pub fn known_backend(&self, session_id: &str) -> Option<(Arc<dyn FsBackend>, PathMapper)> {
+        let kind = self.known.lock().ok()?.get(session_id).cloned()?;
+        Some(match kind {
+            KnownTab::Local => (self.local.clone(), PathMapper::Identity),
+            KnownTab::Wsl(distro) => (self.wsl.clone(), PathMapper::Wsl { distro }),
+        })
     }
 
     /// True when the tab is a plain local (Windows) terminal.
@@ -358,5 +410,28 @@ impl FilesManager {
                 .pty
                 .session_info(session_id)
                 .is_some_and(|i| i.shell != "wsl")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Final review #7: after the shell exits, local/WSL files must stay saveable.
+    #[test]
+    fn remembers_tab_kind_after_the_shell_is_gone() {
+        let m = FilesManager::new();
+        assert!(m.known_backend("pty-a").is_none());
+
+        m.remember("pty-a", KnownTab::Local);
+        let (_, map) = m.known_backend("pty-a").expect("local remembered");
+        assert!(matches!(map, PathMapper::Identity));
+
+        m.remember("pty-b", KnownTab::Wsl("Ubuntu-24.04".into()));
+        let (_, map) = m.known_backend("pty-b").expect("wsl remembered");
+        assert!(matches!(map, PathMapper::Wsl { ref distro } if distro == "Ubuntu-24.04"));
+
+        m.forget("pty-a");
+        assert!(m.known_backend("pty-a").is_none());
     }
 }

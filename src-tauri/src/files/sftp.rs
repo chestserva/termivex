@@ -8,8 +8,8 @@ use super::{
 use crate::error::{AppError, AppResult};
 use crate::ssh_manager::ClientHandler;
 use async_trait::async_trait;
-use russh::client::Handle;
-use russh::ChannelMsg;
+use russh::client::{Handle, Msg};
+use russh::{Channel, ChannelMsg};
 use russh_sftp::client::SftpSession;
 use russh_sftp::protocol::StatusCode;
 use std::sync::Arc;
@@ -38,6 +38,11 @@ pub async fn open_sftp(handle: &Handle<ClientHandler>) -> AppResult<SftpSession>
         .channel_open_session()
         .await
         .map_err(|e| AppError::Sftp(format!("Failed to open SSH channel for Files: {e}")))?;
+    open_sftp_on(channel).await
+}
+
+/// SFTP handshake on an already-open channel (no connection lock needed).
+pub async fn open_sftp_on(channel: Channel<Msg>) -> AppResult<SftpSession> {
     channel
         .request_subsystem(true, "sftp")
         .await
@@ -51,10 +56,15 @@ pub async fn open_sftp(handle: &Handle<ClientHandler>) -> AppResult<SftpSession>
 
 /// Folder of the terminal's shell on the server, or None if it can't be determined.
 pub async fn ssh_shell_cwd(handle: &Handle<ClientHandler>) -> AppResult<Option<String>> {
-    let mut channel = handle
+    let channel = handle
         .channel_open_session()
         .await
         .map_err(|e| AppError::Ssh(format!("Failed to open exec channel: {e}")))?;
+    ssh_shell_cwd_on(channel).await
+}
+
+/// Runs the folder lookup on an already-open channel (no connection lock needed).
+pub async fn ssh_shell_cwd_on(mut channel: Channel<Msg>) -> AppResult<Option<String>> {
     channel
         .exec(true, SHELL_CWD_SCRIPT)
         .await
@@ -234,7 +244,15 @@ impl FsBackend for SftpFs {
     }
 
     async fn delete(&self, path: &str, is_dir: bool) -> AppResult<DeleteOutcome> {
-        if is_dir {
+        // A symlink (even one to a folder, which the tree shows as a folder) is removed
+        // as a link. Recursing into it would delete the target's contents.
+        let is_link = self
+            .sftp
+            .symlink_metadata(path)
+            .await
+            .map(|m| m.is_symlink())
+            .unwrap_or(false);
+        if is_dir && !is_link {
             self.remove_tree(path).await?;
         } else {
             self.sftp
@@ -345,6 +363,58 @@ mod tests {
         let outcome = fs.delete(&base, true).await.unwrap();
         assert!(!outcome.recycled);
         assert!(!fs.stat(&base).await.unwrap().exists);
+    }
+
+    /// Final review #4: deleting a symlink to a folder must remove only the link.
+    #[tokio::test]
+    #[ignore = "needs the throwaway WSL sshd on 127.0.0.1:2222"]
+    async fn deleting_a_symlinked_folder_keeps_its_target() {
+        use russh::keys::{decode_secret_key, PrivateKeyWithHashAlg};
+
+        let pem = std::fs::read_to_string(r"\\wsl.localhost\Ubuntu-24.04\tmp\tx-sshd\client").unwrap();
+        let key = decode_secret_key(&pem, None).unwrap();
+        let mut handle = russh::client::connect(
+            Arc::new(russh::client::Config::default()),
+            ("127.0.0.1", 2222),
+            ClientHandler,
+        )
+        .await
+        .unwrap();
+        assert!(handle
+            .authenticate_publickey("dev", PrivateKeyWithHashAlg::new(Arc::new(key), None))
+            .await
+            .unwrap()
+            .success());
+        let fs = SftpFs { sftp: Arc::new(open_sftp(&handle).await.unwrap()) };
+
+        let base = format!("/tmp/tx-link-{}", uuid::Uuid::new_v4());
+        let target = format!("{base}/releases/1");
+        let link = format!("{base}/current");
+        fs.create_dir(&base).await.unwrap();
+        fs.create_dir(&format!("{base}/releases")).await.unwrap();
+        fs.create_dir(&target).await.unwrap();
+        fs.write_text(&format!("{target}/app.txt"), "keep me", "lf", None).await.unwrap();
+        // `current -> releases/1`, made with ln -s so argument order is unambiguous
+        let mut ch = handle.channel_open_session().await.unwrap();
+        ch.exec(true, format!("ln -s {target} {link}")).await.unwrap();
+        while let Some(msg) = ch.wait().await {
+            if matches!(msg, ChannelMsg::Eof | ChannelMsg::Close | ChannelMsg::ExitStatus { .. }) {
+                break;
+            }
+        }
+
+        let listed = fs.list_dir(&base).await.unwrap();
+        let current = listed.iter().find(|e| e.name == "current").expect("link listed");
+        assert!(current.is_symlink && current.is_dir, "UI sees the link as a folder");
+
+        fs.delete(&link, current.is_dir).await.unwrap();
+        assert!(!fs.stat(&link).await.unwrap().exists, "link removed");
+        assert_eq!(
+            fs.read_text(&format!("{target}/app.txt")).await.unwrap().text,
+            "keep me",
+            "target folder untouched"
+        );
+        fs.delete(&base, true).await.unwrap();
     }
 
     #[test]

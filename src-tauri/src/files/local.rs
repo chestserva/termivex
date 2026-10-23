@@ -7,11 +7,31 @@ use super::{
 };
 use crate::error::{AppError, AppResult};
 use async_trait::async_trait;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Write};
 use std::path::Path;
 
 pub struct LocalFs {
     pub use_recycle_bin: bool,
+}
+
+fn is_wsl_path(path: &str) -> bool {
+    super::wsl::unc_to_linux(path).is_some()
+}
+
+/// Would renaming `from` -> `to` clobber another file? Windows drives are case-insensitive,
+/// so "a.txt" -> "A.txt" is the same file; on WSL (Linux) it is a different one.
+pub fn rename_would_overwrite(from: &str, to: &str, to_exists: bool) -> bool {
+    if !to_exists {
+        return false;
+    }
+    let case_only_change = from.to_lowercase() == to.to_lowercase();
+    !(case_only_change && !is_wsl_path(to))
+}
+
+/// The Recycle Bin only covers local drives; UNC paths (network shares,
+/// `\\wsl.localhost`) are deleted permanently.
+pub fn can_recycle(path: &str) -> bool {
+    !path.starts_with(r"\\")
 }
 
 fn exists_err(path: &str) -> AppError {
@@ -105,19 +125,17 @@ impl FsBackend for LocalFs {
                 format!("'{path}' changed on disk since it was opened"),
             ));
         }
-        // Write a sibling temp file, then swap it in, so a crash never leaves half a file.
-        let target = Path::new(path);
-        let dir = target.parent().unwrap_or_else(|| Path::new("."));
-        let file_name = target
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_default();
-        let tmp = dir.join(format!(".{file_name}.terminux-{}.tmp", uuid::Uuid::new_v4()));
-        std::fs::write(&tmp, encode_text(text, line_ending))?;
-        if let Err(e) = std::fs::rename(&tmp, target) {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(e.into());
-        }
+        // Update the file itself (like VS Code): replacing it with a new file would drop
+        // the Linux mode bits on WSL (+x), break symlinks/hard links, lose ACLs, and fail
+        // on files another process holds open.
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(path)?;
+        file.write_all(&encode_text(text, line_ending))?;
+        file.flush()?;
+        drop(file);
         stat_path(path)
     }
 
@@ -142,9 +160,7 @@ impl FsBackend for LocalFs {
     }
 
     async fn rename(&self, from: &str, to: &str) -> AppResult<()> {
-        // Windows paths are case-insensitive: allow "a.txt" -> "A.txt", refuse real collisions.
-        let case_only_change = from.to_lowercase() == to.to_lowercase();
-        if !case_only_change && Path::new(to).exists() {
+        if rename_would_overwrite(from, to, Path::new(to).exists()) {
             return Err(exists_err(to));
         }
         std::fs::rename(from, to)?;
@@ -152,7 +168,7 @@ impl FsBackend for LocalFs {
     }
 
     async fn delete(&self, path: &str, is_dir: bool) -> AppResult<DeleteOutcome> {
-        if self.use_recycle_bin {
+        if self.use_recycle_bin && can_recycle(path) {
             trash::delete(path).map_err(|e| {
                 AppError::Files(format!("Could not move '{path}' to the Recycle Bin: {e}"))
             })?;
@@ -269,6 +285,70 @@ mod tests {
         fs.write_text(&p(&file), "mine", "lf", None).await.unwrap();
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "mine");
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Final review #3: saving must update the file itself, not swap in a new one.
+    #[tokio::test]
+    async fn save_updates_the_file_in_place() {
+        let root = temp_dir();
+        let fs = LocalFs { use_recycle_bin: false };
+        let file = root.join("a.txt");
+        let link = root.join("b.txt");
+        std::fs::write(&file, "old").unwrap();
+        std::fs::hard_link(&file, &link).unwrap();
+
+        fs.write_text(&p(&file), "new", "lf", None).await.unwrap();
+        assert_eq!(std::fs::read_to_string(&link).unwrap(), "new", "hard link still shares the data");
+        let leftovers: Vec<_> = std::fs::read_dir(&root)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "no temp files left behind");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Final review #3: a WSL save keeps the executable bit.
+    #[tokio::test]
+    #[ignore = "needs WSL installed"]
+    async fn wsl_save_keeps_the_file_mode() {
+        let linux = format!("/tmp/tx-mode-{}.sh", Uuid::new_v4());
+        let run = |cmd: String| {
+            std::process::Command::new("wsl.exe")
+                .args(["-e", "sh", "-c", &cmd])
+                .output()
+                .unwrap()
+        };
+        run(format!("printf 'echo hi' > {linux} && chmod 755 {linux}"));
+        let unc = crate::files::wsl::linux_to_unc("Ubuntu-24.04", &linux);
+        let fs = LocalFs { use_recycle_bin: false };
+        fs.write_text(&unc, "echo hello", "lf", None).await.unwrap();
+        let mode = String::from_utf8_lossy(&run(format!("stat -c %a {linux}")).stdout).trim().to_string();
+        run(format!("rm -f {linux}"));
+        assert_eq!(mode, "755");
+    }
+
+    /// Final review #14: a case-only rename is harmless on Windows (same file) but on WSL
+    /// `readme.md` and `README.md` are two files — renaming onto it must be refused.
+    #[test]
+    fn case_only_rename_is_allowed_only_on_case_insensitive_paths() {
+        assert!(!rename_would_overwrite(r"C:\p\readme.md", r"C:\p\README.md", true));
+        assert!(rename_would_overwrite(
+            r"\\wsl.localhost\Ubuntu-24.04\p\readme.md",
+            r"\\wsl.localhost\Ubuntu-24.04\p\README.md",
+            true
+        ));
+        assert!(rename_would_overwrite(r"C:\p\a.md", r"C:\p\b.md", true));
+        assert!(!rename_would_overwrite(r"C:\p\a.md", r"C:\p\b.md", false));
+    }
+
+    /// Final review #17: network shares (and \\wsl.localhost) have no Recycle Bin.
+    #[test]
+    fn recycle_bin_only_for_local_drives() {
+        assert!(can_recycle(r"C:\Users\dev\a.txt"));
+        assert!(can_recycle(r"D:\terminux\src"));
+        assert!(!can_recycle(r"\\server\share\a.txt"));
+        assert!(!can_recycle(r"\\wsl.localhost\Ubuntu-24.04\home\dev\a.txt"));
     }
 
     #[tokio::test]
