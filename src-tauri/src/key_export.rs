@@ -4,7 +4,7 @@
 use crate::crypto::export_private_key;
 pub use crate::crypto::ExportedKey;
 use crate::db::VaultDb;
-use crate::error::AppResult;
+use crate::error::{AppError, AppResult};
 use chrono::Local;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -29,12 +29,54 @@ pub fn key_file_name(label: &str) -> String {
     }
 }
 
-/// Writes the private key to `private_path` and the public key next to it as `<name>.pub`.
+/// Limit `path` to the current user. Private keys must not inherit a shared folder's ACL
+/// (e.g. `D:\backup` readable by all local users): that leaks the key, and Windows OpenSSH
+/// rejects such files as "UNPROTECTED PRIVATE KEY FILE".
+fn restrict_to_current_user(path: &Path, is_dir: bool) -> AppResult<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let user = std::env::var("USERNAME")
+            .map_err(|_| AppError::Crypto("Could not determine the current Windows user".into()))?;
+        let grant = if is_dir {
+            format!("{user}:(OI)(CI)F")
+        } else {
+            format!("{user}:F")
+        };
+        let out = std::process::Command::new("icacls")
+            .arg(path)
+            .args(["/inheritance:r", "/grant:r", &grant])
+            .creation_flags(0x08000000) // CREATE_NO_WINDOW
+            .output()?;
+        if !out.status.success() {
+            return Err(AppError::Crypto(format!(
+                "Could not restrict access to '{}': {}",
+                path.display(),
+                String::from_utf8_lossy(&out.stdout).trim()
+            )));
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = if is_dir { 0o700 } else { 0o600 };
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))?;
+    }
+    Ok(())
+}
+
+/// Writes the private key to `private_path` (readable by the current user only) and the
+/// public key next to it as `<name>.pub`.
 pub fn write_key_files(private_path: &Path, exported: &ExportedKey) -> AppResult<PathBuf> {
     let mut public_name = private_path.as_os_str().to_owned();
     public_name.push(".pub");
     let public_path = PathBuf::from(public_name);
     std::fs::write(private_path, &exported.private_key)?;
+    if let Err(e) = restrict_to_current_user(private_path, false) {
+        // Never leave a private key behind with open permissions
+        let _ = std::fs::remove_file(private_path);
+        return Err(e);
+    }
     std::fs::write(
         &public_path,
         format!("{}\n", exported.public_key.trim_end()),
@@ -73,6 +115,7 @@ pub fn backup_all_keys(
         n += 1;
     }
     std::fs::create_dir_all(&folder)?;
+    restrict_to_current_user(&folder, true)?;
 
     let keys = db.list_ssh_keys()?;
     let mut used: HashSet<String> = HashSet::new();
@@ -101,30 +144,81 @@ mod tests {
         dir
     }
 
-    /// The exported files must open in real OpenSSH (Windows ssh-keygen), with and without
-    /// a passphrase — that's the whole point of exporting.
+    /// The exported files must open in real OpenSSH, with and without a passphrase —
+    /// including Windows' own OpenSSH, which rejects private keys other users can read.
+    /// The folder is deliberately shared with BUILTIN\Users, like many non-system drives.
     #[test]
     #[ignore = "needs ssh-keygen on PATH"]
     fn exported_keys_open_in_openssh() {
         let dir = temp_dir();
+        #[cfg(windows)]
+        std::process::Command::new("icacls")
+            .arg(&dir)
+            .args(["/grant", "*S-1-5-32-545:(OI)(CI)R"])
+            .output()
+            .unwrap();
+        let mut tools = vec!["ssh-keygen".to_string()];
+        let windows_openssh = r"C:\Windows\System32\OpenSSH\ssh-keygen.exe";
+        if std::path::Path::new(windows_openssh).exists() {
+            tools.push(windows_openssh.to_string());
+        }
         let pair = crate::crypto::generate_ssh_keypair("ed25519", "adam@terminux").unwrap();
         for (name, pass) in [("plain", None), ("protected", Some("s3cret pass"))] {
             let exported = export_private_key(&pair.private_key_pem, None, pass).unwrap();
             let path = dir.join(name);
             write_key_files(&path, &exported).unwrap();
-            let out = std::process::Command::new("ssh-keygen")
-                .args(["-y", "-P", pass.unwrap_or(""), "-f"])
-                .arg(&path)
-                .output()
-                .expect("run ssh-keygen");
-            let derived = String::from_utf8_lossy(&out.stdout);
-            assert!(out.status.success(), "{name}: {}", String::from_utf8_lossy(&out.stderr));
-            assert_eq!(
-                derived.split_whitespace().nth(1),
-                pair.public_key.split_whitespace().nth(1),
-                "{name}: ssh-keygen derives the same public key"
-            );
+            for tool in &tools {
+                let out = std::process::Command::new(tool)
+                    .args(["-y", "-P", pass.unwrap_or(""), "-f"])
+                    .arg(&path)
+                    .output()
+                    .expect("run ssh-keygen");
+                let derived = String::from_utf8_lossy(&out.stdout);
+                assert!(
+                    out.status.success(),
+                    "{tool} / {name}: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                assert_eq!(
+                    derived.split_whitespace().nth(1),
+                    pair.public_key.split_whitespace().nth(1),
+                    "{tool} / {name}: derives the same public key"
+                );
+            }
         }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Security review: a private key saved into a folder that other users can read
+    /// (e.g. D:\backup) must still end up readable by the current user only — otherwise
+    /// it leaks, and Windows OpenSSH refuses it as "UNPROTECTED PRIVATE KEY FILE".
+    #[cfg(windows)]
+    #[test]
+    fn private_key_files_are_private_even_in_shared_folders() {
+        let dir = temp_dir();
+        // Make the folder readable by every local user, like many non-system drives
+        let granted = std::process::Command::new("icacls")
+            .arg(&dir)
+            .args(["/grant", "*S-1-5-32-545:(OI)(CI)R"]) // BUILTIN\Users
+            .output()
+            .unwrap();
+        assert!(granted.status.success());
+
+        let exported = ExportedKey {
+            private_key: "-----BEGIN OPENSSH PRIVATE KEY-----\nabc\n-----END OPENSSH PRIVATE KEY-----\n".into(),
+            public_key: "ssh-ed25519 AAAA adam".into(),
+        };
+        let private = dir.join("adam");
+        write_key_files(&private, &exported).unwrap();
+
+        let acl = String::from_utf8_lossy(
+            &std::process::Command::new("icacls").arg(&private).output().unwrap().stdout,
+        )
+        .to_string();
+        let user = std::env::var("USERNAME").unwrap();
+        assert!(!acl.contains("BUILTIN\\Users"), "other users can read the key:\n{acl}");
+        assert!(acl.contains(&user), "owner lost access:\n{acl}");
+        assert_eq!(std::fs::read_to_string(&private).unwrap(), exported.private_key);
         let _ = std::fs::remove_dir_all(dir);
     }
 
