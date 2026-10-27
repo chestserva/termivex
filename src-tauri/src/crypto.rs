@@ -156,9 +156,115 @@ pub fn inspect_private_key(
     Ok((alg, pub_openssh, fingerprint))
 }
 
+/// A vault key as standard OpenSSH files, usable by `ssh -i`, VS Code, etc.
+#[derive(Debug, Clone)]
+pub struct ExportedKey {
+    pub private_key: String,
+    pub public_key: String,
+}
+
+/// Export a vault key in OpenSSH format.
+/// - `new_passphrase` set: the file is encrypted with it (replacing any original one).
+/// - Otherwise a key imported with a passphrase keeps that passphrase, and a key without
+///   one is written unencrypted.
+pub fn export_private_key(
+    stored_pem: &str,
+    stored_passphrase: Option<&str>,
+    new_passphrase: Option<&str>,
+) -> AppResult<ExportedKey> {
+    let stored_pass = stored_passphrase.filter(|s| !s.is_empty());
+    let new_pass = new_passphrase.filter(|s| !s.is_empty());
+    let key = decode_secret_key(stored_pem.trim(), stored_pass)
+        .map_err(|e| AppError::Crypto(format!("Could not read the stored key: {e}")))?;
+
+    let to_write = match (new_pass, stored_pass) {
+        (Some(pass), _) => key
+            .encrypt(&mut safe_rng(), pass)
+            .map_err(|e| AppError::Crypto(format!("Could not encrypt the exported key: {e}")))?,
+        (None, Some(original)) => key
+            .encrypt(&mut safe_rng(), original)
+            .map_err(|e| AppError::Crypto(format!("Could not encrypt the exported key: {e}")))?,
+        (None, None) => key.clone(),
+    };
+    let private_key = to_write
+        .to_openssh(LineEnding::LF)
+        .map_err(|e| AppError::Crypto(format!("Could not serialize the key: {e}")))?
+        .to_string();
+    let public_key = key
+        .public_key()
+        .to_openssh()
+        .map_err(|e| AppError::Crypto(format!("Could not serialize the public key: {e}")))?;
+
+    Ok(ExportedKey {
+        private_key,
+        public_key,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn fingerprint_of(pem: &str, pass: Option<&str>) -> String {
+        decode_secret_key(pem, pass)
+            .expect("decode exported key")
+            .public_key()
+            .fingerprint(ssh_key::HashAlg::Sha256)
+            .to_string()
+    }
+
+    #[test]
+    fn export_with_a_new_passphrase_needs_it_to_open() {
+        let pair = generate_ssh_keypair("ed25519", "adam@terminux").unwrap();
+        let out = export_private_key(&pair.private_key_pem, None, Some("s3cret")).unwrap();
+        assert!(
+            decode_secret_key(&out.private_key, None).is_err(),
+            "must be encrypted"
+        );
+        assert_eq!(
+            fingerprint_of(&out.private_key, Some("s3cret")),
+            pair.fingerprint
+        );
+        assert_eq!(
+            out.public_key.split_whitespace().nth(1),
+            pair.public_key.split_whitespace().nth(1)
+        );
+    }
+
+    #[test]
+    fn export_without_a_passphrase_is_usable_directly() {
+        let pair = generate_ssh_keypair("ed25519", "adam@terminux").unwrap();
+        let out = export_private_key(&pair.private_key_pem, None, None).unwrap();
+        assert!(out
+            .private_key
+            .starts_with("-----BEGIN OPENSSH PRIVATE KEY-----"));
+        assert_eq!(fingerprint_of(&out.private_key, None), pair.fingerprint);
+    }
+
+    #[test]
+    fn export_keeps_an_imported_keys_original_passphrase() {
+        let pair = generate_ssh_keypair("ed25519", "imported").unwrap();
+        let protected = export_private_key(&pair.private_key_pem, None, Some("orig"))
+            .unwrap()
+            .private_key;
+        // as stored for an imported, passphrase-protected key: PEM + its passphrase
+        let out = export_private_key(&protected, Some("orig"), None).unwrap();
+        assert!(
+            decode_secret_key(&out.private_key, None).is_err(),
+            "still encrypted"
+        );
+        assert_eq!(
+            fingerprint_of(&out.private_key, Some("orig")),
+            pair.fingerprint
+        );
+        // ...and a new passphrase replaces the old one
+        let renewed = export_private_key(&protected, Some("orig"), Some("new")).unwrap();
+        assert_eq!(
+            fingerprint_of(&renewed.private_key, Some("new")),
+            pair.fingerprint
+        );
+        assert!(decode_secret_key(&renewed.private_key, Some("orig")).is_err());
+    }
 
     #[test]
     fn test_vault_encrypt_decrypt_roundtrip() {

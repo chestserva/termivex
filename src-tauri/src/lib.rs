@@ -4,6 +4,7 @@ pub mod db;
 pub mod error;
 pub mod files;
 pub mod forward_manager;
+pub mod key_export;
 pub mod pty_manager;
 pub mod sftp_manager;
 pub mod ssh_manager;
@@ -98,6 +99,48 @@ fn import_ssh_key(
 #[tauri::command]
 fn delete_ssh_key(state: State<'_, AppState>, id: String) -> AppResult<()> {
     state.db.delete_ssh_key(&id)
+}
+
+/// Write one key as OpenSSH files at `path` (+ `.pub`); returns the `.pub` path.
+/// Overwrites: the Save As dialog already asked the user.
+#[tauri::command]
+fn export_ssh_key(
+    state: State<'_, AppState>,
+    id: String,
+    path: String,
+    passphrase: Option<String>,
+) -> AppResult<String> {
+    let public = key_export::export_key_to(
+        &state.db,
+        &id,
+        std::path::Path::new(&path),
+        passphrase.as_deref(),
+    )?;
+    Ok(public.to_string_lossy().to_string())
+}
+
+#[derive(serde::Serialize)]
+struct KeyBackupResult {
+    folder: String,
+    count: usize,
+}
+
+/// Write every key into a new `terminux-keys-<timestamp>` folder inside `dir`.
+#[tauri::command]
+fn backup_ssh_keys(
+    state: State<'_, AppState>,
+    dir: String,
+    passphrase: Option<String>,
+) -> AppResult<KeyBackupResult> {
+    let (folder, count) = key_export::backup_all_keys(
+        &state.db,
+        std::path::Path::new(&dir),
+        passphrase.as_deref(),
+    )?;
+    Ok(KeyBackupResult {
+        folder: folder.to_string_lossy().to_string(),
+        count,
+    })
 }
 
 // --- TERMINAL SESSIONS (LOCAL CONPTY, SSH CONFIG / CLOUDFLARE TUNNEL, & REMOTE SSH) ---
@@ -429,6 +472,7 @@ fn window_close(app: AppHandle) {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
@@ -471,6 +515,8 @@ pub fn run() {
             generate_ssh_key,
             import_ssh_key,
             delete_ssh_key,
+            export_ssh_key,
+            backup_ssh_keys,
             list_ssh_config_hosts,
             spawn_ssh_config_host,
             spawn_local_shell,

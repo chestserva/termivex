@@ -54,6 +54,11 @@ export const tauriApi = {
       passphrase: passphrase || null,
     }),
   deleteSshKey: (id: string) => invoke<void>("delete_ssh_key", { id }),
+  /** Writes `path` (private) and `path.pub`; resolves to the .pub path */
+  exportSshKey: (id: string, path: string, passphrase: string | null) =>
+    invoke<string>("export_ssh_key", { id, path, passphrase }),
+  backupSshKeys: (dir: string, passphrase: string | null) =>
+    invoke<{ folder: string; count: number }>("backup_ssh_keys", { dir, passphrase }),
 
   // Terminal Sessions (Local PTY, SSH Config / Cloudflare Tunnel, & Remote SSH)
   listSshConfigHosts: () => invoke<SshConfigHost[]>("list_ssh_config_hosts"),
