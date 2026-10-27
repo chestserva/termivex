@@ -2,8 +2,8 @@
 //! shell's folder via a hidden exec channel on that same connection.
 
 use super::{
-    decode_text, encode_text, files_err, is_stale, DeleteOutcome, FileContent, FileEntry,
-    FileStat, FsBackend, ERR_CONFLICT, ERR_EXISTS, ERR_TOO_LARGE, MAX_EDITABLE_BYTES,
+    decode_text, encode_text, files_err, is_stale, DeleteOutcome, FileContent, FileEntry, FileStat,
+    FsBackend, ERR_CONFLICT, ERR_EXISTS, ERR_TOO_LARGE, MAX_EDITABLE_BYTES,
 };
 use crate::error::{AppError, AppResult};
 use crate::ssh_manager::ClientHandler;
@@ -137,7 +137,11 @@ impl FsBackend for SftpFs {
             let is_symlink = meta.is_symlink();
             // Follow symlinks so linked folders can be expanded
             let is_dir = if is_symlink {
-                self.sftp.metadata(full.clone()).await.map(|m| m.is_dir()).unwrap_or(false)
+                self.sftp
+                    .metadata(full.clone())
+                    .await
+                    .map(|m| m.is_dir())
+                    .unwrap_or(false)
             } else {
                 meta.is_dir()
             };
@@ -167,7 +171,10 @@ impl FsBackend for SftpFs {
         if meta.len() > MAX_EDITABLE_BYTES {
             return Err(files_err(
                 ERR_TOO_LARGE,
-                format!("File is {} bytes; the editor opens files up to 5 MB", meta.len()),
+                format!(
+                    "File is {} bytes; the editor opens files up to 5 MB",
+                    meta.len()
+                ),
             ));
         }
         let mut file = self
@@ -291,7 +298,10 @@ mod tests {
 
     #[test]
     fn sftp_mtime_is_reported_in_ms() {
-        assert_eq!(mtime_seconds_to_ms(Some(1_700_000_000)), Some(1_700_000_000_000));
+        assert_eq!(
+            mtime_seconds_to_ms(Some(1_700_000_000)),
+            Some(1_700_000_000_000)
+        );
         assert_eq!(mtime_seconds_to_ms(None), None);
     }
 
@@ -330,15 +340,25 @@ mod tests {
 
         shell.data(&b"cd /tmp\n"[..]).await.unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(800)).await;
-        assert_eq!(ssh_shell_cwd(&handle).await.unwrap().as_deref(), Some("/tmp"));
+        assert_eq!(
+            ssh_shell_cwd(&handle).await.unwrap().as_deref(),
+            Some("/tmp")
+        );
 
         // SFTP CRUD on the same connection
-        let fs = SftpFs { sftp: Arc::new(open_sftp(&handle).await.expect("sftp")) };
+        let fs = SftpFs {
+            sftp: Arc::new(open_sftp(&handle).await.expect("sftp")),
+        };
         let base = format!("/tmp/tx-sftp-{}", uuid::Uuid::new_v4());
         let file = format!("{base}/my notes.txt");
         fs.create_dir(&base).await.unwrap();
         fs.create_file(&file).await.unwrap();
-        assert!(fs.create_file(&file).await.unwrap_err().to_string().starts_with("EXISTS"));
+        assert!(fs
+            .create_file(&file)
+            .await
+            .unwrap_err()
+            .to_string()
+            .starts_with("EXISTS"));
 
         let written = fs.write_text(&file, "x\ny", "crlf", None).await.unwrap();
         let read = fs.read_text(&file).await.unwrap();
@@ -357,7 +377,13 @@ mod tests {
         fs.create_dir(&format!("{base}/sub")).await.unwrap();
         let renamed = format!("{base}/sub/renamed.txt");
         fs.rename(&file, &renamed).await.unwrap();
-        let names: Vec<String> = fs.list_dir(&base).await.unwrap().into_iter().map(|e| e.name).collect();
+        let names: Vec<String> = fs
+            .list_dir(&base)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|e| e.name)
+            .collect();
         assert_eq!(names, vec!["sub".to_string()]);
 
         let outcome = fs.delete(&base, true).await.unwrap();
@@ -371,7 +397,8 @@ mod tests {
     async fn deleting_a_symlinked_folder_keeps_its_target() {
         use russh::keys::{decode_secret_key, PrivateKeyWithHashAlg};
 
-        let pem = std::fs::read_to_string(r"\\wsl.localhost\Ubuntu-24.04\tmp\tx-sshd\client").unwrap();
+        let pem =
+            std::fs::read_to_string(r"\\wsl.localhost\Ubuntu-24.04\tmp\tx-sshd\client").unwrap();
         let key = decode_secret_key(&pem, None).unwrap();
         let mut handle = russh::client::connect(
             Arc::new(russh::client::Config::default()),
@@ -385,7 +412,9 @@ mod tests {
             .await
             .unwrap()
             .success());
-        let fs = SftpFs { sftp: Arc::new(open_sftp(&handle).await.unwrap()) };
+        let fs = SftpFs {
+            sftp: Arc::new(open_sftp(&handle).await.unwrap()),
+        };
 
         let base = format!("/tmp/tx-link-{}", uuid::Uuid::new_v4());
         let target = format!("{base}/releases/1");
@@ -393,24 +422,40 @@ mod tests {
         fs.create_dir(&base).await.unwrap();
         fs.create_dir(&format!("{base}/releases")).await.unwrap();
         fs.create_dir(&target).await.unwrap();
-        fs.write_text(&format!("{target}/app.txt"), "keep me", "lf", None).await.unwrap();
+        fs.write_text(&format!("{target}/app.txt"), "keep me", "lf", None)
+            .await
+            .unwrap();
         // `current -> releases/1`, made with ln -s so argument order is unambiguous
         let mut ch = handle.channel_open_session().await.unwrap();
-        ch.exec(true, format!("ln -s {target} {link}")).await.unwrap();
+        ch.exec(true, format!("ln -s {target} {link}"))
+            .await
+            .unwrap();
         while let Some(msg) = ch.wait().await {
-            if matches!(msg, ChannelMsg::Eof | ChannelMsg::Close | ChannelMsg::ExitStatus { .. }) {
+            if matches!(
+                msg,
+                ChannelMsg::Eof | ChannelMsg::Close | ChannelMsg::ExitStatus { .. }
+            ) {
                 break;
             }
         }
 
         let listed = fs.list_dir(&base).await.unwrap();
-        let current = listed.iter().find(|e| e.name == "current").expect("link listed");
-        assert!(current.is_symlink && current.is_dir, "UI sees the link as a folder");
+        let current = listed
+            .iter()
+            .find(|e| e.name == "current")
+            .expect("link listed");
+        assert!(
+            current.is_symlink && current.is_dir,
+            "UI sees the link as a folder"
+        );
 
         fs.delete(&link, current.is_dir).await.unwrap();
         assert!(!fs.stat(&link).await.unwrap().exists, "link removed");
         assert_eq!(
-            fs.read_text(&format!("{target}/app.txt")).await.unwrap().text,
+            fs.read_text(&format!("{target}/app.txt"))
+                .await
+                .unwrap()
+                .text,
             "keep me",
             "target folder untouched"
         );

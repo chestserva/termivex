@@ -112,7 +112,10 @@ mod tests {
         // the inner processes outlive cmd /c; clean them up by name is not safe, they exit on timeout
 
         assert_eq!(typed_nested.as_deref(), Some("ssh"));
-        assert_eq!(tool_nested, None, "grandchild ssh (like git push) is not nested");
+        assert_eq!(
+            tool_nested, None,
+            "grandchild ssh (like git push) is not nested"
+        );
         assert_eq!(tool_children, vec!["cmd.exe".to_string()]);
     }
 
@@ -128,7 +131,10 @@ mod tests {
         let nested = nested_program(child.id());
         let _ = child.kill();
 
-        assert!(names.iter().any(|n| n == "ping.exe"), "descendants: {names:?}");
+        assert!(
+            names.iter().any(|n| n == "ping.exe"),
+            "descendants: {names:?}"
+        );
         assert_eq!(nested, None);
     }
 }

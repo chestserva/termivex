@@ -127,7 +127,10 @@ pub fn files_reveal(
     path: String,
 ) -> AppResult<()> {
     if !state.files.is_local(&state, &target.session_id) {
-        return Err(files_err(ERR_UNSUPPORTED, "Reveal in Explorer works for local tabs only"));
+        return Err(files_err(
+            ERR_UNSUPPORTED,
+            "Reveal in Explorer works for local tabs only",
+        ));
     }
     let mut cmd = std::process::Command::new("explorer.exe");
     #[cfg(windows)]

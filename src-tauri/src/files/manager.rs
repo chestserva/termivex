@@ -9,12 +9,14 @@ use std::time::Duration;
 const SSH_CWD_TIMEOUT: Duration = Duration::from_secs(5);
 const SSH_SFTP_TIMEOUT: Duration = Duration::from_secs(15);
 use super::watch::LocalWatcher;
-use crate::ssh_manager::{connect_and_authenticate, ClientHandler};
-use russh::client::Handle;
 use super::wsl::{linux_to_unc, unc_to_linux, wsl_cwd};
-use super::{files_err, FileEntry, FileStat, FilesContext, FilesTarget, FsBackend, ERR_UNSUPPORTED};
+use super::{
+    files_err, FileEntry, FileStat, FilesContext, FilesTarget, FsBackend, ERR_UNSUPPORTED,
+};
 use crate::error::AppResult;
+use crate::ssh_manager::{connect_and_authenticate, ClientHandler};
 use crate::AppState;
+use russh::client::Handle;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
@@ -28,7 +30,9 @@ const SSHCFG_REASON: &str =
 pub enum PathMapper {
     Identity,
     /// UI paths are Linux paths (`/home/dev/app`); disk paths are `\\wsl.localhost\<distro>\...`
-    Wsl { distro: String },
+    Wsl {
+        distro: String,
+    },
 }
 
 impl PathMapper {
@@ -108,8 +112,12 @@ impl Default for FilesManager {
 impl FilesManager {
     pub fn new() -> Self {
         Self {
-            local: Arc::new(LocalFs { use_recycle_bin: true }),
-            wsl: Arc::new(LocalFs { use_recycle_bin: false }),
+            local: Arc::new(LocalFs {
+                use_recycle_bin: true,
+            }),
+            wsl: Arc::new(LocalFs {
+                use_recycle_bin: false,
+            }),
             wsl_distros: Mutex::new(HashMap::new()),
             watchers: Mutex::new(HashMap::new()),
             sftp: Mutex::new(HashMap::new()),
@@ -145,9 +153,17 @@ impl FilesManager {
             let session = tokio::time::timeout(SSH_SFTP_TIMEOUT, open_sftp_on(channel))
                 .await
                 .map_err(|_| files_err("SSH", "SFTP did not respond in time"))??;
-            let fs = Arc::new(SftpFs { sftp: Arc::new(session) });
+            let fs = Arc::new(SftpFs {
+                sftp: Arc::new(session),
+            });
             if let Ok(mut m) = self.sftp.lock() {
-                m.insert(id.to_string(), SftpEntry { fs: fs.clone(), _own_connection: None });
+                m.insert(
+                    id.to_string(),
+                    SftpEntry {
+                        fs: fs.clone(),
+                        _own_connection: None,
+                    },
+                );
             }
             return Ok(fs);
         }
@@ -174,11 +190,16 @@ impl FilesManager {
         let session = tokio::time::timeout(SSH_SFTP_TIMEOUT, open_sftp(&handle))
             .await
             .map_err(|_| files_err("SSH", "SFTP did not respond in time"))??;
-        let fs = Arc::new(SftpFs { sftp: Arc::new(session) });
+        let fs = Arc::new(SftpFs {
+            sftp: Arc::new(session),
+        });
         if let Ok(mut m) = self.sftp.lock() {
             m.insert(
                 key,
-                SftpEntry { fs: fs.clone(), _own_connection: Some(Arc::new(handle)) },
+                SftpEntry {
+                    fs: fs.clone(),
+                    _own_connection: Some(Arc::new(handle)),
+                },
             );
         }
         Ok(fs)
@@ -194,7 +215,11 @@ impl FilesManager {
         let home = match cached_home {
             Some(h) => h,
             None => {
-                let h = fs.sftp.canonicalize(".").await.unwrap_or_else(|_| "/".into());
+                let h = fs
+                    .sftp
+                    .canonicalize(".")
+                    .await
+                    .unwrap_or_else(|_| "/".into());
                 if let Ok(mut m) = self.ssh_homes.lock() {
                     m.insert(id.to_string(), h.clone());
                 }
@@ -209,7 +234,10 @@ impl FilesManager {
             };
             ssh_shell_cwd_on(channel).await.ok().flatten()
         };
-        let cwd = tokio::time::timeout(SSH_CWD_TIMEOUT, cwd).await.ok().flatten();
+        let cwd = tokio::time::timeout(SSH_CWD_TIMEOUT, cwd)
+            .await
+            .ok()
+            .flatten();
         Ok(FilesContext {
             kind: "ssh".into(),
             cwd: Some(cwd.unwrap_or_else(|| home.clone())),
@@ -370,7 +398,11 @@ impl FilesManager {
         };
         match info {
             Some(info) if info.shell == "wsl" => {
-                let cached = self.wsl_distros.lock().ok().and_then(|m| m.get(id).cloned());
+                let cached = self
+                    .wsl_distros
+                    .lock()
+                    .ok()
+                    .and_then(|m| m.get(id).cloned());
                 let distro = match cached {
                     Some(d) => d,
                     None => self.lookup_wsl(id).await?.distro,
@@ -383,9 +415,9 @@ impl FilesManager {
                 Ok((self.local.clone(), PathMapper::Identity))
             }
             // The shell exited but the tab (and its editors) is still open
-            None => self.known_backend(id).ok_or_else(|| {
-                files_err(ERR_UNSUPPORTED, "Files isn't available for this tab")
-            }),
+            None => self
+                .known_backend(id)
+                .ok_or_else(|| files_err(ERR_UNSUPPORTED, "Files isn't available for this tab")),
         }
     }
 

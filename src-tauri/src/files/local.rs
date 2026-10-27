@@ -63,7 +63,9 @@ impl FsBackend for LocalFs {
     async fn list_dir(&self, path: &str) -> AppResult<Vec<FileEntry>> {
         let mut entries = Vec::new();
         for item in std::fs::read_dir(path)?.flatten() {
-            let Ok(file_type) = item.file_type() else { continue };
+            let Ok(file_type) = item.file_type() else {
+                continue;
+            };
             let full = item.path();
             let is_symlink = file_type.is_symlink();
             // Follow symlinks for is_dir/size so linked folders can be expanded
@@ -98,7 +100,10 @@ impl FsBackend for LocalFs {
         if meta.len() > MAX_EDITABLE_BYTES {
             return Err(files_err(
                 ERR_TOO_LARGE,
-                format!("File is {} bytes; the editor opens files up to 5 MB", meta.len()),
+                format!(
+                    "File is {} bytes; the editor opens files up to 5 MB",
+                    meta.len()
+                ),
             ));
         }
         let bytes = std::fs::read(path)?;
@@ -211,7 +216,9 @@ mod tests {
     #[tokio::test]
     async fn crud_roundtrip_with_spaces_and_unicode() {
         let root = temp_dir();
-        let fs = LocalFs { use_recycle_bin: false };
+        let fs = LocalFs {
+            use_recycle_bin: false,
+        };
         let dir = root.join("My Projects");
         let file = dir.join("café.ts");
 
@@ -235,7 +242,9 @@ mod tests {
     #[tokio::test]
     async fn create_and_rename_refuse_to_overwrite() {
         let root = temp_dir();
-        let fs = LocalFs { use_recycle_bin: false };
+        let fs = LocalFs {
+            use_recycle_bin: false,
+        };
         let a = root.join("a.txt");
         let b = root.join("b.txt");
         std::fs::write(&a, "A").unwrap();
@@ -252,7 +261,9 @@ mod tests {
     #[tokio::test]
     async fn crlf_is_preserved() {
         let root = temp_dir();
-        let fs = LocalFs { use_recycle_bin: false };
+        let fs = LocalFs {
+            use_recycle_bin: false,
+        };
         let file = root.join("w.txt");
         std::fs::write(&file, "x\r\ny\r\n").unwrap();
 
@@ -270,7 +281,9 @@ mod tests {
     #[tokio::test]
     async fn stale_write_is_a_conflict() {
         let root = temp_dir();
-        let fs = LocalFs { use_recycle_bin: false };
+        let fs = LocalFs {
+            use_recycle_bin: false,
+        };
         let file = root.join("c.txt");
         std::fs::write(&file, "original").unwrap();
         let old_mtime = fs.read_text(&p(&file)).await.unwrap().mtime_ms;
@@ -291,14 +304,20 @@ mod tests {
     #[tokio::test]
     async fn save_updates_the_file_in_place() {
         let root = temp_dir();
-        let fs = LocalFs { use_recycle_bin: false };
+        let fs = LocalFs {
+            use_recycle_bin: false,
+        };
         let file = root.join("a.txt");
         let link = root.join("b.txt");
         std::fs::write(&file, "old").unwrap();
         std::fs::hard_link(&file, &link).unwrap();
 
         fs.write_text(&p(&file), "new", "lf", None).await.unwrap();
-        assert_eq!(std::fs::read_to_string(&link).unwrap(), "new", "hard link still shares the data");
+        assert_eq!(
+            std::fs::read_to_string(&link).unwrap(),
+            "new",
+            "hard link still shares the data"
+        );
         let leftovers: Vec<_> = std::fs::read_dir(&root)
             .unwrap()
             .flatten()
@@ -321,9 +340,13 @@ mod tests {
         };
         run(format!("printf 'echo hi' > {linux} && chmod 755 {linux}"));
         let unc = crate::files::wsl::linux_to_unc("Ubuntu-24.04", &linux);
-        let fs = LocalFs { use_recycle_bin: false };
+        let fs = LocalFs {
+            use_recycle_bin: false,
+        };
         fs.write_text(&unc, "echo hello", "lf", None).await.unwrap();
-        let mode = String::from_utf8_lossy(&run(format!("stat -c %a {linux}")).stdout).trim().to_string();
+        let mode = String::from_utf8_lossy(&run(format!("stat -c %a {linux}")).stdout)
+            .trim()
+            .to_string();
         run(format!("rm -f {linux}"));
         assert_eq!(mode, "755");
     }
@@ -332,7 +355,11 @@ mod tests {
     /// `readme.md` and `README.md` are two files — renaming onto it must be refused.
     #[test]
     fn case_only_rename_is_allowed_only_on_case_insensitive_paths() {
-        assert!(!rename_would_overwrite(r"C:\p\readme.md", r"C:\p\README.md", true));
+        assert!(!rename_would_overwrite(
+            r"C:\p\readme.md",
+            r"C:\p\README.md",
+            true
+        ));
         assert!(rename_would_overwrite(
             r"\\wsl.localhost\Ubuntu-24.04\p\readme.md",
             r"\\wsl.localhost\Ubuntu-24.04\p\README.md",
@@ -354,7 +381,9 @@ mod tests {
     #[tokio::test]
     async fn binary_and_large_files_are_refused() {
         let root = temp_dir();
-        let fs = LocalFs { use_recycle_bin: false };
+        let fs = LocalFs {
+            use_recycle_bin: false,
+        };
         let bin = root.join("x.bin");
         std::fs::write(&bin, [b'a', 0u8, b'b']).unwrap();
         assert!(err_string(fs.read_text(&p(&bin)).await).starts_with("BINARY"));
@@ -368,7 +397,9 @@ mod tests {
     #[tokio::test]
     async fn list_dir_is_one_level() {
         let root = temp_dir();
-        let fs = LocalFs { use_recycle_bin: false };
+        let fs = LocalFs {
+            use_recycle_bin: false,
+        };
         std::fs::create_dir_all(root.join("a").join("b")).unwrap();
         std::fs::write(root.join("a").join("b").join("c.txt"), "deep").unwrap();
 
@@ -382,7 +413,9 @@ mod tests {
     #[tokio::test]
     async fn missing_path_stat() {
         let root = temp_dir();
-        let fs = LocalFs { use_recycle_bin: false };
+        let fs = LocalFs {
+            use_recycle_bin: false,
+        };
         let stat = fs.stat(&p(&root.join("nope.txt"))).await.unwrap();
         assert!(!stat.exists);
         let _ = std::fs::remove_dir_all(root);
