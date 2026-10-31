@@ -1,4 +1,5 @@
 use crate::error::{AppError, AppResult};
+use crate::utf8_stream::Utf8Stream;
 use portable_pty::{native_pty_system, CommandBuilder, MasterPty, PtySize};
 use serde::Serialize;
 use std::collections::HashMap;
@@ -274,11 +275,12 @@ impl PtyManager {
         let sessions_ref = self.sessions.clone();
         std::thread::spawn(move || {
             let mut buf = [0u8; 4096];
+            let mut decoder = Utf8Stream::new();
             loop {
                 match reader.read(&mut buf) {
                     Ok(0) => break,
                     Ok(n) => {
-                        let text = String::from_utf8_lossy(&buf[..n]).to_string();
+                        let text = decoder.decode(&buf[..n]);
                         let _ = app.emit(
                             "terminal-output",
                             TerminalOutputPayload {
@@ -394,11 +396,12 @@ impl PtyManager {
             );
 
             let mut buf = [0u8; 4096];
+            let mut decoder = Utf8Stream::new();
             loop {
                 match reader.read(&mut buf) {
                     Ok(0) => break,
                     Ok(n) => {
-                        let text = String::from_utf8_lossy(&buf[..n]).to_string();
+                        let text = decoder.decode(&buf[..n]);
                         let _ = app.emit(
                             "terminal-output",
                             TerminalOutputPayload {

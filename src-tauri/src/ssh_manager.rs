@@ -1,6 +1,7 @@
 use crate::db::{HostConfig, VaultDb};
 use crate::error::{AppError, AppResult};
 use crate::pty_manager::{TerminalExitPayload, TerminalOutputPayload};
+use crate::utf8_stream::Utf8Stream;
 use russh::client::{self, Config, Handle};
 use russh::keys::{decode_secret_key, PrivateKeyWithHashAlg, PublicKeyOrCertificate};
 use russh::{ChannelMsg, ChannelWriteHalf, Disconnect};
@@ -179,11 +180,13 @@ impl SshManager {
             }
 
             let mut exit_code: Option<u32> = None;
+            let mut stdout_decoder = Utf8Stream::new();
+            let mut stderr_decoder = Utf8Stream::new();
 
             while let Some(msg) = read_half.wait().await {
                 match msg {
                     ChannelMsg::Data { ref data } => {
-                        let text = String::from_utf8_lossy(data).to_string();
+                        let text = stdout_decoder.decode(data);
                         let _ = app.emit(
                             "terminal-output",
                             TerminalOutputPayload {
@@ -193,7 +196,7 @@ impl SshManager {
                         );
                     }
                     ChannelMsg::ExtendedData { ref data, .. } => {
-                        let text = String::from_utf8_lossy(data).to_string();
+                        let text = stderr_decoder.decode(data);
                         let _ = app.emit(
                             "terminal-output",
                             TerminalOutputPayload {

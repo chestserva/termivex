@@ -8,6 +8,7 @@ pub mod key_export;
 pub mod pty_manager;
 pub mod sftp_manager;
 pub mod ssh_manager;
+pub mod utf8_stream;
 pub mod vault_transfer;
 
 use db::{
