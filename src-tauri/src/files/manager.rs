@@ -1,7 +1,7 @@
 //! Resolves a terminal tab (`FilesTarget`) to the backend that serves its files.
 
 use super::local::LocalFs;
-use super::nested::nested_program;
+use super::nested::{nested_program, process_cwd};
 use super::sftp::{open_sftp, open_sftp_on, ssh_shell_cwd_on, SftpFs};
 use std::time::Duration;
 
@@ -60,6 +60,14 @@ impl PathMapper {
     pub fn stat_to_ui(&self, mut stat: FileStat) -> FileStat {
         stat.path = self.to_ui(&stat.path);
         stat
+    }
+}
+
+fn native_path_style() -> &'static str {
+    if cfg!(windows) {
+        "windows"
+    } else {
+        "posix"
     }
 }
 
@@ -311,7 +319,7 @@ impl FilesManager {
             kind: "unsupported".into(),
             cwd: None,
             home: None,
-            path_style: "windows".into(),
+            path_style: native_path_style().into(),
             reason: Some(reason.to_string()),
         }
     }
@@ -365,16 +373,19 @@ impl FilesManager {
                 kind: "nested".into(),
                 cwd: None,
                 home: None,
-                path_style: "windows".into(),
+                path_style: native_path_style().into(),
                 reason: Some(NESTED_REASON.into()),
             });
         }
 
         Ok(FilesContext {
             kind: "local".into(),
-            cwd: None,
-            home: std::env::var("USERPROFILE").ok(),
-            path_style: "windows".into(),
+            // Windows shells report their folder via OSC 9;9 to the UI instead
+            cwd: info.pid.and_then(process_cwd),
+            home: std::env::var("USERPROFILE")
+                .or_else(|_| std::env::var("HOME"))
+                .ok(),
+            path_style: native_path_style().into(),
             reason: None,
         })
     }

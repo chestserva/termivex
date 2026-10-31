@@ -16,6 +16,8 @@ import {
   MoreHorizontal,
   FolderPlus,
   Pencil,
+  Download,
+  Upload,
 } from "lucide-react";
 import type { WorkspaceTab } from "../types/models";
 import { tauriApi } from "../services/tauriApi";
@@ -33,6 +35,8 @@ interface TopTabBarProps {
   onNewLocalTerminal: () => void;
   onToggleSidebar: () => void;
   onRequestClose?: () => void;
+  onExportVault: () => void;
+  onImportVault: () => void;
 }
 
 export const TopTabBar: React.FC<TopTabBarProps> = ({
@@ -48,6 +52,8 @@ export const TopTabBar: React.FC<TopTabBarProps> = ({
   onNewLocalTerminal,
   onToggleSidebar,
   onRequestClose,
+  onExportVault,
+  onImportVault,
 }) => {
   // "⋯" tab menu, positioned from the clicked button so it can't be clipped by the tab strip
   const [tabMenu, setTabMenu] = useState<{ tabId: string; x: number; y: number } | null>(null);
@@ -260,11 +266,32 @@ export const TopTabBar: React.FC<TopTabBarProps> = ({
                       Personal Vault
                     </div>
                     <div className="text-[10px] text-ok-soft">
-                      AES-256-GCM • ~/.ssh/config synced
+                      ChaCha20-Poly1305 • ~/.ssh/config synced
                     </div>
                   </div>
                 </div>
                 <span className="w-2 h-2 rounded-full bg-ok-soft" />
+              </button>
+              <div className="h-px bg-line-subtle my-1.5 mx-1" />
+              <button
+                onClick={() => {
+                  setVaultDropdownOpen(false);
+                  onExportVault();
+                }}
+                className="w-full px-2.5 py-2 rounded-lg flex items-center gap-2.5 text-soft hover:text-fg hover:bg-surface transition cursor-pointer"
+              >
+                <Download className="w-3.5 h-3.5 text-accent-soft" />
+                Export Vault…
+              </button>
+              <button
+                onClick={() => {
+                  setVaultDropdownOpen(false);
+                  onImportVault();
+                }}
+                className="w-full px-2.5 py-2 rounded-lg flex items-center gap-2.5 text-soft hover:text-fg hover:bg-surface transition cursor-pointer"
+              >
+                <Upload className="w-3.5 h-3.5 text-accent-soft" />
+                Import Vault…
               </button>
             </div>
           )}

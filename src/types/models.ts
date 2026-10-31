@@ -76,7 +76,8 @@ export interface SnippetRecord {
   created_at: string;
 }
 
-export type LocalShell = "powershell" | "cmd" | "wsl";
+/** "system" is the user's login shell on Linux */
+export type LocalShell = "powershell" | "cmd" | "wsl" | "system";
 
 // --- Files panel (mirrors src-tauri/src/files/mod.rs) ---
 export type PathStyle = "windows" | "posix";

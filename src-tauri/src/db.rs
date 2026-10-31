@@ -121,6 +121,42 @@ pub struct ProjectInput {
     pub shell: String,
 }
 
+/// An SSH key with its secrets, only ever held in memory or inside a sealed vault backup.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PortableKey {
+    pub id: String,
+    pub label: String,
+    pub algorithm: String,
+    pub public_key: String,
+    pub fingerprint: String,
+    pub private_key_pem: String,
+    pub passphrase: Option<String>,
+    pub created_at: String,
+}
+
+/// Everything in the vault, decrypted, for moving to another machine.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VaultData {
+    pub groups: Vec<HostGroup>,
+    pub hosts: Vec<HostConfig>,
+    pub ssh_keys: Vec<PortableKey>,
+    pub port_forwards: Vec<PortForwardRule>,
+    pub snippets: Vec<SnippetRecord>,
+    pub projects: Vec<ProjectRecord>,
+}
+
+/// How many items a vault export wrote, or an import added (`skipped`: already present).
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct TransferSummary {
+    pub groups: usize,
+    pub hosts: usize,
+    pub ssh_keys: usize,
+    pub port_forwards: usize,
+    pub snippets: usize,
+    pub projects: usize,
+    pub skipped: usize,
+}
+
 pub struct VaultDb {
     conn: Mutex<Connection>,
     crypto: VaultCrypto,
@@ -864,7 +900,7 @@ impl VaultDb {
             ));
         }
         let shell = match input.shell.as_str() {
-            "powershell" | "cmd" | "wsl" => input.shell.as_str(),
+            "powershell" | "cmd" | "wsl" | "system" => input.shell.as_str(),
             other => {
                 return Err(AppError::InvalidInput(format!(
                     "Unsupported shell: {other}"
@@ -914,6 +950,190 @@ impl VaultDb {
             .map_err(|_| AppError::Crypto("Database mutex poisoned".into()))?;
         conn.execute("DELETE FROM projects WHERE id = ?1", params![id])?;
         Ok(())
+    }
+
+    // --- WHOLE-VAULT BACKUP ---
+    pub fn export_data(&self) -> AppResult<VaultData> {
+        let mut ssh_keys = Vec::new();
+        for key in self.list_ssh_keys()? {
+            let secret = self.get_decrypted_ssh_key(&key.id)?;
+            ssh_keys.push(PortableKey {
+                id: key.id,
+                label: key.label,
+                algorithm: key.algorithm,
+                public_key: key.public_key,
+                fingerprint: key.fingerprint,
+                private_key_pem: secret.private_key_pem,
+                passphrase: secret.passphrase,
+                created_at: key.created_at,
+            });
+        }
+        Ok(VaultData {
+            groups: self.list_groups()?,
+            hosts: self.list_hosts()?,
+            ssh_keys,
+            port_forwards: self.list_port_forwards()?,
+            snippets: self.list_snippets()?,
+            projects: self.list_projects()?,
+        })
+    }
+
+    /// Adds what's missing and never changes or removes existing rows. All or nothing.
+    /// Items match by id; keys also by fingerprint (hosts are pointed at the local copy)
+    /// and snippets by label + command (fresh vaults seed the same defaults under new ids).
+    pub fn import_data(&self, data: &VaultData) -> AppResult<TransferSummary> {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::Crypto("Database mutex poisoned".into()))?;
+        let tx = conn.transaction()?;
+        let mut summary = TransferSummary::default();
+
+        let id_exists = |table: &str, id: &str| -> AppResult<bool> {
+            let found: Option<i64> = tx
+                .query_row(
+                    &format!("SELECT 1 FROM {table} WHERE id = ?1"),
+                    params![id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            Ok(found.is_some())
+        };
+
+        for g in &data.groups {
+            if id_exists("groups", &g.id)? {
+                summary.skipped += 1;
+                continue;
+            }
+            tx.execute(
+                "INSERT INTO groups (id, name, icon, color, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![g.id, g.name, g.icon, g.color, g.created_at],
+            )?;
+            summary.groups += 1;
+        }
+
+        // Backup key id -> id of the same key in this vault
+        let mut key_ids: std::collections::HashMap<&str, String> = std::collections::HashMap::new();
+        for k in &data.ssh_keys {
+            let same_key: Option<String> = tx
+                .query_row(
+                    "SELECT id FROM ssh_keys WHERE id = ?1 OR fingerprint = ?2 LIMIT 1",
+                    params![k.id, k.fingerprint],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(local_id) = same_key {
+                key_ids.insert(&k.id, local_id);
+                summary.skipped += 1;
+                continue;
+            }
+            tx.execute(
+                "INSERT INTO ssh_keys (id, label, algorithm, public_key, private_key_enc, passphrase_enc, fingerprint, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    k.id,
+                    k.label,
+                    k.algorithm,
+                    k.public_key,
+                    self.crypto.encrypt(&k.private_key_pem)?,
+                    self.crypto.encrypt(k.passphrase.as_deref().unwrap_or(""))?,
+                    k.fingerprint,
+                    k.created_at
+                ],
+            )?;
+            summary.ssh_keys += 1;
+        }
+
+        for h in &data.hosts {
+            if id_exists("hosts", &h.id)? {
+                summary.skipped += 1;
+                continue;
+            }
+            let ssh_key_id = h
+                .ssh_key_id
+                .as_deref()
+                .map(|id| key_ids.get(id).map(String::as_str).unwrap_or(id));
+            tx.execute(
+                "INSERT INTO hosts (
+                    id, label, address, port, username, auth_method, password_enc, ssh_key_id,
+                    jump_host_id, group_id, tags_json, startup_command, created_at, last_connected_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                params![
+                    h.id,
+                    h.label,
+                    h.address,
+                    h.port,
+                    h.username,
+                    h.auth_method,
+                    self.crypto.encrypt(h.password.as_deref().unwrap_or(""))?,
+                    ssh_key_id,
+                    h.jump_host_id,
+                    h.group_id,
+                    serde_json::to_string(&h.tags).unwrap_or_else(|_| "[]".into()),
+                    h.startup_command,
+                    h.created_at,
+                    h.last_connected_at
+                ],
+            )?;
+            summary.hosts += 1;
+        }
+
+        for f in &data.port_forwards {
+            if id_exists("port_forwards", &f.id)? {
+                summary.skipped += 1;
+                continue;
+            }
+            tx.execute(
+                "INSERT INTO port_forwards (id, label, host_id, forward_type, bind_address, bind_port, target_address, target_port, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![
+                    f.id,
+                    f.label,
+                    f.host_id,
+                    f.forward_type,
+                    f.bind_address,
+                    f.bind_port,
+                    f.target_address,
+                    f.target_port,
+                    f.created_at
+                ],
+            )?;
+            summary.port_forwards += 1;
+        }
+
+        for s in &data.snippets {
+            let same: Option<i64> = tx
+                .query_row(
+                    "SELECT 1 FROM snippets WHERE id = ?1 OR (label = ?2 AND command = ?3)",
+                    params![s.id, s.label, s.command],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if same.is_some() {
+                summary.skipped += 1;
+                continue;
+            }
+            tx.execute(
+                "INSERT INTO snippets (id, label, command, category, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![s.id, s.label, s.command, s.category, s.created_at],
+            )?;
+            summary.snippets += 1;
+        }
+
+        for p in &data.projects {
+            if id_exists("projects", &p.id)? {
+                summary.skipped += 1;
+                continue;
+            }
+            tx.execute(
+                "INSERT INTO projects (id, name, path, shell, created_at, last_opened_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![p.id, p.name, p.path, p.shell, p.created_at, p.last_opened_at],
+            )?;
+            summary.projects += 1;
+        }
+
+        tx.commit()?;
+        Ok(summary)
     }
 }
 

@@ -1,6 +1,7 @@
 import React, { useState } from "react";
 import { FolderOpen, X } from "lucide-react";
 import type { LocalShell, ProjectInput } from "../types/models";
+import { isWindows } from "../platform";
 
 interface ProjectDialogProps {
   title: string;
@@ -89,30 +90,32 @@ export const ProjectDialog: React.FC<ProjectDialogProps> = ({
               required
               value={path}
               onChange={(e) => setPath(e.target.value)}
-              placeholder={shell === "wsl" ? "~/projects/app or /mnt/d/app" : "D:\\projects\\app"}
+              placeholder={!isWindows ? "/home/you/projects/app" : shell === "wsl" ? "~/projects/app or /mnt/d/app" : "D:\\projects\\app"}
               className="w-full px-3 py-2 rounded-lg bg-chrome border border-line text-xs text-fg font-mono focus:outline-none focus:border-accent"
             />
           </div>
 
-          <div>
-            <label className="block text-xs text-soft mb-1">Shell</label>
-            <div className="grid grid-cols-3 gap-2">
-              {SHELL_OPTIONS.map((opt) => (
-                <button
-                  key={opt.id}
-                  type="button"
-                  onClick={() => setShell(opt.id)}
-                  className={`py-2 rounded-lg border text-xs font-medium transition cursor-pointer ${
-                    shell === opt.id
-                      ? "bg-accent/10 border-accent text-accent-soft"
-                      : "bg-chrome border-line text-muted hover:text-fg hover:border-line-strong"
-                  }`}
-                >
-                  {opt.label}
-                </button>
-              ))}
+          {isWindows && (
+            <div>
+              <label className="block text-xs text-soft mb-1">Shell</label>
+              <div className="grid grid-cols-3 gap-2">
+                {SHELL_OPTIONS.map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => setShell(opt.id)}
+                    className={`py-2 rounded-lg border text-xs font-medium transition cursor-pointer ${
+                      shell === opt.id
+                        ? "bg-accent/10 border-accent text-accent-soft"
+                        : "bg-chrome border-line text-muted hover:text-fg hover:border-line-strong"
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
             </div>
-          </div>
+          )}
 
           <div className="flex justify-end gap-2 pt-2">
             <button

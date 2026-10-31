@@ -20,6 +20,7 @@ import type { FileEntry, FilesTarget, PathStyle } from "../../types/models";
 import { baseName, isHeavyFolder, joinPath, parentPath } from "../../files/paths";
 import { languageForPath } from "../../files/language";
 import { ConfirmDialog } from "./ConfirmDialog";
+import { isWindows, TRASH_NAME } from "../../platform";
 
 interface FileTreeProps {
   target: FilesTarget;
@@ -451,7 +452,7 @@ export const FileTree: React.FC<FileTreeProps> = ({
                   setMenu(null);
                 })}
                 {canReveal &&
-                  menuItem(<ExternalLink className="w-3.5 h-3.5 text-muted" />, "Reveal in Explorer", () => {
+                  menuItem(<ExternalLink className="w-3.5 h-3.5 text-muted" />, isWindows ? "Reveal in Explorer" : "Show in File Manager", () => {
                     tauriApi.filesReveal(target, menuTarget.path).catch((err) => setError(friendlyError(err)));
                     setMenu(null);
                   })}
@@ -468,9 +469,9 @@ export const FileTree: React.FC<FileTreeProps> = ({
 
       {confirmDelete && (
         <ConfirmDialog
-          title={permanentDelete ? "Delete permanently?" : "Move to Recycle Bin?"}
+          title={permanentDelete ? "Delete permanently?" : `Move to ${TRASH_NAME}?`}
           danger
-          confirmLabel={permanentDelete ? "Delete" : "Move to Recycle Bin"}
+          confirmLabel={permanentDelete ? "Delete" : `Move to ${TRASH_NAME}`}
           message={
             <>
               <span className="font-mono text-soft break-all">{confirmDelete.name}</span>
@@ -478,7 +479,7 @@ export const FileTree: React.FC<FileTreeProps> = ({
               {permanentDelete ? (
                 <span className="block mt-2 text-danger-soft">This can't be undone.</span>
               ) : (
-                <span className="block mt-2">You can restore it from the Recycle Bin.</span>
+                <span className="block mt-2">You can restore it from the {TRASH_NAME}.</span>
               )}
             </>
           }

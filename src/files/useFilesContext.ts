@@ -59,7 +59,8 @@ export function useFilesContext(
   const ctx = state && state.sessionId === sessionId ? state.ctx : null;
   if (!ctx) return null;
   if (ctx.kind === "local") {
-    const cwd = oscCwd ?? ctx.home ?? null;
+    // Windows shells report via OSC 9;9; on Linux the backend reads the shell's folder
+    const cwd = oscCwd ?? ctx.cwd ?? ctx.home ?? null;
     return cwd === ctx.cwd ? ctx : { ...ctx, cwd };
   }
   return ctx;

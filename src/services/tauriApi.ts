@@ -31,6 +31,16 @@ export interface TerminalExitEvent {
   reason: string;
 }
 
+export interface VaultTransferSummary {
+  groups: number;
+  hosts: number;
+  ssh_keys: number;
+  port_forwards: number;
+  snippets: number;
+  projects: number;
+  skipped: number;
+}
+
 export const tauriApi = {
   // Groups
   listGroups: () => invoke<HostGroup[]>("list_groups"),
@@ -54,6 +64,12 @@ export const tauriApi = {
       passphrase: passphrase || null,
     }),
   deleteSshKey: (id: string) => invoke<void>("delete_ssh_key", { id }),
+  // Whole-vault backup (one passphrase-encrypted file)
+  exportVault: (path: string, passphrase: string) =>
+    invoke<VaultTransferSummary>("export_vault", { path, passphrase }),
+  importVault: (path: string, passphrase: string) =>
+    invoke<VaultTransferSummary>("import_vault", { path, passphrase }),
+
   /** Writes `path` (private) and `path.pub`; resolves to the .pub path */
   exportSshKey: (id: string, path: string, passphrase: string | null) =>
     invoke<string>("export_ssh_key", { id, path, passphrase }),

@@ -19,7 +19,9 @@ import {
   GitBranch,
   SlidersHorizontal,
 } from "lucide-react";
+import { isWindows } from "../platform";
 import type {
+  LocalShell,
   HostConfig,
   HostGroup,
   HostInput,
@@ -35,7 +37,7 @@ interface HostsViewProps {
   onConnectSsh: (host: HostConfig) => void;
   onConnectSshConfig: (cfg: SshConfigHost) => void;
   onOpenSftp: (host: HostConfig) => void;
-  onQuickLocalShell: (shell: "powershell" | "cmd" | "wsl") => void;
+  onQuickLocalShell: (shell?: LocalShell) => void;
   onSaveHost: (input: HostInput) => Promise<HostConfig | void>;
   onDeleteHost: (id: string) => Promise<void>;
   onSaveGroup: (payload: {
@@ -366,23 +368,25 @@ export const HostsView: React.FC<HostsViewProps> = ({
 
             {/* Quick Local Terminal Button */}
             <button
-              onClick={() => onQuickLocalShell("powershell")}
+              onClick={() => onQuickLocalShell()}
               className="h-8 px-3 rounded-lg hover:bg-surface text-soft hover:text-fg text-xs font-medium flex items-center gap-2 transition cursor-pointer"
-              title="Open Local PowerShell Terminal"
+              title={isWindows ? "Open Local PowerShell Terminal" : "Open a Local Terminal"}
             >
               <TerminalSquare className="w-4 h-4 text-soft" />
               <span>Terminal</span>
             </button>
 
             {/* Quick WSL / Serial Button */}
-            <button
-              onClick={() => onQuickLocalShell("wsl")}
-              className="h-8 px-3 rounded-lg hover:bg-surface text-soft hover:text-fg text-xs font-medium flex items-center gap-2 transition cursor-pointer"
-              title="Open WSL / Serial Terminal"
-            >
-              <Cpu className="w-4 h-4 text-soft" />
-              <span>Serial / WSL</span>
-            </button>
+            {isWindows && (
+              <button
+                onClick={() => onQuickLocalShell("wsl")}
+                className="h-8 px-3 rounded-lg hover:bg-surface text-soft hover:text-fg text-xs font-medium flex items-center gap-2 transition cursor-pointer"
+                title="Open WSL / Serial Terminal"
+              >
+                <Cpu className="w-4 h-4 text-soft" />
+                <span>Serial / WSL</span>
+              </button>
+            )}
 
             {/* Tabby-style ~/.ssh/config & Cloudflare Tunnel Button */}
             <button

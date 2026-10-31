@@ -31,7 +31,7 @@ async-trait = "0.1.92"
 futures = "0.3.34"
 chrono = { version = "0.4.45", features = ["serde"] }
 rand = "0.10"
-arboard = "3.4"
+arboard = { version = "3.4", features = ["wayland-data-control"] }
 png = "0.17"
 trash = "5"
 notify = "8"

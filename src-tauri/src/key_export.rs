@@ -4,7 +4,9 @@
 use crate::crypto::export_private_key;
 pub use crate::crypto::ExportedKey;
 use crate::db::VaultDb;
-use crate::error::{AppError, AppResult};
+#[cfg(windows)]
+use crate::error::AppError;
+use crate::error::AppResult;
 use chrono::Local;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -32,7 +34,7 @@ pub fn key_file_name(label: &str) -> String {
 /// Limit `path` to the current user. Private keys must not inherit a shared folder's ACL
 /// (e.g. `D:\backup` readable by all local users): that leaks the key, and Windows OpenSSH
 /// rejects such files as "UNPROTECTED PRIVATE KEY FILE".
-fn restrict_to_current_user(path: &Path, is_dir: bool) -> AppResult<()> {
+pub fn restrict_to_current_user(path: &Path, is_dir: bool) -> AppResult<()> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;

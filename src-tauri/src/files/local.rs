@@ -25,7 +25,7 @@ pub fn rename_would_overwrite(from: &str, to: &str, to_exists: bool) -> bool {
         return false;
     }
     let case_only_change = from.to_lowercase() == to.to_lowercase();
-    !(case_only_change && !is_wsl_path(to))
+    !(cfg!(windows) && case_only_change && !is_wsl_path(to))
 }
 
 /// The Recycle Bin only covers local drives; UNC paths (network shares,
@@ -353,6 +353,7 @@ mod tests {
 
     /// Final review #14: a case-only rename is harmless on Windows (same file) but on WSL
     /// `readme.md` and `README.md` are two files — renaming onto it must be refused.
+    #[cfg(windows)]
     #[test]
     fn case_only_rename_is_allowed_only_on_case_insensitive_paths() {
         assert!(!rename_would_overwrite(
@@ -367,6 +368,14 @@ mod tests {
         ));
         assert!(rename_would_overwrite(r"C:\p\a.md", r"C:\p\b.md", true));
         assert!(!rename_would_overwrite(r"C:\p\a.md", r"C:\p\b.md", false));
+    }
+
+    /// On Linux `readme.md` and `README.md` are two different files.
+    #[cfg(not(windows))]
+    #[test]
+    fn case_only_rename_cannot_overwrite_on_linux() {
+        assert!(rename_would_overwrite("/p/readme.md", "/p/README.md", true));
+        assert!(!rename_would_overwrite("/p/readme.md", "/p/README.md", false));
     }
 
     /// Final review #17: network shares (and \\wsl.localhost) have no Recycle Bin.

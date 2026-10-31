@@ -140,7 +140,15 @@ pub fn files_reveal(
         cmd.raw_arg(format!("/select,\"{path}\""));
     }
     #[cfg(not(windows))]
-    cmd.arg(&path);
+    {
+        // No portable "select this file": open the folder that holds it
+        let folder = std::path::Path::new(&path)
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| std::path::PathBuf::from(&path));
+        cmd = std::process::Command::new("xdg-open");
+        cmd.arg(folder);
+    }
     cmd.spawn()?;
     Ok(())
 }

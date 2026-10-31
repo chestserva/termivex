@@ -14,6 +14,7 @@ export const SHELL_LABELS: Record<LocalShell, string> = {
   powershell: "PowerShell",
   cmd: "CMD",
   wsl: "WSL",
+  system: "Terminal",
 };
 
 export const ProjectsView: React.FC<ProjectsViewProps> = ({

@@ -164,7 +164,7 @@ impl PtyManager {
         rows: u16,
     ) -> AppResult<String> {
         let requested_cwd = cwd.map(|c| c.trim().to_string()).filter(|c| !c.is_empty());
-        let is_wsl = shell_type.as_deref() == Some("wsl");
+        let is_wsl = cfg!(windows) && shell_type.as_deref() == Some("wsl");
         if let Some(dir) = &requested_cwd {
             if !is_wsl && !std::path::Path::new(dir).is_dir() {
                 return Err(AppError::Pty(format!("Folder not found: {dir}")));
@@ -181,17 +181,19 @@ impl PtyManager {
             })
             .map_err(|e| AppError::Pty(format!("Failed to open PTY: {e}")))?;
 
-        let program = match shell_type.as_deref() {
-            Some("cmd") => "cmd.exe",
-            Some("wsl") => "wsl.exe",
-            Some("bash") => "bash",
-            _ => {
-                if cfg!(windows) {
-                    "powershell.exe"
-                } else {
-                    "bash"
-                }
+        // Linux has one choice: the user's login shell (fish by default on CachyOS)
+        let system_shell = std::env::var("SHELL")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "/bin/bash".to_string());
+        let program: &str = if cfg!(windows) {
+            match shell_type.as_deref() {
+                Some("cmd") => "cmd.exe",
+                Some("wsl") => "wsl.exe",
+                _ => "powershell.exe",
             }
+        } else {
+            system_shell.as_str()
         };
 
         // Created before spawning: WSL tabs carry it into Linux as their session tag.
@@ -216,7 +218,16 @@ impl PtyManager {
             }
             _ => {}
         }
-        let shell_name = program.trim_end_matches(".exe").to_string();
+        if !cfg!(windows) {
+            // Started from a desktop launcher these aren't set, and TUIs need them
+            cmd.env("TERM", "xterm-256color");
+            cmd.env("COLORTERM", "truecolor");
+        }
+        let shell_name = if cfg!(windows) {
+            program.trim_end_matches(".exe").to_string()
+        } else {
+            "system".to_string()
+        };
 
         let home = std::env::var("USERPROFILE")
             .or_else(|_| std::env::var("HOME"))

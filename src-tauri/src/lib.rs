@@ -8,6 +8,7 @@ pub mod key_export;
 pub mod pty_manager;
 pub mod sftp_manager;
 pub mod ssh_manager;
+pub mod vault_transfer;
 
 use db::{
     HostConfig, HostGroup, HostInput, PortForwardInput, PortForwardRule, ProjectInput,
@@ -30,6 +31,36 @@ pub struct AppState {
     pub sftp: SftpManager,
     pub forward: ForwardManager,
     pub files: files::manager::FilesManager,
+}
+
+// --- WHOLE-VAULT BACKUP ---
+/// Argon2 is deliberately slow: run off the main thread so the window stays responsive.
+#[tauri::command]
+async fn export_vault(
+    state: State<'_, AppState>,
+    path: String,
+    passphrase: String,
+) -> AppResult<db::TransferSummary> {
+    let db = state.db.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        vault_transfer::export_vault_file(&db, std::path::Path::new(&path), &passphrase)
+    })
+    .await
+    .map_err(|e| error::AppError::Crypto(format!("Export stopped unexpectedly: {e}")))?
+}
+
+#[tauri::command]
+async fn import_vault(
+    state: State<'_, AppState>,
+    path: String,
+    passphrase: String,
+) -> AppResult<db::TransferSummary> {
+    let db = state.db.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        vault_transfer::import_vault_file(&db, std::path::Path::new(&path), &passphrase)
+    })
+    .await
+    .map_err(|e| error::AppError::Crypto(format!("Import stopped unexpectedly: {e}")))?
 }
 
 // --- GROUPS ---
@@ -471,6 +502,12 @@ fn window_close(app: AppHandle) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // WebKitGTK's DMA-BUF renderer shows a blank window on many NVIDIA + Wayland setups
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none() {
+        std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
+    }
+
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_process::init())
@@ -515,6 +552,8 @@ pub fn run() {
             generate_ssh_key,
             import_ssh_key,
             delete_ssh_key,
+            export_vault,
+            import_vault,
             export_ssh_key,
             backup_ssh_keys,
             list_ssh_config_hosts,

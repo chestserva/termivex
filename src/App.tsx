@@ -13,6 +13,8 @@ import { ProjectsView, SHELL_LABELS } from "./components/ProjectsView";
 import { ProjectDialog } from "./components/ProjectDialog";
 import { useAppUpdater } from "./hooks/useAppUpdater";
 import { UnsavedChangesDialog } from "./components/UnsavedChangesDialog";
+import { VaultTransferDialog } from "./components/VaultTransferDialog";
+import { DEFAULT_SHELL, isWindows } from "./platform";
 import type { FilesPanelHandle } from "./components/files/FilesPanel";
 import { tauriApi } from "./services/tauriApi";
 import type {
@@ -115,6 +117,7 @@ export const App: React.FC = () => {
   // Latest folder reported by each local tab's prompt (OSC 9;9). State, because the
   // Files panel follows it live; updated only when the folder actually changes.
   const [tabCwds, setTabCwds] = useState<Record<string, string>>({});
+  const [vaultTransfer, setVaultTransfer] = useState<"export" | "import" | null>(null);
   const [bannerError, setBannerError] = useState<string | null>(null);
 
   const refreshVault = useCallback(async () => {
@@ -193,7 +196,7 @@ export const App: React.FC = () => {
   }, [refreshVault]);
 
   // --- Terminal & Session Launchers ---
-  const handleQuickLocalShell = async (shell: LocalShell = "powershell") => {
+  const handleQuickLocalShell = async (shell: LocalShell = DEFAULT_SHELL) => {
     setBannerError(null);
     try {
       const sessionId = await tauriApi.spawnLocalShell(shell, 110, 32);
@@ -201,11 +204,12 @@ export const App: React.FC = () => {
         powershell: "PowerShell",
         cmd: "CMD Prompt",
         wsl: "WSL Linux",
+        system: "Terminal",
       };
       const newTab: WorkspaceTab = {
         id: sessionId,
         title: labelMap[shell],
-        subtitle: "Local ConPTY",
+        subtitle: isWindows ? "Local ConPTY" : "Local shell",
         kind: "local",
         shellType: shell,
         connected: true,
@@ -239,14 +243,18 @@ export const App: React.FC = () => {
     }
   };
 
-  const handleAddTabToProject = (tab: WorkspaceTab) => {
+  const handleAddTabToProject = async (tab: WorkspaceTab) => {
+    // Windows tabs report their folder via OSC 9;9; on Linux ask the backend
+    const context = tabCwds[tab.id]
+      ? null
+      : await tauriApi.filesContext({ session_id: tab.id, host_id: null }).catch(() => null);
     setProjectDialog({
       title: "Add to Project",
       initial: {
         id: null,
         name: tab.customTitle ?? tab.title,
-        path: tabCwds[tab.id] ?? "",
-        shell: tab.shellType ?? "powershell",
+        path: tabCwds[tab.id] ?? context?.cwd ?? "",
+        shell: tab.shellType ?? DEFAULT_SHELL,
       },
     });
   };
@@ -254,7 +262,7 @@ export const App: React.FC = () => {
   const handleNewProject = () => {
     setProjectDialog({
       title: "New Project",
-      initial: { id: null, name: "", path: "", shell: "powershell" },
+      initial: { id: null, name: "", path: "", shell: DEFAULT_SHELL },
     });
   };
 
@@ -727,6 +735,14 @@ export const App: React.FC = () => {
         />
       )}
 
+      {vaultTransfer && (
+        <VaultTransferDialog
+          mode={vaultTransfer}
+          onImported={refreshVault}
+          onClose={() => setVaultTransfer(null)}
+        />
+      )}
+
       {projectDialog && (
         <ProjectDialog
           title={projectDialog.title}
@@ -755,7 +771,9 @@ export const App: React.FC = () => {
         onCloseTab={handleCloseTab}
         onRenameTab={handleRenameTab}
         onAddTabToProject={handleAddTabToProject}
-        onNewLocalTerminal={() => handleQuickLocalShell("powershell")}
+        onNewLocalTerminal={() => handleQuickLocalShell()}
+        onExportVault={() => setVaultTransfer("export")}
+        onImportVault={() => setVaultTransfer("import")}
         onToggleSidebar={() => setSidebarCollapsed((c) => !c)}
         onRequestClose={requestCloseWindow}
       />
