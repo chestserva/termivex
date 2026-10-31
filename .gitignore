@@ -21,3 +21,9 @@ Thumbs.db
 # Env files
 .env
 .env.*
+
+# Arch packaging
+packaging/arch/src/
+packaging/arch/pkg/
+packaging/arch/*.pkg.tar.zst
+dist-linux/

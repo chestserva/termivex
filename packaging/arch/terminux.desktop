@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Terminux
+Comment=SSH, SFTP and terminal manager
+Exec=terminux
+Icon=terminux
+Terminal=false
+Categories=System;TerminalEmulator;Network;
+Keywords=ssh;sftp;terminal;
+StartupWMClass=terminux

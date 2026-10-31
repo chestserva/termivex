@@ -1,0 +1,34 @@
+# Builds Terminux from this checkout. On Arch/CachyOS: cd packaging/arch && makepkg -si
+# From any machine with Docker: packaging/arch/build-in-docker.sh
+pkgname=terminux
+pkgver=$(sed -n 's/^  "version": "\(.*\)",$/\1/p' ../../package.json)
+pkgrel=1
+pkgdesc="SSH, SFTP and terminal manager"
+arch=('x86_64')
+license=('custom')
+depends=('webkit2gtk-4.1' 'gtk3' 'openssh' 'xdg-utils')
+makedepends=('rust' 'nodejs' 'npm' 'pkgconf')
+options=('!lto' '!debug')
+
+_root="$(realpath "$startdir/../..")"
+
+build() {
+  cd "$_root"
+  npm ci
+  npx tauri build --no-bundle
+}
+
+check() {
+  cd "$_root/src-tauri"
+  cargo test --lib
+}
+
+package() {
+  cd "$_root"
+  install -Dm755 src-tauri/target/release/terminux "$pkgdir/usr/bin/terminux"
+  install -Dm644 packaging/arch/terminux.desktop "$pkgdir/usr/share/applications/terminux.desktop"
+  install -Dm644 src-tauri/icons/32x32.png "$pkgdir/usr/share/icons/hicolor/32x32/apps/terminux.png"
+  install -Dm644 src-tauri/icons/64x64.png "$pkgdir/usr/share/icons/hicolor/64x64/apps/terminux.png"
+  install -Dm644 src-tauri/icons/128x128.png "$pkgdir/usr/share/icons/hicolor/128x128/apps/terminux.png"
+  install -Dm644 src-tauri/icons/128x128@2x.png "$pkgdir/usr/share/icons/hicolor/256x256/apps/terminux.png"
+}
