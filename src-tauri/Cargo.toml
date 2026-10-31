@@ -1,6 +1,6 @@
 [package]
 name = "terminux"
-version = "0.2.2"
+version = "0.2.3"
 description = "Modern SSH, SFTP, Keychain, Port Forwarding & Terminal Manager built with Rust & Tauri v2"
 authors = ["Terminux Team"]
 edition = "2021"
