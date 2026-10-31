@@ -19,6 +19,7 @@ import {
   FolderTree,
 } from "lucide-react";
 import { tauriApi } from "../services/tauriApi";
+import { isShiftEnter, SHIFT_ENTER_SEQUENCE } from "../terminalKeys";
 import type { SnippetRecord, WorkspaceTab } from "../types/models";
 import { FilesPanel, type FilesPanelHandle } from "./files/FilesPanel";
 import { useFilesContext } from "../files/useFilesContext";
@@ -466,6 +467,15 @@ export const TerminalWorkspace: React.FC<TerminalWorkspaceProps> = ({
         //    - Ctrl+Shift+C: Copy selection
         //    - Ctrl+V / Ctrl+Shift+V / Alt+V: Smart Paste (Text, File Path, or Greenshot Clipboard Screenshot!)
         term.attachCustomKeyEventHandler((ev: KeyboardEvent) => {
+          // xterm.js sends plain Enter for this, so CLIs couldn't tell it from submit
+          if (isShiftEnter(ev)) {
+            if (ev.type === "keydown") {
+              ev.preventDefault();
+              tauriApi.writeTerminalSession(sessionId, SHIFT_ENTER_SEQUENCE).catch(() => {});
+            }
+            return false;
+          }
+
           if (ev.type === "keydown") {
             // Ctrl+Shift+C -> Copy
             if (ev.ctrlKey && ev.shiftKey && (ev.key === "C" || ev.key === "c")) {
