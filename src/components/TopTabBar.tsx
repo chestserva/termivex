@@ -200,7 +200,7 @@ export const TopTabBar: React.FC<TopTabBarProps> = ({
       className="h-10.5 bg-chrome border-b border-line-subtle flex items-center justify-between pl-2.5 pr-0 select-none shrink-0 relative z-40"
     >
       {/* Left: Hamburger + Vaults Pill + SFTP Pill + Active Session Tabs */}
-      <div className="flex items-center gap-1.5 overflow-visible flex-1 mr-4">
+      <div className="flex items-center gap-1.5 overflow-visible flex-1 min-w-0 mr-4">
         <button
           onClick={onToggleSidebar}
           className="h-7 w-7 rounded-md flex items-center justify-center text-muted hover:text-fg hover:bg-surface transition cursor-pointer shrink-0"
@@ -312,7 +312,14 @@ export const TopTabBar: React.FC<TopTabBarProps> = ({
 
         <div className="h-4 w-[1px] bg-line mx-0.5 shrink-0" />
 
-        {/* Open SSH / Local Terminal Session Tabs (double-click title to rename) */}
+        {/* Open SSH / Local Terminal Session Tabs (double-click title to rename).
+            Scrolls sideways when crowded so the window controls never get pushed off. */}
+        <div
+          className="flex items-center gap-1.5 min-w-0 overflow-x-auto [scrollbar-width:none]"
+          onWheel={(e) => {
+            if (e.deltaY !== 0) e.currentTarget.scrollLeft += e.deltaY;
+          }}
+        >
         {tabs.map((tab) => {
           const isSelected = activeTabId === tab.id;
           const isError = tab.status === "error";
@@ -405,6 +412,7 @@ export const TopTabBar: React.FC<TopTabBarProps> = ({
             </div>
           );
         })}
+        </div>
 
         {tabMenu && menuTab && (
           <>

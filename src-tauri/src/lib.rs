@@ -537,6 +537,10 @@ pub fn run() {
 
             if let Some(main_win) = app.get_webview_window("main") {
                 let _ = main_win.set_decorations(false);
+                // Tiling compositors (Hyprland) size windows below minWidth anyway; GTK then
+                // keeps drawing at the minimum and clips the right edge (window controls).
+                #[cfg(target_os = "linux")]
+                let _ = main_win.set_min_size(None::<tauri::Size>);
                 if let Some(icon) = app.default_window_icon().cloned() {
                     let _ = main_win.set_icon(icon);
                 }
