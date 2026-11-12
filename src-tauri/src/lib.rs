@@ -466,9 +466,11 @@ fn delete_snippet(state: State<'_, AppState>, id: String) -> AppResult<()> {
 }
 
 // --- CLIPBOARD & DRAG-DROP SCREENSHOT SUPPORT (GREENSHOT / CLAUDE TUI) ---
-#[tauri::command]
+/// `async` keeps this off the main thread: on Linux the clipboard owner is often our own
+/// GTK main loop, and blocking it while reading the clipboard deadlocks the app.
+#[tauri::command(async)]
 fn read_clipboard_for_terminal() -> AppResult<clipboard_manager::ClipboardTerminalPayload> {
-    clipboard_manager::read_clipboard_for_terminal()
+    clipboard_manager::read_clipboard_with_timeout(clipboard_manager::CLIPBOARD_READ_TIMEOUT)
 }
 
 #[tauri::command]

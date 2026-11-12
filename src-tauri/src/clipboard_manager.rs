@@ -6,6 +6,8 @@ use serde::Serialize;
 use std::fs::File;
 use std::io::BufWriter;
 use std::path::PathBuf;
+use std::sync::mpsc;
+use std::time::Duration;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ClipboardTerminalPayload {
@@ -40,6 +42,26 @@ fn screenshots_temp_dir() -> AppResult<PathBuf> {
         std::fs::create_dir_all(&dir)?;
     }
     Ok(dir)
+}
+
+/// How long a paste may wait for the clipboard owner before giving up.
+pub const CLIPBOARD_READ_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// [`read_clipboard_for_terminal`] on its own thread, bounded by `timeout`.
+///
+/// On Wayland/X11 reading the clipboard asks the app that owns it for the data. After an
+/// auto-copy that owner is Terminux itself, served by the GTK main loop — so the read must
+/// never run on the main thread (permanent deadlock), and an owner that never answers must
+/// not hang the paste forever (arboard has no timeout of its own).
+pub fn read_clipboard_with_timeout(timeout: Duration) -> AppResult<ClipboardTerminalPayload> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::Builder::new()
+        .name("clipboard-read".into())
+        .spawn(move || {
+            let _ = tx.send(read_clipboard_for_terminal());
+        })?;
+    rx.recv_timeout(timeout)
+        .map_err(|_| AppError::InvalidInput("Clipboard owner did not respond in time".into()))?
 }
 
 /// Reads the native OS Clipboard for terminal paste / drop fallback:
