@@ -269,7 +269,7 @@ impl TermivexApp {
                                     .secondary()
                                     .small()
                                     .icon(Icon::new(IconName::Download))
-                                    .label("Import")
+                                    .label("Import Hosts")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.open_import_hosts_wizard(cx);
                                     })),

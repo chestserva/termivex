@@ -1672,9 +1672,9 @@ impl TermivexApp {
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme::c(FG))
                                     .child(if is_export {
-                                        "Export Encrypted Vault (.tvex)"
+                                        "Backup Encrypted Vault (.tvex)"
                                     } else {
-                                        "Import Encrypted Vault (.tvex / .tvault)"
+                                        "Restore Encrypted Vault (.tvex / .tvault)"
                                     }),
                             )
                             .child(

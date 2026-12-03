@@ -784,17 +784,44 @@ impl TermivexApp {
             px(204.)
         };
 
-        let update_label = match &self.updater_state {
-            UpdaterUiState::Available(r) => Some(format!("Update v{}", r.version)),
-            UpdaterUiState::Downloading { progress_pct, .. } => {
-                Some(format!("Downloading {progress_pct}%"))
-            }
-            UpdaterUiState::Installing { .. } => Some("Installing...".into()),
-            UpdaterUiState::Downloaded { release, .. } => {
-                Some(format!("Install v{}", release.version))
-            }
-            _ => None,
-        };
+        let (upd_has_action, upd_is_idle, upd_status_text, upd_dot_color, upd_text_color) =
+            match &self.updater_state {
+                UpdaterUiState::Available(r) => (
+                    true,
+                    false,
+                    format!("Update v{}", r.version),
+                    theme::ACCENT,
+                    theme::ACCENT_SOFT,
+                ),
+                UpdaterUiState::Downloading { progress_pct, .. } => (
+                    true,
+                    false,
+                    format!("Downloading {progress_pct}%"),
+                    theme::ACCENT,
+                    theme::ACCENT_SOFT,
+                ),
+                UpdaterUiState::Installing { .. } => (
+                    true,
+                    false,
+                    "Installing…".into(),
+                    theme::ACCENT,
+                    theme::ACCENT_SOFT,
+                ),
+                UpdaterUiState::Downloaded { release, .. } => (
+                    true,
+                    false,
+                    format!("Install v{}", release.version),
+                    theme::OK,
+                    theme::OK_SOFT,
+                ),
+                UpdaterUiState::Checking => {
+                    (false, false, "Checking…".into(), theme::MUTED, theme::MUTED)
+                }
+                UpdaterUiState::Error(_) => {
+                    (false, true, "Retry".into(), theme::WARN, theme::WARN_SOFT)
+                }
+                UpdaterUiState::Idle => (false, true, "Check".into(), theme::OK, theme::MUTED),
+            };
 
         div()
             .w(width)
@@ -927,91 +954,265 @@ impl TermivexApp {
                             })
                     })),
             )
-            // Bottom Vault Backup + GitHub Releases Updater + Version
+            // Bottom Vault Backup/Restore + Sleek Version & Update Pill
             .child(
                 div()
                     .flex()
                     .flex_col()
-                    .gap_2()
+                    .gap_1p5()
                     .pt_3()
                     .border_t_1()
                     .border_color(theme::c(theme::LINE_SUBTLE))
-                    .when_some(update_label, |d, lbl| {
-                        d.child(
-                            Button::new("sidebar-update-btn")
-                                .primary()
-                                .xsmall()
-                                .icon(Icon::new(IconName::Download))
-                                .label(lbl)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.modal = Some(ActiveModal::UpdateDetails);
-                                    cx.notify();
-                                })),
-                        )
-                    })
                     .when(!self.sidebar_collapsed, |d| {
                         d.child(
                             div()
-                                .flex()
-                                .flex_row()
-                                .gap_1p5()
-                                .child(
-                                    div().flex_1().child(
-                                        Button::new("vault-export-btn")
-                                            .secondary()
-                                            .xsmall()
-                                            .w_full()
-                                            .icon(Icon::new(IconName::Upload))
-                                            .label("Export")
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.open_vault_transfer_modal(
-                                                    VaultTransferMode::Export,
-                                                    window,
-                                                    cx,
-                                                );
-                                            })),
-                                    ),
-                                )
-                                .child(
-                                    div().flex_1().child(
-                                        Button::new("vault-import-btn")
-                                            .secondary()
-                                            .xsmall()
-                                            .w_full()
-                                            .icon(Icon::new(IconName::Download))
-                                            .label("Import")
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.open_vault_transfer_modal(
-                                                    VaultTransferMode::Import,
-                                                    window,
-                                                    cx,
-                                                );
-                                            })),
-                                    ),
-                                ),
+                                .px_2()
+                                .pb_0p5()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme::c(theme::FAINT))
+                                .child("VAULT"),
                         )
                         .child(
                             div()
+                                .id("vault-backup-row")
                                 .flex()
                                 .flex_row()
                                 .items_center()
                                 .justify_between()
-                                .px_1p5()
+                                .px_2()
+                                .py_1p5()
+                                .rounded_md()
+                                .cursor_pointer()
+                                .hover(|s| s.bg(theme::c(theme::SURFACE)))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_vault_transfer_modal(
+                                        VaultTransferMode::Export,
+                                        window,
+                                        cx,
+                                    );
+                                }))
                                 .child(
                                     div()
-                                        .text_xs()
-                                        .text_color(theme::c(theme::FAINT))
-                                        .child(format!("Termivex v{}", env!("CARGO_PKG_VERSION"))),
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(theme::icon(IconName::Upload, 13.0, theme::MUTED))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme::c(theme::SOFT))
+                                                .child("Backup Vault"),
+                                        ),
                                 )
                                 .child(
-                                    Button::new("check-upd-btn")
+                                    div()
+                                        .font_family(theme::mono_font())
+                                        .text_xs()
+                                        .text_color(theme::c(theme::FAINT))
+                                        .child(".tvex"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("vault-restore-row")
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .px_2()
+                                .py_1p5()
+                                .rounded_md()
+                                .cursor_pointer()
+                                .hover(|s| s.bg(theme::c(theme::SURFACE)))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_vault_transfer_modal(
+                                        VaultTransferMode::Import,
+                                        window,
+                                        cx,
+                                    );
+                                }))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(theme::icon(IconName::Download, 13.0, theme::MUTED))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme::c(theme::SOFT))
+                                                .child("Restore Vault"),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .font_family(theme::mono_font())
+                                        .text_xs()
+                                        .text_color(theme::c(theme::FAINT))
+                                        .child(".tvex"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("sidebar-version-update-pill")
+                                .mt_1()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .px_2p5()
+                                .py_1p5()
+                                .rounded_lg()
+                                .cursor_pointer()
+                                .bg(if upd_has_action {
+                                    theme::hsla(theme::ACCENT).opacity(0.16)
+                                } else {
+                                    theme::hsla(theme::SURFACE)
+                                })
+                                .border_1()
+                                .border_color(if upd_has_action {
+                                    theme::c(theme::ACCENT)
+                                } else {
+                                    theme::c(theme::LINE_SUBTLE)
+                                })
+                                .hover(|s| {
+                                    s.bg(if upd_has_action {
+                                        theme::hsla(theme::ACCENT).opacity(0.24)
+                                    } else {
+                                        theme::hsla(theme::RAISED)
+                                    })
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if upd_is_idle {
+                                        this.check_github_updates(cx);
+                                    }
+                                    this.modal = Some(ActiveModal::UpdateDetails);
+                                    cx.notify();
+                                }))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .child(
+                                            div()
+                                                .w(px(6.))
+                                                .h(px(6.))
+                                                .rounded_full()
+                                                .bg(theme::c(upd_dot_color)),
+                                        )
+                                        .child(
+                                            div()
+                                                .font_family(theme::mono_font())
+                                                .text_xs()
+                                                .text_color(theme::c(theme::SOFT))
+                                                .child(format!("v{}", env!("CARGO_PKG_VERSION"))),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_1()
+                                        .child(theme::icon(
+                                            if upd_has_action {
+                                                IconName::Download
+                                            } else {
+                                                IconName::RefreshCw
+                                            },
+                                            11.0,
+                                            upd_text_color,
+                                        ))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(if upd_has_action {
+                                                    FontWeight::SEMIBOLD
+                                                } else {
+                                                    FontWeight::NORMAL
+                                                })
+                                                .text_color(theme::c(upd_text_color))
+                                                .child(upd_status_text.clone()),
+                                        ),
+                                ),
+                        )
+                    })
+                    .when(self.sidebar_collapsed, |d| {
+                        d.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .items_center()
+                                .gap_1()
+                                .child(
+                                    Button::new("collapsed-backup-btn")
                                         .ghost()
                                         .xsmall()
-                                        .icon(Icon::new(IconName::RefreshCw))
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.check_github_updates(cx);
-                                            this.modal = Some(ActiveModal::UpdateDetails);
+                                        .icon(Icon::new(IconName::Upload))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.open_vault_transfer_modal(
+                                                VaultTransferMode::Export,
+                                                window,
+                                                cx,
+                                            );
                                         })),
+                                )
+                                .child(
+                                    Button::new("collapsed-restore-btn")
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(Icon::new(IconName::Download))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.open_vault_transfer_modal(
+                                                VaultTransferMode::Import,
+                                                window,
+                                                cx,
+                                            );
+                                        })),
+                                )
+                                .child(
+                                    div()
+                                        .id("collapsed-update-btn")
+                                        .w(px(30.))
+                                        .h(px(28.))
+                                        .rounded_md()
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .bg(if upd_has_action {
+                                            theme::hsla(theme::ACCENT).opacity(0.20)
+                                        } else {
+                                            theme::hsla(theme::CHROME)
+                                        })
+                                        .border_1()
+                                        .border_color(if upd_has_action {
+                                            theme::c(theme::ACCENT)
+                                        } else {
+                                            theme::c(theme::LINE_SUBTLE)
+                                        })
+                                        .hover(|s| s.bg(theme::hsla(theme::RAISED)))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if upd_is_idle {
+                                                this.check_github_updates(cx);
+                                            }
+                                            this.modal = Some(ActiveModal::UpdateDetails);
+                                            cx.notify();
+                                        }))
+                                        .child(theme::icon(
+                                            if upd_has_action {
+                                                IconName::Download
+                                            } else {
+                                                IconName::RefreshCw
+                                            },
+                                            13.0,
+                                            upd_text_color,
+                                        )),
                                 ),
                         )
                     }),
