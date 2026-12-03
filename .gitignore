@@ -10,6 +10,7 @@ src-tauri/gen/schemas/
 
 # Brainstorming mockups & local scratch
 .superpowers/
+docs/superpowers/
 
 # Logs & OS / editor files
 *.log
