@@ -8,6 +8,7 @@ use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use termivex_core::CoreState;
 use termivex_core::clipboard_manager::{
     CLIPBOARD_READ_TIMEOUT, read_clipboard_with_timeout, write_clipboard_text,
@@ -29,7 +30,11 @@ pub struct TerminalView {
     search_input: Entity<InputState>,
     last_bounds_cells: (usize, usize),
     measured_cell_width: f32,
+    grid_origin: (f32, f32),
+    selection: Option<((usize, usize), (usize, usize))>,
+    selecting: bool,
     toast: Option<String>,
+    toast_seq: u64,
 }
 
 impl TerminalView {
@@ -51,8 +56,162 @@ impl TerminalView {
             search_input,
             last_bounds_cells: (100, 30),
             measured_cell_width: 8.15,
+            grid_origin: (GRID_PAD_X, GRID_PAD_Y),
+            selection: None,
+            selecting: false,
             toast: None,
+            toast_seq: 0,
         }
+    }
+
+    fn show_toast(&mut self, msg: impl Into<String>, cx: &mut Context<Self>) {
+        self.toast_seq = self.toast_seq.wrapping_add(1);
+        let seq = self.toast_seq;
+        self.toast = Some(msg.into());
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(1600))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.toast_seq == seq {
+                    this.toast = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn pixel_to_cell(&self, pos: Point<Pixels>) -> (usize, usize) {
+        let (ox, oy) = self.grid_origin;
+        let px_x: f32 = pos.x.into();
+        let px_y: f32 = pos.y.into();
+        let (cols, rows) = self.last_bounds_cells;
+        let max_col = cols.saturating_sub(1);
+        let max_row = rows.saturating_sub(1);
+        let col = (((px_x - ox) / self.measured_cell_width.max(4.0))
+            .floor()
+            .max(0.0) as usize)
+            .min(max_col);
+        let row = (((px_y - oy) / CELL_HEIGHT_PX).floor().max(0.0) as usize).min(max_row);
+        (row, col)
+    }
+
+    fn normalized_selection(&self) -> Option<((usize, usize), (usize, usize))> {
+        let (a, b) = self.selection?;
+        if a <= b { Some((a, b)) } else { Some((b, a)) }
+    }
+
+    fn extract_selected_text(&self) -> Option<String> {
+        let ((start_row, start_col), (end_row, end_col)) = self.normalized_selection()?;
+        let snapshot = self.emulator.lock().ok()?.snapshot();
+        if snapshot.rows_data.is_empty() {
+            return None;
+        }
+        let last_row = end_row.min(snapshot.rows_data.len().saturating_sub(1));
+        let mut lines = Vec::with_capacity(last_row.saturating_sub(start_row) + 1);
+
+        for row_idx in start_row..=last_row {
+            let Some(row_cells) = snapshot.rows_data.get(row_idx) else {
+                continue;
+            };
+            if row_cells.is_empty() {
+                lines.push(String::new());
+                continue;
+            }
+            let c_start = if row_idx == start_row {
+                start_col.min(row_cells.len().saturating_sub(1))
+            } else {
+                0
+            };
+            let c_end = if row_idx == last_row {
+                end_col.min(row_cells.len().saturating_sub(1))
+            } else {
+                row_cells.len().saturating_sub(1)
+            };
+            if c_start > c_end {
+                lines.push(String::new());
+                continue;
+            }
+            let mut line = String::with_capacity(c_end - c_start + 1);
+            for cell in &row_cells[c_start..=c_end] {
+                if !cell.wide_spacer {
+                    line.push(cell.ch);
+                }
+            }
+            lines.push(line.trim_end().to_string());
+        }
+
+        let joined = lines.join("\n");
+        if joined.trim().is_empty() {
+            None
+        } else {
+            Some(joined)
+        }
+    }
+
+    fn copy_text_to_clipboard(
+        &mut self,
+        text: String,
+        label: &'static str,
+        cx: &mut Context<Self>,
+    ) {
+        // Native GPUI clipboard (Wayland/X11/macOS/Windows) + arboard fallback
+        cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+        std::thread::spawn(move || {
+            let _ = write_clipboard_text(text);
+        });
+        self.show_toast(label, cx);
+    }
+
+    fn select_word_at(&mut self, row: usize, col: usize) -> bool {
+        let Ok(emu) = self.emulator.lock() else {
+            return false;
+        };
+        let snapshot = emu.snapshot();
+        let Some(row_cells) = snapshot.rows_data.get(row) else {
+            return false;
+        };
+        if col >= row_cells.len() {
+            return false;
+        }
+        let is_word_char = |ch: char| {
+            !ch.is_whitespace()
+                && !matches!(
+                    ch,
+                    '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | '"' | '\'' | ',' | ';'
+                )
+        };
+        if !is_word_char(row_cells[col].ch) {
+            return false;
+        }
+        let mut start = col;
+        while start > 0 && is_word_char(row_cells[start - 1].ch) {
+            start -= 1;
+        }
+        let mut end = col;
+        while end + 1 < row_cells.len() && is_word_char(row_cells[end + 1].ch) {
+            end += 1;
+        }
+        self.selection = Some(((row, start), (row, end)));
+        true
+    }
+
+    fn select_line_at(&mut self, row: usize) -> bool {
+        let Ok(emu) = self.emulator.lock() else {
+            return false;
+        };
+        let snapshot = emu.snapshot();
+        let Some(row_cells) = snapshot.rows_data.get(row) else {
+            return false;
+        };
+        let Some(last_non_space) = row_cells.iter().rposition(|c| !c.ch.is_whitespace()) else {
+            return false;
+        };
+        self.selection = Some(((row, 0), (row, last_non_space)));
+        true
     }
 
     pub fn focus(&self, window: &mut Window, cx: &mut App) {
@@ -115,13 +274,13 @@ impl TerminalView {
     }
 
     pub fn copy_visible(&mut self, cx: &mut Context<Self>) {
-        if let Ok(emu) = self.emulator.lock() {
-            let text = emu.visible_text();
-            std::thread::spawn(move || {
-                let _ = write_clipboard_text(text);
-            });
-            self.toast = Some("Copied terminal screen".into());
-            cx.notify();
+        if let Some(selected) = self.extract_selected_text() {
+            self.copy_text_to_clipboard(selected, "Copied selection", cx);
+            return;
+        }
+        let text = self.emulator.lock().ok().map(|emu| emu.visible_text());
+        if let Some(text) = text {
+            self.copy_text_to_clipboard(text, "Copied terminal screen", cx);
         }
     }
 
@@ -135,8 +294,7 @@ impl TerminalView {
             .lock()
             .ok()
             .is_some_and(|e| e.snapshot().bracketed_paste);
-        self.toast = Some("Pasting...".into());
-        cx.notify();
+        self.show_toast("Pasting...", cx);
 
         self.rt.spawn(async move {
             let res =
@@ -249,7 +407,11 @@ impl TerminalView {
             return;
         }
 
-        // Snap to bottom on typing
+        // Clear active text selection & snap to bottom on typing
+        if self.selection.is_some() {
+            self.selection = None;
+            cx.notify();
+        }
         let app_cursor = if let Ok(mut emu) = self.emulator.lock() {
             emu.scroll_to_bottom();
             emu.snapshot().app_cursor_mode
@@ -329,12 +491,16 @@ impl Render for TerminalView {
         // Strict fixed-cell GPU terminal canvas: every column is locked to `x0 + col * cell_w`.
         let search_match_count = search_matches.len();
         let display_offset = snapshot.display_offset;
+        let active_selection = self.normalized_selection();
         let terminal_canvas = canvas(
             move |bounds, _window, cx| {
                 if let Some(view) = entity_weak.upgrade() {
                     let w: f32 = bounds.size.width.into();
                     let h: f32 = bounds.size.height.into();
+                    let ox: f32 = f32::from(bounds.origin.x) + GRID_PAD_X;
+                    let oy: f32 = f32::from(bounds.origin.y) + GRID_PAD_Y;
                     view.update(cx, |this, _| {
+                        this.grid_origin = (ox, oy);
                         this.sync_size_from_pixels(w, h, cell_w_f32);
                     });
                 }
@@ -346,6 +512,12 @@ impl Render for TerminalView {
                 let row_w = (bounds.size.width - px(GRID_PAD_X * 2.0)).max(px(0.));
                 let match_bg = Hsla::from(theme::c(RAISED));
                 let muted_fg = Hsla::from(theme::c(MUTED));
+                let selection_bg = Hsla::from(Rgba {
+                    r: 0xd9 as f32 / 255.0,
+                    g: 0x77 as f32 / 255.0,
+                    b: 0x57 as f32 / 255.0,
+                    a: 0.36,
+                });
 
                 for (row_idx, row_cells) in snapshot.rows_data.iter().enumerate() {
                     let y = y0 + px(row_idx as f32 * CELL_HEIGHT_PX);
@@ -397,6 +569,33 @@ impl Render for TerminalView {
                             ),
                             Hsla::from(theme::rgb_bytes(cur_bg)),
                         ));
+                    }
+
+                    // Selection highlight overlay for this row
+                    if let Some(((s_row, s_col), (e_row, e_col))) = active_selection
+                        && row_idx >= s_row
+                        && row_idx <= e_row
+                        && !row_cells.is_empty()
+                    {
+                        let c0 = if row_idx == s_row {
+                            s_col.min(row_cells.len().saturating_sub(1))
+                        } else {
+                            0
+                        };
+                        let c1 = if row_idx == e_row {
+                            e_col.min(row_cells.len().saturating_sub(1))
+                        } else {
+                            row_cells.len().saturating_sub(1)
+                        };
+                        if c1 >= c0 {
+                            window.paint_quad(fill(
+                                Bounds::new(
+                                    point(x0 + cell_w * c0 as f32, y),
+                                    size(cell_w * (c1 - c0 + 1) as f32, cell_h),
+                                ),
+                                selection_bg,
+                            ));
+                        }
                     }
 
                     // Pass 2: paint text segments locked to `force_width: Some(cell_w)`.
@@ -544,12 +743,68 @@ impl Render for TerminalView {
             .flex_col()
             .size_full()
             .bg(theme::c(CANVAS))
+            .cursor_text()
             .overflow_hidden()
             .track_focus(&self.focus_handle)
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, _, window, cx| {
+                cx.listener(|this, ev: &MouseDownEvent, window, cx| {
                     this.focus_handle.focus(window, cx);
+                    let (row, col) = this.pixel_to_cell(ev.position);
+                    if ev.click_count >= 3 {
+                        this.selecting = false;
+                        if this.select_line_at(row)
+                            && let Some(text) = this.extract_selected_text()
+                        {
+                            this.copy_text_to_clipboard(text, "Copied line", cx);
+                        }
+                        cx.notify();
+                    } else if ev.click_count == 2 {
+                        this.selecting = false;
+                        if this.select_word_at(row, col)
+                            && let Some(text) = this.extract_selected_text()
+                        {
+                            this.copy_text_to_clipboard(text, "Copied word", cx);
+                        }
+                        cx.notify();
+                    } else {
+                        this.selecting = true;
+                        this.selection = Some(((row, col), (row, col)));
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+                if this.selecting && ev.dragging() {
+                    let end = this.pixel_to_cell(ev.position);
+                    if let Some((start, cur_end)) = this.selection
+                        && cur_end != end
+                    {
+                        this.selection = Some((start, end));
+                        cx.notify();
+                    }
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, ev: &MouseUpEvent, _, cx| {
+                    if !this.selecting {
+                        return;
+                    }
+                    this.selecting = false;
+                    let end = this.pixel_to_cell(ev.position);
+                    if let Some((start, _)) = this.selection {
+                        if start == end {
+                            // Plain click with no drag: clear selection
+                            this.selection = None;
+                        } else {
+                            this.selection = Some((start, end));
+                            if let Some(text) = this.extract_selected_text() {
+                                this.copy_text_to_clipboard(text, "Copied to clipboard", cx);
+                            }
+                        }
+                    }
+                    cx.notify();
                 }),
             )
             .on_mouse_down(
