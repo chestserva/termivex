@@ -188,7 +188,7 @@ fn extract_binary_from_tar_gz(archive_path: &Path, out_path: &Path) -> Result<()
     let mut archive = Archive::new(gz);
 
     let target_names: &[&str] = if cfg!(target_os = "windows") {
-        &["termivex.exe"]
+        &["termivex.exe", "termivex"]
     } else {
         &["termivex"]
     };
