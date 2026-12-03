@@ -265,6 +265,16 @@ impl TermivexApp {
                                     })),
                             )
                             .child(
+                                Button::new("import-clients-btn")
+                                    .secondary()
+                                    .small()
+                                    .icon(Icon::new(IconName::Download))
+                                    .label("Import")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.open_import_hosts_wizard(cx);
+                                    })),
+                            )
+                            .child(
                                 Button::new("new-group-btn")
                                     .ghost()
                                     .small()

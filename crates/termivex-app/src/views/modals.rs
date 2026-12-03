@@ -2640,6 +2640,8 @@ impl TermivexApp {
                 )
                 .into_any_element(),
 
+            ActiveModal::ImportHosts(m) => self.render_import_hosts_modal(m, cx).into_any_element(),
+
             ActiveModal::SftpHostPicker => {
                 self.render_sftp_host_picker_modal(cx).into_any_element()
             }

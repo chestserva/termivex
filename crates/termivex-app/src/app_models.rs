@@ -130,6 +130,25 @@ pub struct UnsavedCloseModal {
     pub dirty_files: Vec<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImportWizardStep {
+    PickSource,
+    Preview,
+    Report,
+}
+
+pub struct ImportHostsModal {
+    pub step: ImportWizardStep,
+    pub source: termivex_core::importer::ImportSource,
+    pub source_path: Option<String>,
+    pub preview: Option<termivex_core::importer::ImportPreview>,
+    pub key_mode: termivex_core::importer::KeyImportMode,
+    pub create_groups: bool,
+    pub report: Option<termivex_core::importer::ImportReport>,
+    pub error_msg: Option<String>,
+    pub busy: bool,
+}
+
 pub enum ActiveModal {
     HostForm(HostFormModal),
     GroupForm(GroupFormModal),
@@ -140,6 +159,7 @@ pub enum ActiveModal {
     ForwardForm(ForwardFormModal),
     SnippetForm(SnippetFormModal),
     VaultTransfer(VaultTransferModal),
+    ImportHosts(ImportHostsModal),
     HostKeyVerify(HostKeyPrompt),
     UnsavedClose(UnsavedCloseModal),
     UpdateDetails,
