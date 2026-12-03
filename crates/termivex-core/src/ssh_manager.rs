@@ -1,16 +1,18 @@
 use crate::db::{HostConfig, HostKeyLookup, VaultDb};
 use crate::error::{AppError, AppResult};
 use crate::events::{
-    CoreEvent, EventBus, HostKeyDecision, HostKeyVerifier, TerminalExitPayload,
-    TerminalOutputPayload,
+    AuthPrompter, CoreEvent, EventBus, HostKeyDecision, HostKeyVerifier, NoopAuthPrompter,
+    SessionNoticePayload, TerminalExitPayload, TerminalOutputPayload,
 };
+use crate::reconnect::{DEFAULT_KEEPALIVE_SECS, KEEPALIVE_MAX_MISSED, MultiplexerKind};
 use crate::utf8_stream::Utf8Stream;
-use russh::client::{self, Config, Handle};
+use russh::client::{self, AuthResult, Config, Handle, KeyboardInteractiveAuthResponse};
 use russh::keys::{
     PrivateKeyWithHashAlg, PublicKeyOrCertificate, decode_secret_key, ssh_key::HashAlg,
 };
-use russh::{ChannelMsg, ChannelWriteHalf, Disconnect};
+use russh::{ChannelMsg, ChannelWriteHalf, Disconnect, MethodKind};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use uuid::Uuid;
@@ -114,6 +116,7 @@ struct ActiveSshSession {
     write_half: Arc<tokio::sync::Mutex<ChannelWriteHalf<client::Msg>>>,
     handle: Arc<tokio::sync::Mutex<Handle<ClientHandler>>>,
     host_id: Option<String>,
+    user_closed: Arc<AtomicBool>,
 }
 
 /// Shared handle of a live SSH terminal session (Files panel opens SFTP/exec on it).
@@ -138,14 +141,54 @@ impl SshManager {
         cols: u16,
         rows: u16,
     ) -> AppResult<String> {
+        self.connect_ssh_session_with_prompter(
+            events,
+            db,
+            verifier,
+            Arc::new(NoopAuthPrompter),
+            host_id,
+            cols,
+            rows,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn connect_ssh_session_with_prompter(
+        &self,
+        events: EventBus,
+        db: Arc<VaultDb>,
+        verifier: Arc<dyn HostKeyVerifier>,
+        prompter: Arc<dyn AuthPrompter>,
+        host_id: &str,
+        cols: u16,
+        rows: u16,
+        welcome_banner_override: Option<String>,
+    ) -> AppResult<String> {
         if let Some(alias) = host_id.strip_prefix("sshcfg:") {
             return self
-                .connect_ssh_config_session(events, db, verifier, alias, cols, rows)
+                .connect_ssh_config_session_with_prompter(
+                    events,
+                    db,
+                    verifier,
+                    prompter,
+                    alias,
+                    cols,
+                    rows,
+                    welcome_banner_override,
+                )
                 .await;
         }
 
         let host = db.get_host(host_id)?;
-        let handle = connect_and_authenticate(db.clone(), verifier, host_id).await?;
+        let handle =
+            connect_and_authenticate_with_prompter(db.clone(), verifier, prompter, host_id).await?;
+        let mux = host
+            .multiplexer
+            .as_deref()
+            .and_then(MultiplexerKind::parse)
+            .map(|kind| (kind, host.multiplexer_session.clone()));
 
         self.open_pty_shell_from_handle(
             events,
@@ -153,8 +196,10 @@ impl SshManager {
             cols,
             rows,
             host.startup_command.as_deref(),
-            None,
+            welcome_banner_override,
             Some(host_id.to_string()),
+            mux,
+            Some(host.label.clone()),
         )
         .await
     }
@@ -175,10 +220,39 @@ impl SshManager {
         cols: u16,
         rows: u16,
     ) -> AppResult<String> {
-        let handle = connect_and_authenticate_ssh_config(db, verifier, host_alias).await?;
-        let banner = format!(
-            "\x1b[38;5;42m● [~/.ssh/config] Connected to '{host_alias}' via Termivex Native SSH\x1b[0m\r\n"
-        );
+        self.connect_ssh_config_session_with_prompter(
+            events,
+            db,
+            verifier,
+            Arc::new(NoopAuthPrompter),
+            host_alias,
+            cols,
+            rows,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn connect_ssh_config_session_with_prompter(
+        &self,
+        events: EventBus,
+        db: Arc<VaultDb>,
+        verifier: Arc<dyn HostKeyVerifier>,
+        prompter: Arc<dyn AuthPrompter>,
+        host_alias: &str,
+        cols: u16,
+        rows: u16,
+        welcome_banner_override: Option<String>,
+    ) -> AppResult<String> {
+        let handle =
+            connect_and_authenticate_ssh_config_with_prompter(db, verifier, prompter, host_alias)
+                .await?;
+        let banner = welcome_banner_override.unwrap_or_else(|| {
+            format!(
+                "\x1b[38;5;42m● [~/.ssh/config] Connected to '{host_alias}' via Termivex Native SSH\x1b[0m\r\n"
+            )
+        });
         self.open_pty_shell_from_handle(
             events,
             handle,
@@ -187,8 +261,51 @@ impl SshManager {
             None,
             Some(banner),
             Some(format!("sshcfg:{host_alias}")),
+            None,
+            Some(host_alias.to_string()),
         )
         .await
+    }
+
+    /// Probes all active SSH sessions after a system wake-from-sleep event.
+    /// Any handle that fails or times out is disconnected immediately so its reader
+    /// loop emits `unexpected_disconnect = true` and triggers fast auto-reconnect.
+    pub async fn probe_active_sessions(&self) {
+        let snapshot: Vec<SessionHandle> = {
+            let Ok(guard) = self.sessions.lock() else {
+                return;
+            };
+            guard.values().map(|s| s.handle.clone()).collect()
+        };
+
+        for handle_arc in snapshot {
+            tokio::spawn(async move {
+                let probe = tokio::time::timeout(Duration::from_secs(4), async {
+                    let h = handle_arc.lock().await;
+                    h.channel_open_session().await
+                })
+                .await;
+
+                match probe {
+                    Ok(Ok(ch)) => {
+                        let _ = ch.close().await;
+                    }
+                    _ => {
+                        if let Ok(h) =
+                            tokio::time::timeout(Duration::from_secs(1), handle_arc.lock()).await
+                        {
+                            let _ = h
+                                .disconnect(
+                                    Disconnect::ConnectionLost,
+                                    "Connection lost after system wake",
+                                    "en",
+                                )
+                                .await;
+                        }
+                    }
+                }
+            });
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -201,7 +318,26 @@ impl SshManager {
         startup_command: Option<&str>,
         welcome_banner: Option<String>,
         host_id: Option<String>,
+        multiplexer: Option<(MultiplexerKind, Option<String>)>,
+        host_display: Option<String>,
     ) -> AppResult<String> {
+        let mut attach_exec_cmd: Option<String> = None;
+        let mut missing_mux_notice: Option<String> = None;
+
+        if let Some((mux_kind, session_name)) = multiplexer {
+            let available = probe_remote_command(&handle, &mux_kind.probe_command()).await;
+            if available {
+                attach_exec_cmd = Some(mux_kind.attach_command(session_name.as_deref()));
+            } else {
+                let host_name = host_display.as_deref().unwrap_or("remote host");
+                missing_mux_notice = Some(format!(
+                    "{} is not installed on '{}' — started a plain shell instead.",
+                    mux_kind.binary_name(),
+                    host_name
+                ));
+            }
+        }
+
         let channel = handle
             .channel_open_session()
             .await
@@ -220,17 +356,24 @@ impl SshManager {
             .await
             .map_err(|e| AppError::Ssh(format!("Failed to request PTY: {e}")))?;
 
-        channel
-            .request_shell(true)
-            .await
-            .map_err(|e| AppError::Ssh(format!("Failed to request remote shell: {e}")))?;
+        if let Some(exec_cmd) = attach_exec_cmd {
+            channel
+                .exec(true, exec_cmd)
+                .await
+                .map_err(|e| AppError::Ssh(format!("Failed to launch remote multiplexer: {e}")))?;
+        } else {
+            channel
+                .request_shell(true)
+                .await
+                .map_err(|e| AppError::Ssh(format!("Failed to request remote shell: {e}")))?;
 
-        if let Some(cmd) = startup_command
-            && !cmd.trim().is_empty()
-        {
-            let mut cmd_line = cmd.trim().to_string();
-            cmd_line.push('\n');
-            let _ = channel.data(cmd_line.as_bytes()).await;
+            if let Some(cmd) = startup_command
+                && !cmd.trim().is_empty()
+            {
+                let mut cmd_line = cmd.trim().to_string();
+                cmd_line.push('\n');
+                let _ = channel.data(cmd_line.as_bytes()).await;
+            }
         }
 
         let (mut read_half, write_half) = channel.split();
@@ -238,6 +381,7 @@ impl SshManager {
 
         let write_half_arc = Arc::new(tokio::sync::Mutex::new(write_half));
         let handle_arc = Arc::new(tokio::sync::Mutex::new(handle));
+        let user_closed = Arc::new(AtomicBool::new(false));
 
         if let Ok(mut guard) = self.sessions.lock() {
             guard.insert(
@@ -246,8 +390,16 @@ impl SshManager {
                     write_half: write_half_arc,
                     handle: handle_arc,
                     host_id,
+                    user_closed: user_closed.clone(),
                 },
             );
+        }
+
+        if let Some(notice) = missing_mux_notice {
+            events.emit(CoreEvent::SessionNotice(SessionNoticePayload {
+                session_id: session_id.clone(),
+                message: notice,
+            }));
         }
 
         let sessions_ref = self.sessions.clone();
@@ -300,13 +452,16 @@ impl SshManager {
             if let Ok(mut guard) = sessions_ref.lock() {
                 guard.remove(&session_id_clone);
             }
+            let unexpected_disconnect = exit_code.is_none() && !user_closed.load(Ordering::SeqCst);
             events.emit(CoreEvent::TerminalExit(TerminalExitPayload {
                 session_id: session_id_clone,
                 reason: match exit_code {
                     Some(code) => format!("SSH session exited (status {code})"),
+                    None if unexpected_disconnect => "SSH connection lost".to_string(),
                     None => "SSH connection closed".to_string(),
                 },
                 exit_code,
+                unexpected_disconnect,
             }));
         });
 
@@ -360,6 +515,7 @@ impl SshManager {
             .ok()
             .and_then(|mut g| g.remove(session_id));
         if let Some(session) = removed {
+            session.user_closed.store(true, Ordering::SeqCst);
             {
                 let write_guard = session.write_half.lock().await;
                 let _ = write_guard.eof().await;
@@ -374,13 +530,41 @@ impl SshManager {
     }
 }
 
+async fn probe_remote_command(handle: &Handle<ClientHandler>, cmd: &str) -> bool {
+    let res = tokio::time::timeout(Duration::from_secs(5), async {
+        let mut ch = handle.channel_open_session().await.ok()?;
+        ch.exec(true, cmd).await.ok()?;
+        let mut status: Option<u32> = None;
+        while let Some(msg) = ch.wait().await {
+            match msg {
+                ChannelMsg::ExitStatus { exit_status } => status = Some(exit_status),
+                ChannelMsg::Close => break,
+                _ => {}
+            }
+        }
+        Some(status == Some(0))
+    })
+    .await;
+    matches!(res, Ok(Some(true)))
+}
+
 pub async fn connect_and_authenticate(
     db: Arc<VaultDb>,
     verifier: Arc<dyn HostKeyVerifier>,
     host_id: &str,
 ) -> AppResult<Handle<ClientHandler>> {
+    connect_and_authenticate_with_prompter(db, verifier, Arc::new(NoopAuthPrompter), host_id).await
+}
+
+pub async fn connect_and_authenticate_with_prompter(
+    db: Arc<VaultDb>,
+    verifier: Arc<dyn HostKeyVerifier>,
+    prompter: Arc<dyn AuthPrompter>,
+    host_id: &str,
+) -> AppResult<Handle<ClientHandler>> {
     if let Some(alias) = host_id.strip_prefix("sshcfg:") {
-        return connect_and_authenticate_ssh_config(db, verifier, alias).await;
+        return connect_and_authenticate_ssh_config_with_prompter(db, verifier, prompter, alias)
+            .await;
     }
 
     let mut chain: Vec<HostConfig> = Vec::new();
@@ -404,10 +588,16 @@ pub async fn connect_and_authenticate(
 
     chain.reverse();
 
+    let keepalive_secs = chain
+        .last()
+        .and_then(|h| h.keepalive_interval_secs)
+        .unwrap_or(DEFAULT_KEEPALIVE_SECS)
+        .clamp(5, 300);
+
     let ssh_config = Arc::new(Config {
         inactivity_timeout: Some(Duration::from_secs(3600)),
-        keepalive_interval: Some(Duration::from_secs(30)),
-        keepalive_max: 3,
+        keepalive_interval: Some(Duration::from_secs(keepalive_secs as u64)),
+        keepalive_max: KEEPALIVE_MAX_MISSED,
         ..Default::default()
     });
 
@@ -454,7 +644,7 @@ pub async fn connect_and_authenticate(
         })?
     };
 
-    authenticate_single_hop(&mut current_handle, &db, first_hop).await?;
+    authenticate_single_hop(&mut current_handle, &db, first_hop, prompter.as_ref()).await?;
 
     for next_hop in chain.iter().skip(1) {
         let jump_channel = current_handle
@@ -483,7 +673,7 @@ pub async fn connect_and_authenticate(
                 ))
             })?;
 
-        authenticate_single_hop(&mut next_handle, &db, next_hop).await?;
+        authenticate_single_hop(&mut next_handle, &db, next_hop, prompter.as_ref()).await?;
         current_handle = next_handle;
     }
 
@@ -672,6 +862,21 @@ pub async fn connect_and_authenticate_ssh_config(
     verifier: Arc<dyn HostKeyVerifier>,
     host_alias: &str,
 ) -> AppResult<Handle<ClientHandler>> {
+    connect_and_authenticate_ssh_config_with_prompter(
+        db,
+        verifier,
+        Arc::new(NoopAuthPrompter),
+        host_alias,
+    )
+    .await
+}
+
+pub async fn connect_and_authenticate_ssh_config_with_prompter(
+    db: Arc<VaultDb>,
+    verifier: Arc<dyn HostKeyVerifier>,
+    prompter: Arc<dyn AuthPrompter>,
+    host_alias: &str,
+) -> AppResult<Handle<ClientHandler>> {
     let entries = crate::pty_manager::parse_user_ssh_config()?;
     let entry = entries
         .into_iter()
@@ -691,8 +896,8 @@ pub async fn connect_and_authenticate_ssh_config(
 
     let ssh_config = Arc::new(Config {
         inactivity_timeout: Some(Duration::from_secs(3600)),
-        keepalive_interval: Some(Duration::from_secs(30)),
-        keepalive_max: 3,
+        keepalive_interval: Some(Duration::from_secs(DEFAULT_KEEPALIVE_SECS as u64)),
+        keepalive_max: KEEPALIVE_MAX_MISSED,
         ..Default::default()
     });
 
@@ -758,9 +963,29 @@ pub async fn connect_and_authenticate_ssh_config(
         };
         let key_pair = match decode_secret_key(pem.trim(), None) {
             Ok(kp) => kp,
-            Err(e) => {
-                last_err = Some(format!("Failed to decode key {}: {e}", key_path.display()));
-                continue;
+            Err(_) => {
+                match prompter
+                    .prompt_secret(
+                        &entry.alias,
+                        "SSH Key Passphrase",
+                        &format!("Enter passphrase for '{}':", key_path.display()),
+                        true,
+                    )
+                    .await
+                {
+                    Some(pass) => match decode_secret_key(pem.trim(), Some(&pass)) {
+                        Ok(kp) => kp,
+                        Err(e) => {
+                            last_err =
+                                Some(format!("Failed to decode key {}: {e}", key_path.display()));
+                            continue;
+                        }
+                    },
+                    None => {
+                        last_err = Some("Authentication cancelled by user".into());
+                        break;
+                    }
+                }
             }
         };
 
@@ -809,13 +1034,34 @@ async fn authenticate_single_hop<H: client::Handler>(
     handle: &mut Handle<H>,
     db: &VaultDb,
     hop: &HostConfig,
+    prompter: &dyn AuthPrompter,
 ) -> AppResult<()> {
-    match hop.auth_method.as_str() {
+    let auth_res = match hop.auth_method.as_str() {
         "key" => {
             let key_pair = if let Some(key_id) = hop.ssh_key_id.as_deref() {
                 let dec_key = db.get_decrypted_ssh_key(key_id)?;
-                decode_secret_key(&dec_key.private_key_pem, dec_key.passphrase.as_deref())
-                    .map_err(|e| AppError::Ssh(format!("Failed to decode SSH private key: {e}")))?
+                match decode_secret_key(&dec_key.private_key_pem, dec_key.passphrase.as_deref()) {
+                    Ok(kp) => kp,
+                    Err(_) => {
+                        let pass = prompter
+                            .prompt_secret(
+                                &hop.label,
+                                "SSH Key Passphrase",
+                                &format!(
+                                    "Enter passphrase for key '{}' on '{}':",
+                                    dec_key.label, hop.label
+                                ),
+                                true,
+                            )
+                            .await
+                            .ok_or_else(|| {
+                                AppError::Ssh("Authentication cancelled by user".into())
+                            })?;
+                        decode_secret_key(&dec_key.private_key_pem, Some(&pass)).map_err(|e| {
+                            AppError::Ssh(format!("Failed to decode SSH private key: {e}"))
+                        })?
+                    }
+                }
             } else if let Some(id_path) = hop
                 .identity_file_path
                 .as_deref()
@@ -831,12 +1077,28 @@ async fn authenticate_single_hop<H: client::Handler>(
                         resolved.display()
                     ))
                 })?;
-                decode_secret_key(pem.trim(), None).map_err(|e| {
-                    AppError::Ssh(format!(
-                        "Failed to decode linked identity file '{}' (import into Keychain if passphrase-protected): {e}",
-                        resolved.display()
-                    ))
-                })?
+                match decode_secret_key(pem.trim(), None) {
+                    Ok(kp) => kp,
+                    Err(_) => {
+                        let pass = prompter
+                            .prompt_secret(
+                                &hop.label,
+                                "SSH Key Passphrase",
+                                &format!("Enter passphrase for '{}':", resolved.display()),
+                                true,
+                            )
+                            .await
+                            .ok_or_else(|| {
+                                AppError::Ssh("Authentication cancelled by user".into())
+                            })?;
+                        decode_secret_key(pem.trim(), Some(&pass)).map_err(|e| {
+                            AppError::Ssh(format!(
+                                "Failed to decode linked identity file '{}': {e}",
+                                resolved.display()
+                            ))
+                        })?
+                    }
+                }
             } else {
                 return Err(AppError::InvalidInput(format!(
                     "Host '{}' is configured for SSH Key authentication but no key or identity file is configured",
@@ -851,7 +1113,7 @@ async fn authenticate_single_hop<H: client::Handler>(
                 .flatten();
 
             let key_with_alg = PrivateKeyWithHashAlg::new(Arc::new(key_pair), best_hash);
-            let auth_res = handle
+            handle
                 .authenticate_publickey(&hop.username, key_with_alg)
                 .await
                 .map_err(|e| {
@@ -859,18 +1121,11 @@ async fn authenticate_single_hop<H: client::Handler>(
                         "SSH public key authentication error on '{}': {e}",
                         hop.label
                     ))
-                })?;
-
-            if !auth_res.success() {
-                return Err(AppError::Ssh(format!(
-                    "SSH key rejected by server '{}@{}'",
-                    hop.username, hop.address
-                )));
-            }
+                })?
         }
         _ => {
             let password = hop.password.clone().unwrap_or_default();
-            let auth_res = handle
+            handle
                 .authenticate_password(&hop.username, &password)
                 .await
                 .map_err(|e| {
@@ -878,18 +1133,85 @@ async fn authenticate_single_hop<H: client::Handler>(
                         "SSH password authentication error on '{}': {e}",
                         hop.label
                     ))
-                })?;
+                })?
+        }
+    };
 
-            if !auth_res.success() {
-                return Err(AppError::Ssh(format!(
+    match auth_res {
+        AuthResult::Success => Ok(()),
+        AuthResult::Failure {
+            remaining_methods,
+            partial_success,
+        } => {
+            if (partial_success || remaining_methods.contains(&MethodKind::KeyboardInteractive))
+                && authenticate_keyboard_interactive(handle, &hop.username, &hop.label, prompter)
+                    .await?
+            {
+                return Ok(());
+            }
+            if hop.auth_method == "key" {
+                Err(AppError::Ssh(format!(
+                    "SSH key rejected by server '{}@{}'",
+                    hop.username, hop.address
+                )))
+            } else {
+                Err(AppError::Ssh(format!(
                     "Invalid password for '{}@{}'",
                     hop.username, hop.address
-                )));
+                )))
             }
         }
     }
+}
 
-    Ok(())
+async fn authenticate_keyboard_interactive<H: client::Handler>(
+    handle: &mut Handle<H>,
+    username: &str,
+    host_label: &str,
+    prompter: &dyn AuthPrompter,
+) -> AppResult<bool> {
+    let mut resp = handle
+        .authenticate_keyboard_interactive_start(username, None)
+        .await
+        .map_err(|e| AppError::Ssh(format!("Keyboard-interactive auth error: {e}")))?;
+
+    for _ in 0..5 {
+        match resp {
+            KeyboardInteractiveAuthResponse::Success => return Ok(true),
+            KeyboardInteractiveAuthResponse::Failure { .. } => return Ok(false),
+            KeyboardInteractiveAuthResponse::InfoRequest {
+                name,
+                instructions,
+                prompts,
+            } => {
+                let mut answers = Vec::with_capacity(prompts.len());
+                for p in prompts {
+                    let title = if name.trim().is_empty() {
+                        "SSH Verification (2FA)".to_string()
+                    } else {
+                        name.clone()
+                    };
+                    let prompt_text = if instructions.trim().is_empty() {
+                        p.prompt
+                    } else {
+                        format!("{}\n{}", instructions.trim(), p.prompt)
+                    };
+                    let answer = prompter
+                        .prompt_secret(host_label, &title, &prompt_text, !p.echo)
+                        .await
+                        .ok_or_else(|| AppError::Ssh("Authentication cancelled by user".into()))?;
+                    answers.push(answer);
+                }
+                resp = handle
+                    .authenticate_keyboard_interactive_respond(answers)
+                    .await
+                    .map_err(|e| {
+                        AppError::Ssh(format!("Keyboard-interactive response error: {e}"))
+                    })?;
+            }
+        }
+    }
+    Ok(false)
 }
 
 #[cfg(test)]

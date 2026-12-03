@@ -10,6 +10,7 @@ pub mod forward_manager;
 pub mod importer;
 pub mod key_export;
 pub mod pty_manager;
+pub mod reconnect;
 pub mod sftp_manager;
 pub mod ssh_manager;
 pub mod utf8_stream;
@@ -18,7 +19,9 @@ pub mod vault_transfer;
 use db::VaultDb;
 use directories::ProjectDirs;
 use error::AppResult;
-use events::{EventBus, HostKeyVerifier, InteractiveHostKeyVerifier};
+use events::{
+    AuthPrompter, EventBus, HostKeyVerifier, InteractiveAuthPrompter, InteractiveHostKeyVerifier,
+};
 use files::manager::FilesManager;
 use forward_manager::ForwardManager;
 use pty_manager::PtyManager;
@@ -46,6 +49,7 @@ pub struct CoreState {
     pub files: FilesManager,
     pub events: EventBus,
     pub host_keys: Arc<InteractiveHostKeyVerifier>,
+    pub auth_prompts: Arc<InteractiveAuthPrompter>,
 }
 
 impl CoreState {
@@ -59,6 +63,7 @@ impl CoreState {
         let db = Arc::new(VaultDb::open(db_path)?);
         let events = EventBus::new();
         let host_keys = Arc::new(InteractiveHostKeyVerifier::new(events.clone()));
+        let auth_prompts = Arc::new(InteractiveAuthPrompter::new(events.clone()));
         Ok(Arc::new(Self {
             db,
             pty: PtyManager::new(),
@@ -68,11 +73,16 @@ impl CoreState {
             files: FilesManager::new(),
             events,
             host_keys,
+            auth_prompts,
         }))
     }
 
     pub fn host_key_verifier(&self) -> Arc<dyn HostKeyVerifier> {
         self.host_keys.clone()
+    }
+
+    pub fn auth_prompter(&self) -> Arc<dyn AuthPrompter> {
+        self.auth_prompts.clone()
     }
 
     /// Write input bytes to either a PTY or SSH terminal session.

@@ -18,6 +18,10 @@ pub struct HostGroup {
     pub created_at: String,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HostConfig {
     pub id: String,
@@ -36,6 +40,14 @@ pub struct HostConfig {
     pub group_id: Option<String>,
     pub tags: Vec<String>,
     pub startup_command: Option<String>,
+    #[serde(default = "default_true")]
+    pub auto_reconnect: bool,
+    #[serde(default)]
+    pub keepalive_interval_secs: Option<u16>,
+    #[serde(default)]
+    pub multiplexer: Option<String>, // None | Some("tmux") | Some("zellij")
+    #[serde(default)]
+    pub multiplexer_session: Option<String>,
     pub created_at: String,
     pub last_connected_at: Option<String>,
 }
@@ -59,6 +71,14 @@ pub struct HostSummary {
     pub group_id: Option<String>,
     pub tags: Vec<String>,
     pub startup_command: Option<String>,
+    #[serde(default = "default_true")]
+    pub auto_reconnect: bool,
+    #[serde(default)]
+    pub keepalive_interval_secs: Option<u16>,
+    #[serde(default)]
+    pub multiplexer: Option<String>,
+    #[serde(default)]
+    pub multiplexer_session: Option<String>,
     pub created_at: String,
     pub last_connected_at: Option<String>,
 }
@@ -81,6 +101,14 @@ pub struct HostInput {
     pub group_id: Option<String>,
     pub tags: Vec<String>,
     pub startup_command: Option<String>,
+    #[serde(default = "default_true")]
+    pub auto_reconnect: bool,
+    #[serde(default)]
+    pub keepalive_interval_secs: Option<u16>,
+    #[serde(default)]
+    pub multiplexer: Option<String>,
+    #[serde(default)]
+    pub multiplexer_session: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -280,6 +308,10 @@ impl VaultDb {
                 group_id TEXT,
                 tags_json TEXT NOT NULL DEFAULT '[]',
                 startup_command TEXT,
+                auto_reconnect INTEGER NOT NULL DEFAULT 1,
+                keepalive_interval_secs INTEGER,
+                multiplexer TEXT,
+                multiplexer_session TEXT,
                 created_at TEXT NOT NULL,
                 last_connected_at TEXT
             );
@@ -327,6 +359,15 @@ impl VaultDb {
         // Idempotent forward migrations for existing vault databases (v0.3.0/v0.3.1 -> current)
         ensure_column(&conn, "hosts", "identity_file_path", "TEXT")?;
         ensure_column(&conn, "hosts", "proxy_command", "TEXT")?;
+        ensure_column(
+            &conn,
+            "hosts",
+            "auto_reconnect",
+            "INTEGER NOT NULL DEFAULT 1",
+        )?;
+        ensure_column(&conn, "hosts", "keepalive_interval_secs", "INTEGER")?;
+        ensure_column(&conn, "hosts", "multiplexer", "TEXT")?;
+        ensure_column(&conn, "hosts", "multiplexer_session", "TEXT")?;
 
         let snippet_count: i64 =
             conn.query_row("SELECT COUNT(*) FROM snippets", [], |r| r.get(0))?;
@@ -553,13 +594,15 @@ impl VaultDb {
         let mut stmt = conn.prepare(
             "SELECT id, label, address, port, username, auth_method, password_enc,
                     ssh_key_id, identity_file_path, jump_host_id, proxy_command, group_id,
-                    tags_json, startup_command, created_at, last_connected_at
+                    tags_json, startup_command, auto_reconnect, keepalive_interval_secs,
+                    multiplexer, multiplexer_session, created_at, last_connected_at
              FROM hosts ORDER BY label COLLATE NOCASE ASC",
         )?;
         let rows = stmt.query_map([], |row| {
             let password_enc: String = row.get(6)?;
             let tags_json: String = row.get(12)?;
             let tags: Vec<String> = serde_json::from_str(&tags_json).unwrap_or_default();
+            let auto_reconnect: i64 = row.get::<_, Option<i64>>(14)?.unwrap_or(1);
             Ok(HostSummary {
                 id: row.get(0)?,
                 label: row.get(1)?,
@@ -575,8 +618,12 @@ impl VaultDb {
                 group_id: row.get(11)?,
                 tags,
                 startup_command: row.get(13)?,
-                created_at: row.get(14)?,
-                last_connected_at: row.get(15)?,
+                auto_reconnect: auto_reconnect != 0,
+                keepalive_interval_secs: row.get(15)?,
+                multiplexer: row.get(16)?,
+                multiplexer_session: row.get(17)?,
+                created_at: row.get(18)?,
+                last_connected_at: row.get(19)?,
             })
         })?;
         let mut out = Vec::new();
@@ -594,74 +641,51 @@ impl VaultDb {
         let mut stmt = conn.prepare(
             "SELECT id, label, address, port, username, auth_method, password_enc,
                     ssh_key_id, identity_file_path, jump_host_id, proxy_command, group_id,
-                    tags_json, startup_command, created_at, last_connected_at
+                    tags_json, startup_command, auto_reconnect, keepalive_interval_secs,
+                    multiplexer, multiplexer_session, created_at, last_connected_at
              FROM hosts ORDER BY label COLLATE NOCASE ASC",
         )?;
         let rows = stmt.query_map([], |row| {
+            let password_enc: String = row.get(6)?;
+            let tags_json: String = row.get(12)?;
+            let tags: Vec<String> = serde_json::from_str(&tags_json).unwrap_or_default();
+            let auto_reconnect: i64 = row.get::<_, Option<i64>>(14)?.unwrap_or(1);
             Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, u16>(3)?,
-                row.get::<_, String>(4)?,
-                row.get::<_, String>(5)?,
-                row.get::<_, String>(6)?,
-                row.get::<_, Option<String>>(7)?,
-                row.get::<_, Option<String>>(8)?,
-                row.get::<_, Option<String>>(9)?,
-                row.get::<_, Option<String>>(10)?,
-                row.get::<_, Option<String>>(11)?,
-                row.get::<_, String>(12)?,
-                row.get::<_, Option<String>>(13)?,
-                row.get::<_, String>(14)?,
-                row.get::<_, Option<String>>(15)?,
+                HostConfig {
+                    id: row.get(0)?,
+                    label: row.get(1)?,
+                    address: row.get(2)?,
+                    port: row.get(3)?,
+                    username: row.get(4)?,
+                    auth_method: row.get(5)?,
+                    password: None,
+                    ssh_key_id: row.get(7)?,
+                    identity_file_path: row.get(8)?,
+                    jump_host_id: row.get(9)?,
+                    proxy_command: row.get(10)?,
+                    group_id: row.get(11)?,
+                    tags,
+                    startup_command: row.get(13)?,
+                    auto_reconnect: auto_reconnect != 0,
+                    keepalive_interval_secs: row.get(15)?,
+                    multiplexer: row.get(16)?,
+                    multiplexer_session: row.get(17)?,
+                    created_at: row.get(18)?,
+                    last_connected_at: row.get(19)?,
+                },
+                password_enc,
             ))
         })?;
 
         let mut out = Vec::new();
         for r in rows {
-            let (
-                id,
-                label,
-                address,
-                port,
-                username,
-                auth_method,
-                password_enc,
-                ssh_key_id,
-                identity_file_path,
-                jump_host_id,
-                proxy_command,
-                group_id,
-                tags_json,
-                startup_command,
-                created_at,
-                last_connected_at,
-            ) = r?;
-            let dec_pw = if password_enc.is_empty() {
+            let (mut host, password_enc) = r?;
+            host.password = if password_enc.is_empty() {
                 None
             } else {
                 self.crypto.decrypt(&password_enc).ok()
             };
-            let tags: Vec<String> = serde_json::from_str(&tags_json).unwrap_or_default();
-            out.push(HostConfig {
-                id,
-                label,
-                address,
-                port,
-                username,
-                auth_method,
-                password: dec_pw,
-                ssh_key_id,
-                identity_file_path,
-                jump_host_id,
-                proxy_command,
-                group_id,
-                tags,
-                startup_command,
-                created_at,
-                last_connected_at,
-            });
+            out.push(host);
         }
         Ok(out)
     }
@@ -676,78 +700,54 @@ impl VaultDb {
             .query_row(
                 "SELECT id, label, address, port, username, auth_method, password_enc,
                         ssh_key_id, identity_file_path, jump_host_id, proxy_command, group_id,
-                        tags_json, startup_command, created_at, last_connected_at
+                        tags_json, startup_command, auto_reconnect, keepalive_interval_secs,
+                        multiplexer, multiplexer_session, created_at, last_connected_at
                  FROM hosts WHERE id = ?1",
                 params![id],
                 |row| {
+                    let password_enc: String = row.get(6)?;
+                    let tags_json: String = row.get(12)?;
+                    let tags: Vec<String> = serde_json::from_str(&tags_json).unwrap_or_default();
+                    let auto_reconnect: i64 = row.get::<_, Option<i64>>(14)?.unwrap_or(1);
                     Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                        row.get::<_, u16>(3)?,
-                        row.get::<_, String>(4)?,
-                        row.get::<_, String>(5)?,
-                        row.get::<_, String>(6)?,
-                        row.get::<_, Option<String>>(7)?,
-                        row.get::<_, Option<String>>(8)?,
-                        row.get::<_, Option<String>>(9)?,
-                        row.get::<_, Option<String>>(10)?,
-                        row.get::<_, Option<String>>(11)?,
-                        row.get::<_, String>(12)?,
-                        row.get::<_, Option<String>>(13)?,
-                        row.get::<_, String>(14)?,
-                        row.get::<_, Option<String>>(15)?,
+                        HostConfig {
+                            id: row.get(0)?,
+                            label: row.get(1)?,
+                            address: row.get(2)?,
+                            port: row.get(3)?,
+                            username: row.get(4)?,
+                            auth_method: row.get(5)?,
+                            password: None,
+                            ssh_key_id: row.get(7)?,
+                            identity_file_path: row.get(8)?,
+                            jump_host_id: row.get(9)?,
+                            proxy_command: row.get(10)?,
+                            group_id: row.get(11)?,
+                            tags,
+                            startup_command: row.get(13)?,
+                            auto_reconnect: auto_reconnect != 0,
+                            keepalive_interval_secs: row.get(15)?,
+                            multiplexer: row.get(16)?,
+                            multiplexer_session: row.get(17)?,
+                            created_at: row.get(18)?,
+                            last_connected_at: row.get(19)?,
+                        },
+                        password_enc,
                     ))
                 },
             )
             .optional()?;
 
-        let Some((
-            id,
-            label,
-            address,
-            port,
-            username,
-            auth_method,
-            password_enc,
-            ssh_key_id,
-            identity_file_path,
-            jump_host_id,
-            proxy_command,
-            group_id,
-            tags_json,
-            startup_command,
-            created_at,
-            last_connected_at,
-        )) = row
-        else {
+        let Some((mut host, password_enc)) = row else {
             return Err(AppError::NotFound(format!("Host {id} not found")));
         };
 
-        let dec_pw = if password_enc.is_empty() {
+        host.password = if password_enc.is_empty() {
             None
         } else {
             self.crypto.decrypt(&password_enc).ok()
         };
-        let tags: Vec<String> = serde_json::from_str(&tags_json).unwrap_or_default();
-        Ok(HostConfig {
-            id,
-            label,
-            address,
-            port,
-            username,
-            auth_method,
-            password: dec_pw,
-            ssh_key_id,
-            identity_file_path,
-            jump_host_id,
-            proxy_command,
-            group_id,
-            tags,
-            startup_command,
-            created_at,
-            last_connected_at,
-        })
+        Ok(host)
     }
 
     pub fn save_host(&self, input: HostInput) -> AppResult<HostConfig> {
@@ -763,6 +763,20 @@ impl VaultDb {
             _ => String::new(),
         };
         let tags_json = serde_json::to_string(&input.tags).unwrap_or_else(|_| "[]".into());
+        let auto_reconnect_int: i64 = if input.auto_reconnect { 1 } else { 0 };
+        let keepalive = input.keepalive_interval_secs.map(|v| v.clamp(5, 300));
+        let multiplexer = input
+            .multiplexer
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| matches!(*s, "tmux" | "zellij"))
+            .map(str::to_string);
+        let multiplexer_session = input
+            .multiplexer_session
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
 
         let conn = self
             .conn
@@ -772,8 +786,9 @@ impl VaultDb {
             "INSERT INTO hosts (
                 id, label, address, port, username, auth_method, password_enc,
                 ssh_key_id, identity_file_path, jump_host_id, proxy_command, group_id,
-                tags_json, startup_command, created_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+                tags_json, startup_command, auto_reconnect, keepalive_interval_secs,
+                multiplexer, multiplexer_session, created_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
             ON CONFLICT(id) DO UPDATE SET
                 label = excluded.label,
                 address = excluded.address,
@@ -787,7 +802,11 @@ impl VaultDb {
                 proxy_command = excluded.proxy_command,
                 group_id = excluded.group_id,
                 tags_json = excluded.tags_json,
-                startup_command = excluded.startup_command",
+                startup_command = excluded.startup_command,
+                auto_reconnect = excluded.auto_reconnect,
+                keepalive_interval_secs = excluded.keepalive_interval_secs,
+                multiplexer = excluded.multiplexer,
+                multiplexer_session = excluded.multiplexer_session",
             params![
                 &id,
                 input.label.trim(),
@@ -803,6 +822,10 @@ impl VaultDb {
                 &input.group_id,
                 &tags_json,
                 &input.startup_command,
+                auto_reconnect_int,
+                keepalive,
+                &multiplexer,
+                &multiplexer_session,
                 &now
             ],
         )?;
@@ -850,7 +873,10 @@ impl VaultDb {
     }
 
     // --- SSH KEYS (KEYCHAIN) ---
-    pub fn find_ssh_key_by_fingerprint(&self, fingerprint: &str) -> AppResult<Option<SshKeyRecord>> {
+    pub fn find_ssh_key_by_fingerprint(
+        &self,
+        fingerprint: &str,
+    ) -> AppResult<Option<SshKeyRecord>> {
         let conn = self
             .conn
             .lock()
@@ -1397,8 +1423,9 @@ impl VaultDb {
                 "INSERT INTO hosts (
                     id, label, address, port, username, auth_method, password_enc, ssh_key_id,
                     identity_file_path, jump_host_id, proxy_command, group_id, tags_json,
-                    startup_command, created_at, last_connected_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+                    startup_command, auto_reconnect, keepalive_interval_secs, multiplexer,
+                    multiplexer_session, created_at, last_connected_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
                 params![
                     h.id,
                     h.label,
@@ -1414,6 +1441,10 @@ impl VaultDb {
                     h.group_id,
                     serde_json::to_string(&h.tags).unwrap_or_else(|_| "[]".into()),
                     h.startup_command,
+                    if h.auto_reconnect { 1i64 } else { 0i64 },
+                    h.keepalive_interval_secs,
+                    h.multiplexer,
+                    h.multiplexer_session,
                     h.created_at,
                     h.last_connected_at
                 ],
@@ -1588,6 +1619,10 @@ mod tests {
                 group_id: None,
                 tags: vec!["prod".into()],
                 startup_command: None,
+                auto_reconnect: true,
+                keepalive_interval_secs: None,
+                multiplexer: None,
+                multiplexer_session: None,
             })
             .unwrap();
         let summaries = db.list_host_summaries().unwrap();
@@ -1638,6 +1673,9 @@ mod tests {
         assert_eq!(host.port, 2222);
         assert_eq!(host.identity_file_path, None);
         assert_eq!(host.proxy_command, None);
+        assert!(host.auto_reconnect);
+        assert_eq!(host.keepalive_interval_secs, None);
+        assert_eq!(host.multiplexer, None);
 
         // New fields work after migration
         let updated = db
@@ -1656,6 +1694,10 @@ mod tests {
                 group_id: None,
                 tags: vec![],
                 startup_command: None,
+                auto_reconnect: true,
+                keepalive_interval_secs: Some(20),
+                multiplexer: Some("tmux".into()),
+                multiplexer_session: Some("work".into()),
             })
             .unwrap();
         assert_eq!(
@@ -1666,6 +1708,9 @@ mod tests {
             updated.proxy_command.as_deref(),
             Some("cloudflared access ssh --hostname %h")
         );
+        assert_eq!(updated.keepalive_interval_secs, Some(20));
+        assert_eq!(updated.multiplexer.as_deref(), Some("tmux"));
+        assert_eq!(updated.multiplexer_session.as_deref(), Some("work"));
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1698,6 +1743,8 @@ mod tests {
         assert_eq!(data.hosts.len(), 1);
         assert_eq!(data.hosts[0].identity_file_path, None);
         assert_eq!(data.hosts[0].proxy_command, None);
+        assert!(data.hosts[0].auto_reconnect);
+        assert_eq!(data.hosts[0].multiplexer, None);
 
         let (db, dir) = temp_db();
         let summary = db.import_data(&data).expect("import legacy VaultData");

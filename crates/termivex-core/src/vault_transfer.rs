@@ -226,6 +226,10 @@ mod tests {
                 group_id: None,
                 tags: vec![],
                 startup_command: None,
+                auto_reconnect: true,
+                keepalive_interval_secs: None,
+                multiplexer: None,
+                multiplexer_session: None,
             })
             .unwrap();
         let host = db
@@ -244,6 +248,10 @@ mod tests {
                 group_id: Some(group.id.clone()),
                 tags: vec!["web".into()],
                 startup_command: Some("htop".into()),
+                auto_reconnect: true,
+                keepalive_interval_secs: Some(15),
+                multiplexer: Some("tmux".into()),
+                multiplexer_session: Some("dev".into()),
             })
             .unwrap();
         db.save_port_forward(PortForwardInput {

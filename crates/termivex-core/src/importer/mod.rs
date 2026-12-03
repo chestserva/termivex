@@ -447,6 +447,10 @@ pub fn execute_import(
             group_id,
             tags: cand.tags.clone(),
             startup_command: None,
+            auto_reconnect: true,
+            keepalive_interval_secs: None,
+            multiplexer: None,
+            multiplexer_session: None,
         };
 
         match db.save_host(input) {

@@ -195,6 +195,7 @@ impl PtyManager {
                     None => "Local shell process exited".into(),
                 },
                 exit_code,
+                unexpected_disconnect: false,
             }));
         });
 
@@ -311,6 +312,7 @@ impl PtyManager {
                     None => format!("SSH session ({alias_clone}) exited"),
                 },
                 exit_code,
+                unexpected_disconnect: false,
             }));
         });
 
