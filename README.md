@@ -15,6 +15,9 @@
     </a>
     <img src="https://img.shields.io/badge/rust-100%25%20native%20GPUI-d97757.svg" alt="100% Pure Rust" />
   </p>
+
+  <br />
+  <img src="assets/social-preview.png" alt="Termivex — Native GPU-accelerated SSH & Terminal Manager" width="820" />
 </div>
 
 ---
