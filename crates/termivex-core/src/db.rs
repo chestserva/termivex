@@ -28,7 +28,11 @@ pub struct HostConfig {
     pub auth_method: String, // "password" | "key"
     pub password: Option<String>,
     pub ssh_key_id: Option<String>,
+    #[serde(default)]
+    pub identity_file_path: Option<String>,
     pub jump_host_id: Option<String>,
+    #[serde(default)]
+    pub proxy_command: Option<String>,
     pub group_id: Option<String>,
     pub tags: Vec<String>,
     pub startup_command: Option<String>,
@@ -47,7 +51,11 @@ pub struct HostSummary {
     pub auth_method: String,
     pub has_password: bool,
     pub ssh_key_id: Option<String>,
+    #[serde(default)]
+    pub identity_file_path: Option<String>,
     pub jump_host_id: Option<String>,
+    #[serde(default)]
+    pub proxy_command: Option<String>,
     pub group_id: Option<String>,
     pub tags: Vec<String>,
     pub startup_command: Option<String>,
@@ -65,7 +73,11 @@ pub struct HostInput {
     pub auth_method: String,
     pub password: Option<String>,
     pub ssh_key_id: Option<String>,
+    #[serde(default)]
+    pub identity_file_path: Option<String>,
     pub jump_host_id: Option<String>,
+    #[serde(default)]
+    pub proxy_command: Option<String>,
     pub group_id: Option<String>,
     pub tags: Vec<String>,
     pub startup_command: Option<String>,
@@ -262,7 +274,9 @@ impl VaultDb {
                 auth_method TEXT NOT NULL DEFAULT 'password',
                 password_enc TEXT NOT NULL DEFAULT '',
                 ssh_key_id TEXT,
+                identity_file_path TEXT,
                 jump_host_id TEXT,
+                proxy_command TEXT,
                 group_id TEXT,
                 tags_json TEXT NOT NULL DEFAULT '[]',
                 startup_command TEXT,
@@ -309,6 +323,10 @@ impl VaultDb {
             );
             ",
         )?;
+
+        // Idempotent forward migrations for existing vault databases (v0.3.0/v0.3.1 -> current)
+        ensure_column(&conn, "hosts", "identity_file_path", "TEXT")?;
+        ensure_column(&conn, "hosts", "proxy_command", "TEXT")?;
 
         let snippet_count: i64 =
             conn.query_row("SELECT COUNT(*) FROM snippets", [], |r| r.get(0))?;
@@ -489,6 +507,29 @@ impl VaultDb {
         })
     }
 
+    pub fn find_group_by_name(&self, name: &str) -> AppResult<Option<HostGroup>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::Crypto("Database mutex poisoned".into()))?;
+        let found = conn
+            .query_row(
+                "SELECT id, name, icon, color, created_at FROM groups WHERE lower(name) = lower(?1) LIMIT 1",
+                params![name.trim()],
+                |row| {
+                    Ok(HostGroup {
+                        id: row.get(0)?,
+                        name: row.get(1)?,
+                        icon: row.get(2)?,
+                        color: row.get(3)?,
+                        created_at: row.get(4)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(found)
+    }
+
     pub fn delete_group(&self, id: &str) -> AppResult<()> {
         let conn = self
             .conn
@@ -511,13 +552,13 @@ impl VaultDb {
             .map_err(|_| AppError::Crypto("Database mutex poisoned".into()))?;
         let mut stmt = conn.prepare(
             "SELECT id, label, address, port, username, auth_method, password_enc,
-                    ssh_key_id, jump_host_id, group_id, tags_json, startup_command,
-                    created_at, last_connected_at
+                    ssh_key_id, identity_file_path, jump_host_id, proxy_command, group_id,
+                    tags_json, startup_command, created_at, last_connected_at
              FROM hosts ORDER BY label COLLATE NOCASE ASC",
         )?;
         let rows = stmt.query_map([], |row| {
             let password_enc: String = row.get(6)?;
-            let tags_json: String = row.get(10)?;
+            let tags_json: String = row.get(12)?;
             let tags: Vec<String> = serde_json::from_str(&tags_json).unwrap_or_default();
             Ok(HostSummary {
                 id: row.get(0)?,
@@ -528,12 +569,14 @@ impl VaultDb {
                 auth_method: row.get(5)?,
                 has_password: !password_enc.is_empty(),
                 ssh_key_id: row.get(7)?,
-                jump_host_id: row.get(8)?,
-                group_id: row.get(9)?,
+                identity_file_path: row.get(8)?,
+                jump_host_id: row.get(9)?,
+                proxy_command: row.get(10)?,
+                group_id: row.get(11)?,
                 tags,
-                startup_command: row.get(11)?,
-                created_at: row.get(12)?,
-                last_connected_at: row.get(13)?,
+                startup_command: row.get(13)?,
+                created_at: row.get(14)?,
+                last_connected_at: row.get(15)?,
             })
         })?;
         let mut out = Vec::new();
@@ -550,8 +593,8 @@ impl VaultDb {
             .map_err(|_| AppError::Crypto("Database mutex poisoned".into()))?;
         let mut stmt = conn.prepare(
             "SELECT id, label, address, port, username, auth_method, password_enc,
-                    ssh_key_id, jump_host_id, group_id, tags_json, startup_command,
-                    created_at, last_connected_at
+                    ssh_key_id, identity_file_path, jump_host_id, proxy_command, group_id,
+                    tags_json, startup_command, created_at, last_connected_at
              FROM hosts ORDER BY label COLLATE NOCASE ASC",
         )?;
         let rows = stmt.query_map([], |row| {
@@ -566,10 +609,12 @@ impl VaultDb {
                 row.get::<_, Option<String>>(7)?,
                 row.get::<_, Option<String>>(8)?,
                 row.get::<_, Option<String>>(9)?,
-                row.get::<_, String>(10)?,
+                row.get::<_, Option<String>>(10)?,
                 row.get::<_, Option<String>>(11)?,
                 row.get::<_, String>(12)?,
                 row.get::<_, Option<String>>(13)?,
+                row.get::<_, String>(14)?,
+                row.get::<_, Option<String>>(15)?,
             ))
         })?;
 
@@ -584,7 +629,9 @@ impl VaultDb {
                 auth_method,
                 password_enc,
                 ssh_key_id,
+                identity_file_path,
                 jump_host_id,
+                proxy_command,
                 group_id,
                 tags_json,
                 startup_command,
@@ -606,7 +653,9 @@ impl VaultDb {
                 auth_method,
                 password: dec_pw,
                 ssh_key_id,
+                identity_file_path,
                 jump_host_id,
+                proxy_command,
                 group_id,
                 tags,
                 startup_command,
@@ -626,8 +675,8 @@ impl VaultDb {
         let row = conn
             .query_row(
                 "SELECT id, label, address, port, username, auth_method, password_enc,
-                        ssh_key_id, jump_host_id, group_id, tags_json, startup_command,
-                        created_at, last_connected_at
+                        ssh_key_id, identity_file_path, jump_host_id, proxy_command, group_id,
+                        tags_json, startup_command, created_at, last_connected_at
                  FROM hosts WHERE id = ?1",
                 params![id],
                 |row| {
@@ -642,10 +691,12 @@ impl VaultDb {
                         row.get::<_, Option<String>>(7)?,
                         row.get::<_, Option<String>>(8)?,
                         row.get::<_, Option<String>>(9)?,
-                        row.get::<_, String>(10)?,
+                        row.get::<_, Option<String>>(10)?,
                         row.get::<_, Option<String>>(11)?,
                         row.get::<_, String>(12)?,
                         row.get::<_, Option<String>>(13)?,
+                        row.get::<_, String>(14)?,
+                        row.get::<_, Option<String>>(15)?,
                     ))
                 },
             )
@@ -660,7 +711,9 @@ impl VaultDb {
             auth_method,
             password_enc,
             ssh_key_id,
+            identity_file_path,
             jump_host_id,
+            proxy_command,
             group_id,
             tags_json,
             startup_command,
@@ -686,7 +739,9 @@ impl VaultDb {
             auth_method,
             password: dec_pw,
             ssh_key_id,
+            identity_file_path,
             jump_host_id,
+            proxy_command,
             group_id,
             tags,
             startup_command,
@@ -716,8 +771,9 @@ impl VaultDb {
         conn.execute(
             "INSERT INTO hosts (
                 id, label, address, port, username, auth_method, password_enc,
-                ssh_key_id, jump_host_id, group_id, tags_json, startup_command, created_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                ssh_key_id, identity_file_path, jump_host_id, proxy_command, group_id,
+                tags_json, startup_command, created_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
             ON CONFLICT(id) DO UPDATE SET
                 label = excluded.label,
                 address = excluded.address,
@@ -726,7 +782,9 @@ impl VaultDb {
                 auth_method = excluded.auth_method,
                 password_enc = CASE WHEN excluded.password_enc = '' THEN hosts.password_enc ELSE excluded.password_enc END,
                 ssh_key_id = excluded.ssh_key_id,
+                identity_file_path = excluded.identity_file_path,
                 jump_host_id = excluded.jump_host_id,
+                proxy_command = excluded.proxy_command,
                 group_id = excluded.group_id,
                 tags_json = excluded.tags_json,
                 startup_command = excluded.startup_command",
@@ -739,7 +797,9 @@ impl VaultDb {
                 &input.auth_method,
                 &password_enc,
                 &input.ssh_key_id,
+                &input.identity_file_path,
                 &input.jump_host_id,
+                &input.proxy_command,
                 &input.group_id,
                 &tags_json,
                 &input.startup_command,
@@ -748,6 +808,18 @@ impl VaultDb {
         )?;
         drop(conn);
         self.get_host(&id)
+    }
+
+    pub fn set_host_jump(&self, host_id: &str, jump_host_id: Option<&str>) -> AppResult<()> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::Crypto("Database mutex poisoned".into()))?;
+        conn.execute(
+            "UPDATE hosts SET jump_host_id = ?1 WHERE id = ?2",
+            params![jump_host_id, host_id],
+        )?;
+        Ok(())
     }
 
     pub fn touch_host_connected(&self, id: &str) -> AppResult<()> {
@@ -778,6 +850,33 @@ impl VaultDb {
     }
 
     // --- SSH KEYS (KEYCHAIN) ---
+    pub fn find_ssh_key_by_fingerprint(&self, fingerprint: &str) -> AppResult<Option<SshKeyRecord>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::Crypto("Database mutex poisoned".into()))?;
+        let found = conn
+            .query_row(
+                "SELECT id, label, algorithm, public_key, passphrase_enc, fingerprint, created_at
+                 FROM ssh_keys WHERE fingerprint = ?1 LIMIT 1",
+                params![fingerprint],
+                |row| {
+                    let pass_enc: String = row.get(4)?;
+                    Ok(SshKeyRecord {
+                        id: row.get(0)?,
+                        label: row.get(1)?,
+                        algorithm: row.get(2)?,
+                        public_key: row.get(3)?,
+                        fingerprint: row.get(5)?,
+                        has_passphrase: !pass_enc.is_empty(),
+                        created_at: row.get(6)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(found)
+    }
+
     pub fn list_ssh_keys(&self) -> AppResult<Vec<SshKeyRecord>> {
         let conn = self
             .conn
@@ -1297,8 +1396,9 @@ impl VaultDb {
             tx.execute(
                 "INSERT INTO hosts (
                     id, label, address, port, username, auth_method, password_enc, ssh_key_id,
-                    jump_host_id, group_id, tags_json, startup_command, created_at, last_connected_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                    identity_file_path, jump_host_id, proxy_command, group_id, tags_json,
+                    startup_command, created_at, last_connected_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
                 params![
                     h.id,
                     h.label,
@@ -1308,7 +1408,9 @@ impl VaultDb {
                     h.auth_method,
                     self.crypto.encrypt(h.password.as_deref().unwrap_or(""))?,
                     ssh_key_id,
+                    h.identity_file_path,
                     h.jump_host_id,
+                    h.proxy_command,
                     h.group_id,
                     serde_json::to_string(&h.tags).unwrap_or_else(|_| "[]".into()),
                     h.startup_command,
@@ -1376,6 +1478,20 @@ impl VaultDb {
         tx.commit()?;
         Ok(summary)
     }
+}
+
+fn ensure_column(conn: &Connection, table: &str, column: &str, sql_type: &str) -> AppResult<()> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let existing: Vec<String> = stmt
+        .query_map([], |r| r.get::<_, String>(1))?
+        .collect::<Result<Vec<_>, _>>()?;
+    if !existing.iter().any(|c| c.eq_ignore_ascii_case(column)) {
+        conn.execute(
+            &format!("ALTER TABLE {table} ADD COLUMN {column} {sql_type}"),
+            [],
+        )?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1466,7 +1582,9 @@ mod tests {
                 auth_method: "password".into(),
                 password: Some("s3cret".into()),
                 ssh_key_id: None,
+                identity_file_path: None,
                 jump_host_id: None,
+                proxy_command: None,
                 group_id: None,
                 tags: vec!["prod".into()],
                 startup_command: None,
@@ -1479,6 +1597,112 @@ mod tests {
             db.get_host(&saved.id).unwrap().password.as_deref(),
             Some("s3cret")
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn test_legacy_v031_schema_migrates_cleanly() {
+        let dir = std::env::temp_dir().join(format!("termivex-mig-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("vault.sqlite3");
+
+        // Create a v0.3.1 hosts table WITHOUT identity_file_path or proxy_command
+        {
+            let raw = Connection::open(&db_path).unwrap();
+            raw.execute_batch(
+                "CREATE TABLE hosts (
+                    id TEXT PRIMARY KEY,
+                    label TEXT NOT NULL,
+                    address TEXT NOT NULL,
+                    port INTEGER NOT NULL DEFAULT 22,
+                    username TEXT NOT NULL DEFAULT 'root',
+                    auth_method TEXT NOT NULL DEFAULT 'password',
+                    password_enc TEXT NOT NULL DEFAULT '',
+                    ssh_key_id TEXT,
+                    jump_host_id TEXT,
+                    group_id TEXT,
+                    tags_json TEXT NOT NULL DEFAULT '[]',
+                    startup_command TEXT,
+                    created_at TEXT NOT NULL,
+                    last_connected_at TEXT
+                );
+                INSERT INTO hosts (id, label, address, port, username, auth_method, created_at)
+                VALUES ('legacy-1', 'Legacy Box', '192.168.1.50', 2222, 'admin', 'key', '2026-01-01T00:00:00Z');",
+            )
+            .unwrap();
+        }
+
+        let db = VaultDb::open_for_tests(db_path).expect("migrate legacy db");
+        let host = db.get_host("legacy-1").expect("read legacy host");
+        assert_eq!(host.label, "Legacy Box");
+        assert_eq!(host.port, 2222);
+        assert_eq!(host.identity_file_path, None);
+        assert_eq!(host.proxy_command, None);
+
+        // New fields work after migration
+        let updated = db
+            .save_host(HostInput {
+                id: Some("legacy-1".into()),
+                label: "Legacy Box".into(),
+                address: "192.168.1.50".into(),
+                port: 2222,
+                username: "admin".into(),
+                auth_method: "key".into(),
+                password: None,
+                ssh_key_id: None,
+                identity_file_path: Some("~/.ssh/id_ed25519".into()),
+                jump_host_id: None,
+                proxy_command: Some("cloudflared access ssh --hostname %h".into()),
+                group_id: None,
+                tags: vec![],
+                startup_command: None,
+            })
+            .unwrap();
+        assert_eq!(
+            updated.identity_file_path.as_deref(),
+            Some("~/.ssh/id_ed25519")
+        );
+        assert_eq!(
+            updated.proxy_command.as_deref(),
+            Some("cloudflared access ssh --hostname %h")
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn test_legacy_vault_data_json_loads_without_new_host_fields() {
+        let legacy_json = r#"{
+            "groups": [],
+            "hosts": [{
+                "id": "h1",
+                "label": "Old Backup Host",
+                "address": "10.0.0.5",
+                "port": 22,
+                "username": "ubuntu",
+                "auth_method": "password",
+                "password": null,
+                "ssh_key_id": null,
+                "jump_host_id": null,
+                "group_id": null,
+                "tags": ["legacy"],
+                "startup_command": null,
+                "created_at": "2026-01-01T00:00:00Z",
+                "last_connected_at": null
+            }],
+            "ssh_keys": [],
+            "port_forwards": [],
+            "snippets": [],
+            "projects": []
+        }"#;
+        let data: VaultData = serde_json::from_str(legacy_json).expect("deserialize legacy JSON");
+        assert_eq!(data.hosts.len(), 1);
+        assert_eq!(data.hosts[0].identity_file_path, None);
+        assert_eq!(data.hosts[0].proxy_command, None);
+
+        let (db, dir) = temp_db();
+        let summary = db.import_data(&data).expect("import legacy VaultData");
+        assert_eq!(summary.hosts, 1);
+        assert_eq!(db.get_host("h1").unwrap().label, "Old Backup Host");
         let _ = std::fs::remove_dir_all(dir);
     }
 }

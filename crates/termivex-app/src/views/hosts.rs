@@ -66,7 +66,9 @@ impl TermivexApp {
                     .masked(true)
             }),
             ssh_key_id: existing.and_then(|h| h.ssh_key_id.clone()),
+            identity_file_path: existing.and_then(|h| h.identity_file_path.clone()),
             jump_host_id: existing.and_then(|h| h.jump_host_id.clone()),
+            proxy_command: existing.and_then(|h| h.proxy_command.clone()),
             group_id: existing.and_then(|h| h.group_id.clone()),
             tags: cx.new(|cx| {
                 InputState::new(window, cx)
@@ -128,7 +130,9 @@ impl TermivexApp {
             auth_method: "key".into(),
             password: None,
             ssh_key_id: self.ssh_keys.first().map(|k| k.id.clone()),
+            identity_file_path: None,
             jump_host_id: None,
+            proxy_command: None,
             group_id: None,
             tags: vec!["quick".into()],
             startup_command: None,

@@ -418,18 +418,41 @@ pub async fn connect_and_authenticate(
         db.clone(),
         verifier.clone(),
     );
-    let mut current_handle = client::connect(
-        ssh_config.clone(),
-        (first_hop.address.as_str(), first_hop.port),
-        first_handler,
-    )
-    .await
-    .map_err(|e| {
-        AppError::Ssh(format!(
-            "Failed to connect to {}:{}: {e}",
-            first_hop.address, first_hop.port
-        ))
-    })?;
+    let mut current_handle = if let Some(ref proxy_cmd) = first_hop.proxy_command
+        && !proxy_cmd.trim().is_empty()
+    {
+        let home = std::env::var("USERPROFILE")
+            .or_else(|_| std::env::var("HOME"))
+            .unwrap_or_default();
+        let proxy_stream = spawn_proxy_command_stream(
+            proxy_cmd,
+            &first_hop.address,
+            first_hop.port,
+            &first_hop.username,
+            &home,
+        )?;
+        client::connect_stream(ssh_config.clone(), proxy_stream, first_handler)
+            .await
+            .map_err(|e| {
+                AppError::Ssh(format!(
+                    "Failed SSH handshake via ProxyCommand for '{}' ({}:{}): {e}",
+                    first_hop.label, first_hop.address, first_hop.port
+                ))
+            })?
+    } else {
+        client::connect(
+            ssh_config.clone(),
+            (first_hop.address.as_str(), first_hop.port),
+            first_handler,
+        )
+        .await
+        .map_err(|e| {
+            AppError::Ssh(format!(
+                "Failed to connect to {}:{}: {e}",
+                first_hop.address, first_hop.port
+            ))
+        })?
+    };
 
     authenticate_single_hop(&mut current_handle, &db, first_hop).await?;
 
@@ -789,16 +812,37 @@ async fn authenticate_single_hop<H: client::Handler>(
 ) -> AppResult<()> {
     match hop.auth_method.as_str() {
         "key" => {
-            let key_id = hop.ssh_key_id.as_deref().ok_or_else(|| {
-                AppError::InvalidInput(format!(
-                    "Host '{}' is configured for SSH Key authentication but no key is selected",
-                    hop.label
-                ))
-            })?;
-            let dec_key = db.get_decrypted_ssh_key(key_id)?;
-            let key_pair =
+            let key_pair = if let Some(key_id) = hop.ssh_key_id.as_deref() {
+                let dec_key = db.get_decrypted_ssh_key(key_id)?;
                 decode_secret_key(&dec_key.private_key_pem, dec_key.passphrase.as_deref())
-                    .map_err(|e| AppError::Ssh(format!("Failed to decode SSH private key: {e}")))?;
+                    .map_err(|e| AppError::Ssh(format!("Failed to decode SSH private key: {e}")))?
+            } else if let Some(id_path) = hop
+                .identity_file_path
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+            {
+                let home = std::env::var("USERPROFILE")
+                    .or_else(|_| std::env::var("HOME"))
+                    .unwrap_or_default();
+                let resolved = expand_ssh_config_path(id_path, &home);
+                let pem = std::fs::read_to_string(&resolved).map_err(|e| {
+                    AppError::Ssh(format!(
+                        "Failed to read linked identity file '{}': {e}",
+                        resolved.display()
+                    ))
+                })?;
+                decode_secret_key(pem.trim(), None).map_err(|e| {
+                    AppError::Ssh(format!(
+                        "Failed to decode linked identity file '{}' (import into Keychain if passphrase-protected): {e}",
+                        resolved.display()
+                    ))
+                })?
+            } else {
+                return Err(AppError::InvalidInput(format!(
+                    "Host '{}' is configured for SSH Key authentication but no key or identity file is configured",
+                    hop.label
+                )));
+            };
 
             let best_hash = handle
                 .best_supported_rsa_hash()
