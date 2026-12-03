@@ -1,0 +1,19 @@
+# Changelog
+
+All notable changes to **Termivex** will be documented in this file.
+
+## [0.3.0] - 2026-12-03
+
+### Added
+- **Full Rust + GPUI Rewrite**: Rebuilt the entire desktop UI natively in Rust using `gpui-kit` (zero Electron, zero WebView, zero Node.js).
+- **Native Terminal Engine (`termivex-terminal`)**: Powered by `alacritty_terminal` with truecolor support, warm-dark Termivex ANSI palette, OSC `9;9` & OSC `7` CWD tracking, ConPTY-safe resize deduplication, and `Shift+Enter` newline encoding.
+- **SSH Host Key Verification (TOFU)**: Added `known_hosts` storage, interactive fingerprint approval dialog, MITM key-change warnings, and fingerprint revocation in Keychain.
+- **OS Keyring Vault Encryption**: Replaced hardcoded vault key with per-install random 256-bit keys stored in the native OS keyring (`keyring` crate) with user-only keyfile fallback.
+- **GitHub Releases Auto-Updater (`termivex-updater`) & CI/CD**: Migrated release distribution from Cloudflare R2 to GitHub Actions + GitHub Releases with ETag caching and `SHA256SUMS.txt` verification.
+- **Rebrand to Termivex**: New brand identity, icons (`assets/icons/`), `.tvex` encrypted vault format (with backwards-compatible `.tvault` import), and MIT open-source license.
+
+### Fixed
+- `VaultDb::get_host` and `VaultDb::get_project` now perform indexed `WHERE id = ?1` lookups instead of full-table scans.
+- `list_host_summaries` no longer exposes decrypted passwords to UI views.
+- OpenSSH session exit codes are now captured accurately on `ChannelMsg::Close` so clean exits (`exit` / `Ctrl+D`) close tabs automatically.
+- Arch Linux `PKGBUILD` no longer depends on `webkit2gtk-4.1`, `gtk3`, or `nodejs`.

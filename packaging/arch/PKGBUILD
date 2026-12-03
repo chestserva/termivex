@@ -1,34 +1,35 @@
-# Builds Terminux from this checkout. On Arch/CachyOS: cd packaging/arch && makepkg -si
-# From any machine with Docker: packaging/arch/build-in-docker.sh
-pkgname=terminux
-pkgver=$(sed -n 's/^  "version": "\(.*\)",$/\1/p' ../../package.json)
+# Builds Termivex (100% pure Rust + GPUI) from this checkout.
+# On Arch/CachyOS: cd packaging/arch && makepkg -si
+pkgname=termivex
+pkgver=$(sed -n 's/^version = "\(.*\)"$/\1/p' ../../Cargo.toml | head -n 1)
 pkgrel=1
-pkgdesc="SSH, SFTP and terminal manager"
+pkgdesc="Native GPU-accelerated SSH, SFTP, Keychain, Port Forwarding & Terminal Manager"
 arch=('x86_64')
-license=('custom')
-depends=('webkit2gtk-4.1' 'gtk3' 'openssh' 'xdg-utils')
-makedepends=('rust' 'nodejs' 'npm' 'pkgconf')
+url="https://github.com/chestserva/termivex"
+license=('MIT')
+depends=('vulkan-icd-loader' 'libxkbcommon' 'libxcb' 'wayland' 'fontconfig' 'openssh')
+makedepends=('rust' 'cargo' 'pkgconf')
 options=('!lto' '!debug')
 
 _root="$(realpath "$startdir/../..")"
 
 build() {
   cd "$_root"
-  npm ci
-  npx tauri build --no-bundle
+  cargo build --release --bin termivex
 }
 
 check() {
-  cd "$_root/src-tauri"
-  cargo test --lib
+  cd "$_root"
+  cargo test --workspace --exclude termivex
 }
 
 package() {
   cd "$_root"
-  install -Dm755 src-tauri/target/release/terminux "$pkgdir/usr/bin/terminux"
-  install -Dm644 packaging/arch/terminux.desktop "$pkgdir/usr/share/applications/terminux.desktop"
-  install -Dm644 src-tauri/icons/32x32.png "$pkgdir/usr/share/icons/hicolor/32x32/apps/terminux.png"
-  install -Dm644 src-tauri/icons/64x64.png "$pkgdir/usr/share/icons/hicolor/64x64/apps/terminux.png"
-  install -Dm644 src-tauri/icons/128x128.png "$pkgdir/usr/share/icons/hicolor/128x128/apps/terminux.png"
-  install -Dm644 src-tauri/icons/128x128@2x.png "$pkgdir/usr/share/icons/hicolor/256x256/apps/terminux.png"
+  install -Dm755 target/release/termivex "$pkgdir/usr/bin/termivex"
+  install -Dm644 packaging/arch/termivex.desktop "$pkgdir/usr/share/applications/termivex.desktop"
+  install -Dm644 assets/icons/32x32.png "$pkgdir/usr/share/icons/hicolor/32x32/apps/termivex.png"
+  install -Dm644 assets/icons/64x64.png "$pkgdir/usr/share/icons/hicolor/64x64/apps/termivex.png"
+  install -Dm644 assets/icons/128x128.png "$pkgdir/usr/share/icons/hicolor/128x128/apps/termivex.png"
+  install -Dm644 assets/icons/256x256.png "$pkgdir/usr/share/icons/hicolor/256x256/apps/termivex.png"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
 }

@@ -1,0 +1,80 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <defs>
+    <!-- Refined dark slate-charcoal squircle gradient -->
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="0.15" y2="1">
+      <stop offset="0%" stop-color="#272c36"/>
+      <stop offset="55%" stop-color="#181c24"/>
+      <stop offset="100%" stop-color="#0f1218"/>
+    </linearGradient>
+
+    <!-- Subtle inner top rim highlight -->
+    <linearGradient id="rimGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.14"/>
+      <stop offset="40%" stop-color="#ffffff" stop-opacity="0.02"/>
+      <stop offset="100%" stop-color="#000000" stop-opacity="0.25"/>
+    </linearGradient>
+
+    <!-- Soft drop shadow under cloud -->
+    <filter id="cloudShadow" x="-10%" y="-10%" width="120%" height="125%">
+      <feDropShadow dx="0" dy="18" stdDeviation="20" flood-color="#06080c" flood-opacity="0.45"/>
+    </filter>
+
+    <!-- Clean balanced cloud path -->
+    <clipPath id="cloudClip">
+      <path d="
+        M 262 748
+        C 155 748, 86 672, 86 572
+        C 86 485, 144 416, 224 401
+        C 242 292, 336 218, 450 218
+        C 535 218, 608 260, 648 326
+        C 672 315, 700 309, 729 309
+        C 824 309, 898 380, 902 473
+        C 939 500, 962 544, 962 595
+        C 962 681, 894 748, 804 748
+        Z
+      "/>
+    </clipPath>
+
+    <!-- Subtle cool-warm neutral tint for the diagonal cloud curve -->
+    <linearGradient id="cloudShade" x1="0.2" y1="0.1" x2="0.9" y2="1">
+      <stop offset="0%" stop-color="#e9eef5"/>
+      <stop offset="100%" stop-color="#dce4ef"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Outer Squircle -->
+  <rect x="0" y="0" width="1024" height="1024" rx="228" ry="228" fill="url(#bgGrad)"/>
+  <rect x="4" y="4" width="1016" height="1016" rx="224" ry="224" fill="none" stroke="url(#rimGrad)" stroke-width="6"/>
+
+  <!-- Cloud body -->
+  <g transform="translate(512 518) scale(0.93) translate(-524 -500)">
+  <g filter="url(#cloudShadow)">
+    <g clip-path="url(#cloudClip)">
+      <!-- Pure white upper-left half -->
+      <rect x="60" y="180" width="920" height="600" fill="#ffffff"/>
+      <!-- Soft curved diagonal shading on lower-right half -->
+      <path d="
+        M 80 626
+        C 265 668, 435 612, 526 458
+        C 596 340, 682 288, 825 292
+        L 980 292
+        L 980 770
+        L 80 770
+        Z
+      " fill="url(#cloudShade)"/>
+    </g>
+  </g>
+
+  <!-- Terminal prompt >_ inside cloud -->
+  <!-- Chevron > (dark charcoal-navy) -->
+  <path d="M 382 436 L 478 522 L 382 608"
+        fill="none"
+        stroke="#151922"
+        stroke-width="40"
+        stroke-linecap="square"
+        stroke-linejoin="miter"/>
+
+  <!-- Underscore cursor _ (subtle Termivex terracotta-coral accent #D97757) -->
+  <rect x="514" y="578" width="144" height="38" rx="4" fill="#d97757"/>
+</g>
+</svg>

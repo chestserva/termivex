@@ -1,16 +1,10 @@
-# Dependencies
-node_modules/
+# Rust build artifacts
+/target/
+**/*.rs.bk
 
-# Frontend build output
-dist/
-
-# Rust / Tauri build output
-src-tauri/target/
-src-tauri/gen/schemas/
-
-# Brainstorming mockups & local scratch
-.superpowers/
-docs/superpowers/
+# Local env & secrets
+.env
+.env.*
 
 # Logs & OS / editor files
 *.log
@@ -19,15 +13,13 @@ Thumbs.db
 .vscode/
 .idea/
 
-# Env files
-.env
-.env.*
-
-# Arch packaging
+# Arch packaging build outputs
 packaging/arch/src/
 packaging/arch/pkg/
 packaging/arch/*.pkg.tar.zst
 dist-linux/
 
-# CodeGraph index (local)
+# Local AI / scratch / index directories
+.superpowers/
+docs/superpowers/
 .codegraph/

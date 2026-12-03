@@ -1,0 +1,11 @@
+[package]
+name = "termivex-terminal"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Native VT100/xterm terminal emulator engine for Termivex powered by alacritty_terminal"
+
+[dependencies]
+alacritty_terminal.workspace = true
+serde.workspace = true

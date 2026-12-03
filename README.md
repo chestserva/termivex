@@ -1,0 +1,141 @@
+<div align="center">
+  <img src="assets/icons/icon.svg" alt="Termivex Logo" width="96" height="96" />
+  <h1>Termivex</h1>
+  <p><strong>Native GPU-accelerated SSH, SFTP, Keychain, Port Forwarding &amp; Terminal Manager built in 100% pure Rust.</strong></p>
+
+  <p>
+    <a href="https://github.com/chestserva/termivex/actions/workflows/ci.yml">
+      <img src="https://github.com/chestserva/termivex/actions/workflows/ci.yml/badge.svg" alt="CI" />
+    </a>
+    <a href="https://github.com/chestserva/termivex/releases/latest">
+      <img src="https://img.shields.io/github/v/release/chestserva/termivex?color=d97757" alt="Latest Release" />
+    </a>
+    <a href="LICENSE">
+      <img src="https://img.shields.io/badge/license-MIT-8fae7b.svg" alt="MIT License" />
+    </a>
+    <img src="https://img.shields.io/badge/rust-100%25%20native%20GPUI-d97757.svg" alt="100% Pure Rust" />
+  </p>
+</div>
+
+---
+
+## Overview
+
+**Termivex** is a fast, native desktop SSH client, SFTP file manager, tunnel controller, and local terminal built entirely in **Rust** using **GPUI** (Zed's GPU-accelerated UI framework) and **`alacritty_terminal`**.
+
+There is no Electron, no WebView2/WebKitGTK, and no Node.js runtime — just a single native binary with crisp typography, strict fixed-cell GPU terminal rendering, low memory usage, and instant startup on Linux, Windows, and macOS.
+
+---
+
+## Key Features
+
+### GPU-Accelerated Native Terminal
+- Powered by **`alacritty_terminal`** with a dedicated fixed-cell GPU canvas renderer for pixel-accurate vertical column alignment (including Nerd Font glyphs, `eza`, `starship`, `vim`, `htop`, and modern TUIs).
+- Full 256-color and truecolor support, alternate screen buffer, scrollback with jump-to-bottom indicator, and in-terminal search.
+- Smart clipboard paste (text with bracketed-paste support, files, or screenshots saved to temp PNG), `Shift+Enter` multi-line CLI input, and resize deduplication.
+- Automatic tab close on shell/SSH exit (`exit` / `Ctrl+D`) with unsaved-file protection when the Files Panel has pending edits.
+
+### Native SSH Client (`russh`) & `~/.ssh/config` Integration
+- **One-click connect** directly from full-width Vault Host cards or your automatically discovered **`~/.ssh/config`** hosts.
+- Multi-hop **ProxyJump** chains (up to 5 hops) and cross-platform **`ProxyCommand`** support, including **Cloudflare Tunnel (`cloudflared`)** on Linux, macOS, and Windows.
+- Quick-connect omnibar (`ssh user@host[:port]` or `~/.ssh/config` alias), host grouping, tags, password/key auth, and startup commands.
+
+### Security by Default
+- **OS Keyring Vault Encryption**: Stored passwords and private keys are encrypted at rest with **ChaCha20-Poly1305** using a unique per-install 256-bit key persisted in the OS credential store (Linux Secret Service, Windows Credential Manager, macOS Keychain, with owner-only `0600` keyfile fallback for headless environments).
+- **SSH Host Key Verification (TOFU)**: Interactive server fingerprint verification on first connect with an explicit MITM warning modal if a previously trusted server key ever changes.
+- **Portable Encrypted Vault Backups (`.tvex`)**: Export and import your entire vault across machines sealed with **Argon2id + ChaCha20-Poly1305**. Imports merge safely without overwriting local changes and remain backward-compatible with legacy `.tvault` backups.
+
+### Dual-Pane SFTP & Integrated Files Panel
+- **Dual-Pane SFTP Transfer**: Searchable host picker covering both Vault hosts and `~/.ssh/config` hosts (including Cloudflare Tunnels), local and remote directory navigation, upload, download, remote folder creation, and deletion.
+- **Integrated Files Panel + Code Editor**: Open a side-by-side file tree and syntax-highlighted editor (powered by tree-sitter) next to any Local, WSL, or SSH terminal tab with live CWD tracking (OSC `9;9` / OSC `7`), conflict detection, and unsaved-changes guards.
+
+### SSH Keychain, Port Forwarding, Projects & Snippets
+- **SSH Keychain**: Generate `Ed25519`, `ECDSA`, or `RSA` key pairs, import OpenSSH PEM keys, copy public keys, inspect/revoke trusted `known_hosts`, and export keys locked to owner-only permissions (`0600` / Windows owner-only ACL).
+- **Port Forwarding & SOCKS5 Tunnels**: Manage Local (`-L`), Remote (`-R`), and Dynamic SOCKS5 (`-D`) tunnels over Vault or `~/.ssh/config` hosts with live connection counts and transfer metrics.
+- **Projects**: Bookmark local workspaces and open a terminal directly inside the project directory in one click.
+- **Command Snippets**: Save reusable shell commands and copy or execute them straight into the active terminal.
+- **GitHub Releases Auto-Updater**: Checks GitHub Releases with ETag caching and verifies downloaded binaries against `SHA256SUMS.txt`.
+
+---
+
+## Keyboard Shortcuts
+
+| Shortcut | Action |
+| --- | --- |
+| `Ctrl+Shift+T` / `Cmd+T` | Open a new local terminal tab |
+| `Ctrl+Shift+W` / `Cmd+W` | Close active terminal tab |
+| `Ctrl+Shift+B` / `Cmd+B` | Toggle sidebar collapse (in Vault view) |
+| `Ctrl+Shift+F` / `Cmd+F` | Toggle in-terminal search |
+| `Ctrl+Shift+C` / `Cmd+C` | Copy visible terminal screen |
+| `Ctrl+Shift+V` / `Cmd+V` | Smart paste into terminal |
+| `Shift+PageUp` / `Shift+PageDown` | Scroll terminal history |
+| `Esc` | Close active modal or dismiss notification banner |
+
+---
+
+## Architecture
+
+Termivex is organized as a clean 4-crate Cargo workspace separating core infrastructure logic from the GPUI desktop layer:
+
+```text
+crates/
+├── termivex-core/      # UI-agnostic engine (SQLite VaultDb, Crypto/Keyring, SSH/TOFU, PTY, SFTP, Tunnels, Files)
+├── termivex-terminal/  # VT100/xterm emulator (alacritty_terminal), warm-dark ANSI palette, OSC 9;9 & 7, key encoder
+├── termivex-updater/   # GitHub Releases updater with ETag caching & SHA-256 checksum verification
+└── termivex-app/       # Native GPU-accelerated desktop application built with GPUI Kit
+```
+
+---
+
+## Installation
+
+### Prebuilt Binaries
+Download the latest release for **Linux** or **Windows** from the [GitHub Releases](https://github.com/chestserva/termivex/releases) page.
+
+### Arch Linux / CachyOS
+```bash
+git clone https://github.com/chestserva/termivex.git
+cd termivex/packaging/arch
+makepkg -si
+```
+
+### Build from Source
+
+**Prerequisites:**
+- **Rust stable** (`1.100+`, edition 2024)
+- **Linux system libraries**: Vulkan loader, `libxkbcommon`, `libxcb`, `wayland`, `fontconfig`, `pkg-config`, `openssl` / `dbus` (for Secret Service keyring)
+
+```bash
+git clone https://github.com/chestserva/termivex.git
+cd termivex
+cargo run --release --bin termivex
+```
+
+---
+
+## Development & Testing
+
+```bash
+# Format code
+cargo fmt --all
+
+# Lint workspace (zero warnings enforced)
+cargo clippy --workspace --all-targets -- -D warnings
+
+# Run core, terminal, and updater test suites
+cargo test --workspace --exclude termivex
+```
+
+---
+
+## Contributing
+
+Contributions, bug reports, and feature suggestions are welcome. Please review [CONTRIBUTING.md](CONTRIBUTING.md) before opening a pull request.
+
+## Security
+
+If you discover a security vulnerability, please report it responsibly following [SECURITY.md](SECURITY.md).
+
+## License
+
+Termivex is open-source software licensed under the [MIT License](LICENSE).

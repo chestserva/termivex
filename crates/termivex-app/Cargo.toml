@@ -1,0 +1,25 @@
+[package]
+name = "termivex"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Native GPU-accelerated SSH, SFTP, Keychain, Port Forwarding & Terminal Manager"
+
+[[bin]]
+name = "termivex"
+path = "src/main.rs"
+
+[dependencies]
+termivex-core.workspace = true
+termivex-terminal.workspace = true
+termivex-updater.workspace = true
+
+gpui-kit.workspace = true
+
+tokio.workspace = true
+anyhow.workspace = true
+chrono.workspace = true
+uuid.workspace = true
+serde.workspace = true
+serde_json.workspace = true

@@ -5,7 +5,7 @@ set -euo pipefail
 export MSYS_NO_PATHCONV=1
 
 root="$(cd "$(dirname "$0")/../.." && pwd)"
-container="terminux-arch-build-$$"
+container="termivex-arch-build-$$"
 trap 'docker rm -f "$container" >/dev/null 2>&1 || true' EXIT
 
 docker run -d --name "$container" archlinux:latest sleep infinity >/dev/null

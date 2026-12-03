@@ -1,0 +1,2539 @@
+use crate::TermivexApp;
+use crate::app_models::{ActiveModal, UpdaterUiState, VaultTransferModal, VaultTransferMode};
+use crate::theme::{
+    self, ACCENT, ACCENT_SOFT, CANVAS, CHROME, DANGER, DANGER_SOFT, FG, INFO_SOFT, LINE, MUTED,
+    SOFT, SURFACE, WARN_SOFT,
+};
+use gpui_kit::assets::IconName;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::InputState;
+use gpui_kit::component::{Icon, Sizable as _};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use termivex_core::db::{HostInput, PortForwardInput, ProjectInput};
+use termivex_core::events::HostKeyDecision;
+use termivex_core::{key_export, vault_transfer};
+
+fn field_label(text: &'static str) -> impl IntoElement {
+    div()
+        .text_xs()
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(theme::c(SOFT))
+        .child(text)
+}
+
+fn field_group(label: &'static str, control: impl IntoElement) -> impl IntoElement {
+    div()
+        .flex()
+        .flex_col()
+        .gap_1p5()
+        .child(field_label(label))
+        .child(control)
+}
+
+impl TermivexApp {
+    pub fn open_vault_transfer_modal(
+        &mut self,
+        mode: VaultTransferMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.modal = Some(ActiveModal::VaultTransfer(VaultTransferModal {
+            mode,
+            selected_path: None,
+            passphrase: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder("Vault backup passphrase")
+                    .masked(true)
+            }),
+            confirm_passphrase: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder("Confirm passphrase")
+                    .masked(true)
+            }),
+            error_msg: None,
+            busy: false,
+        }));
+        cx.notify();
+    }
+
+    pub fn render_active_modal(
+        &self,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let modal = self.modal.as_ref()?;
+
+        let card: AnyElement = match modal {
+            ActiveModal::HostForm(f) => {
+                let auth_is_key = f.auth_method == "key";
+                let editing_id = f.editing_id.clone();
+                let label_e = f.label.clone();
+                let addr_e = f.address.clone();
+                let port_e = f.port.clone();
+                let user_e = f.username.clone();
+                let pass_e = f.password.clone();
+                let tags_e = f.tags.clone();
+                let cmd_e = f.startup_command.clone();
+
+                div()
+                    .w(px(580.))
+                    .max_h(px(760.))
+                    .rounded_xl()
+                    .bg(theme::c(SURFACE))
+                    .border_1()
+                    .border_color(theme::c(LINE))
+                    .shadow_lg()
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .px_6()
+                            .py_4()
+                            .border_b_1()
+                            .border_color(theme::c(LINE))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .text_base()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme::c(FG))
+                                            .child(if editing_id.is_some() {
+                                                "Edit SSH Host"
+                                            } else {
+                                                "New SSH Host"
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme::c(MUTED))
+                                            .child("Credentials are encrypted locally with ChaCha20-Poly1305."),
+                                    ),
+                            )
+                            .child(
+                                Button::new("host-x-close")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(Icon::new(IconName::X))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.modal = None;
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("host-form-scroll")
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .px_6()
+                            .py_5()
+                            .flex()
+                            .flex_col()
+                            .gap_4()
+                            .child(field_group("Label", theme::clean_input(&f.label)))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .gap_3()
+                                    .child(
+                                        div().flex_1().child(field_group(
+                                            "Address / Hostname",
+                                            theme::clean_input(&f.address),
+                                        )),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(px(110.))
+                                            .child(field_group("Port", theme::clean_input(&f.port))),
+                                    ),
+                            )
+                            .child(field_group("Username", theme::clean_input(&f.username)))
+                            .child(field_group(
+                                "Authentication",
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .gap_1p5()
+                                    .p_1()
+                                    .rounded_lg()
+                                    .bg(theme::c(CHROME))
+                                    .border_1()
+                                    .border_color(theme::c(LINE))
+                                    .child(
+                                        div().flex_1().child(
+                                            Button::new("auth-pw")
+                                                .with_variant(if !auth_is_key {
+                                                    gpui_kit::component::button::ButtonVariant::Primary
+                                                } else {
+                                                    gpui_kit::component::button::ButtonVariant::Ghost
+                                                })
+                                                .small()
+                                                .w_full()
+                                                .label("Password")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    if let Some(ActiveModal::HostForm(ref mut hf)) =
+                                                        this.modal
+                                                    {
+                                                        hf.auth_method = "password".into();
+                                                        cx.notify();
+                                                    }
+                                                })),
+                                        ),
+                                    )
+                                    .child(
+                                        div().flex_1().child(
+                                            Button::new("auth-key")
+                                                .with_variant(if auth_is_key {
+                                                    gpui_kit::component::button::ButtonVariant::Primary
+                                                } else {
+                                                    gpui_kit::component::button::ButtonVariant::Ghost
+                                                })
+                                                .small()
+                                                .w_full()
+                                                .label("SSH Key")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    if let Some(ActiveModal::HostForm(ref mut hf)) =
+                                                        this.modal
+                                                    {
+                                                        hf.auth_method = "key".into();
+                                                        if hf.ssh_key_id.is_none() {
+                                                            hf.ssh_key_id = this
+                                                                .ssh_keys
+                                                                .first()
+                                                                .map(|k| k.id.clone());
+                                                        }
+                                                        cx.notify();
+                                                    }
+                                                })),
+                                        ),
+                                    ),
+                            ))
+                            .when(!auth_is_key, |d| {
+                                d.child(field_group("Password", theme::clean_input(&f.password)))
+                            })
+                            .when(auth_is_key, |d| {
+                                d.child(field_group(
+                                    "Keychain SSH Key",
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .flex_wrap()
+                                        .gap_1p5()
+                                        .children(self.ssh_keys.iter().map(|k| {
+                                            let kid = k.id.clone();
+                                            let active = f.ssh_key_id.as_deref() == Some(&k.id);
+                                            Button::new(SharedString::from(format!(
+                                                "pick-key-{}",
+                                                k.id
+                                            )))
+                                            .with_variant(if active {
+                                                gpui_kit::component::button::ButtonVariant::Primary
+                                            } else {
+                                                gpui_kit::component::button::ButtonVariant::Secondary
+                                            })
+                                            .small()
+                                            .label(k.label.clone())
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if let Some(ActiveModal::HostForm(ref mut hf)) =
+                                                    this.modal
+                                                {
+                                                    hf.ssh_key_id = Some(kid.clone());
+                                                    cx.notify();
+                                                }
+                                            }))
+                                        })),
+                                ))
+                            })
+                            .when(!self.groups.is_empty(), |d| {
+                                d.child(field_group(
+                                    "Group",
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .flex_wrap()
+                                        .gap_1p5()
+                                        .child(
+                                            Button::new("pick-grp-none")
+                                                .with_variant(if f.group_id.is_none() {
+                                                    gpui_kit::component::button::ButtonVariant::Primary
+                                                } else {
+                                                    gpui_kit::component::button::ButtonVariant::Secondary
+                                                })
+                                                .small()
+                                                .label("None")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    if let Some(ActiveModal::HostForm(ref mut hf)) =
+                                                        this.modal
+                                                    {
+                                                        hf.group_id = None;
+                                                        cx.notify();
+                                                    }
+                                                })),
+                                        )
+                                        .children(self.groups.iter().map(|g| {
+                                            let gid = g.id.clone();
+                                            let active = f.group_id.as_deref() == Some(&g.id);
+                                            Button::new(SharedString::from(format!(
+                                                "pick-grp-{}",
+                                                g.id
+                                            )))
+                                            .with_variant(if active {
+                                                gpui_kit::component::button::ButtonVariant::Primary
+                                            } else {
+                                                gpui_kit::component::button::ButtonVariant::Secondary
+                                            })
+                                            .small()
+                                            .label(g.name.clone())
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if let Some(ActiveModal::HostForm(ref mut hf)) =
+                                                    this.modal
+                                                {
+                                                    hf.group_id = Some(gid.clone());
+                                                    cx.notify();
+                                                }
+                                            }))
+                                        })),
+                                ))
+                            })
+                            .child(field_group(
+                                "Tags (comma separated)",
+                                theme::clean_input(&f.tags),
+                            ))
+                            .child(field_group(
+                                "Startup Command (optional)",
+                                theme::clean_input(&f.startup_command),
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .justify_end()
+                            .gap_2p5()
+                            .px_6()
+                            .py_4()
+                            .border_t_1()
+                            .border_color(theme::c(LINE))
+                            .bg(theme::c(CHROME))
+                            .child(
+                                Button::new("host-cancel")
+                                    .ghost()
+                                    .small()
+                                    .label("Cancel")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.modal = None;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("host-save")
+                                    .primary()
+                                    .small()
+                                    .label("Save Host")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let Some(ActiveModal::HostForm(hf)) = this.modal.as_ref()
+                                        else {
+                                            return;
+                                        };
+                                        let label = label_e.read(cx).value().trim().to_string();
+                                        let address = addr_e.read(cx).value().trim().to_string();
+                                        let port = port_e
+                                            .read(cx)
+                                            .value()
+                                            .trim()
+                                            .parse::<u16>()
+                                            .unwrap_or(22);
+                                        let username = {
+                                            let u = user_e.read(cx).value().trim().to_string();
+                                            if u.is_empty() { "root".into() } else { u }
+                                        };
+                                        let password = {
+                                            let p = pass_e.read(cx).value().to_string();
+                                            if p.is_empty() { None } else { Some(p) }
+                                        };
+                                        let tags: Vec<String> = tags_e
+                                            .read(cx)
+                                            .value()
+                                            .split(',')
+                                            .map(|s| s.trim().to_string())
+                                            .filter(|s| !s.is_empty())
+                                            .collect();
+                                        let startup_command = {
+                                            let c = cmd_e.read(cx).value().trim().to_string();
+                                            if c.is_empty() { None } else { Some(c) }
+                                        };
+                                        let input = HostInput {
+                                            id: editing_id.clone(),
+                                            label: if label.is_empty() {
+                                                address.clone()
+                                            } else {
+                                                label
+                                            },
+                                            address,
+                                            port,
+                                            username,
+                                            auth_method: hf.auth_method.clone(),
+                                            password,
+                                            ssh_key_id: hf.ssh_key_id.clone(),
+                                            jump_host_id: hf.jump_host_id.clone(),
+                                            group_id: hf.group_id.clone(),
+                                            tags,
+                                            startup_command,
+                                        };
+                                        match this.core.db.save_host(input) {
+                                            Ok(_) => {
+                                                this.modal = None;
+                                                this.refresh_vault(cx);
+                                            }
+                                            Err(e) => {
+                                                this.banner_error = Some(e.to_string());
+                                                cx.notify();
+                                            }
+                                        }
+                                    })),
+                            ),
+                    )
+                    .into_any_element()
+            }
+
+            ActiveModal::GroupForm(g) => {
+                let name_e = g.name.clone();
+                let color = g.color.clone();
+                div()
+                    .w(px(460.))
+                    .p_6()
+                    .rounded_xl()
+                    .bg(theme::c(SURFACE))
+                    .border_1()
+                    .border_color(theme::c(LINE))
+                    .shadow_lg()
+                    .flex()
+                    .flex_col()
+                    .gap_4()
+                    .child(
+                        div()
+                            .text_base()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::c(FG))
+                            .child("New Host Group"),
+                    )
+                    .child(field_group("Group Name", theme::clean_input(&g.name)))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .justify_end()
+                            .gap_2()
+                            .child(
+                                Button::new("grp-cancel")
+                                    .ghost()
+                                    .small()
+                                    .label("Cancel")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.modal = None;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("grp-save")
+                                    .primary()
+                                    .small()
+                                    .label("Create Group")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let name = name_e.read(cx).value().trim().to_string();
+                                        if name.is_empty() {
+                                            return;
+                                        }
+                                        if let Err(e) = this.core.db.save_group(
+                                            None,
+                                            name,
+                                            "server".into(),
+                                            color.clone(),
+                                        ) {
+                                            this.banner_error = Some(e.to_string());
+                                        } else {
+                                            this.modal = None;
+                                            this.refresh_vault(cx);
+                                        }
+                                    })),
+                            ),
+                    )
+                    .into_any_element()
+            }
+
+            ActiveModal::ProjectForm(p) => {
+                let edit_id = p.editing_id.clone();
+                let name_e = p.name.clone();
+                let path_e = p.path.clone();
+                let path_browse = p.path.clone();
+                let shell = p.shell.clone();
+
+                div()
+                    .w(px(520.))
+                    .p_6()
+                    .rounded_xl()
+                    .bg(theme::c(SURFACE))
+                    .border_1()
+                    .border_color(theme::c(LINE))
+                    .shadow_lg()
+                    .flex()
+                    .flex_col()
+                    .gap_4()
+                    .child(
+                        div()
+                            .text_base()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::c(FG))
+                            .child(if edit_id.is_some() {
+                                "Edit Project"
+                            } else {
+                                "New Project"
+                            }),
+                    )
+                    .child(field_group("Project Name", theme::clean_input(&p.name)))
+                    .child(field_group(
+                        "Folder Path",
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .child(div().flex_1().child(theme::clean_input(&p.path)))
+                            .child(
+                                Button::new("proj-browse")
+                                    .secondary()
+                                    .small()
+                                    .label("Browse...")
+                                    .on_click(cx.listener(move |_this, _, window, cx| {
+                                        let rx = cx.prompt_for_paths(PathPromptOptions {
+                                            files: false,
+                                            directories: true,
+                                            multiple: false,
+                                            prompt: Some("Select Project Folder".into()),
+                                        });
+                                        let path_target = path_browse.clone();
+                                        cx.spawn_in(window, async move |_this, cx| {
+                                            if let Ok(Ok(Some(paths))) = rx.await
+                                                && let Some(dir) = paths.into_iter().next()
+                                            {
+                                                let s = dir.to_string_lossy().to_string();
+                                                let _ = cx.update(|window, cx| {
+                                                    path_target.update(cx, |st, cx| {
+                                                        st.set_value(s, window, cx)
+                                                    });
+                                                });
+                                            }
+                                        })
+                                        .detach();
+                                    })),
+                            ),
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .justify_end()
+                            .gap_2()
+                            .child(
+                                Button::new("proj-cancel")
+                                    .ghost()
+                                    .small()
+                                    .label("Cancel")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.modal = None;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("proj-save")
+                                    .primary()
+                                    .small()
+                                    .label("Save Project")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let input = ProjectInput {
+                                            id: edit_id.clone(),
+                                            name: name_e.read(cx).value().to_string(),
+                                            path: path_e.read(cx).value().to_string(),
+                                            shell: shell.clone(),
+                                        };
+                                        match this.core.db.save_project(input) {
+                                            Ok(_) => {
+                                                this.modal = None;
+                                                this.refresh_vault(cx);
+                                            }
+                                            Err(e) => {
+                                                this.banner_error = Some(e.to_string());
+                                                cx.notify();
+                                            }
+                                        }
+                                    })),
+                            ),
+                    )
+                    .into_any_element()
+            }
+
+            ActiveModal::KeyGen(kg) => {
+                let label_e = kg.label.clone();
+                let comment_e = kg.comment.clone();
+                let alg = kg.algorithm.clone();
+
+                div()
+                    .w(px(500.))
+                    .p_6()
+                    .rounded_xl()
+                    .bg(theme::c(SURFACE))
+                    .border_1()
+                    .border_color(theme::c(LINE))
+                    .shadow_lg()
+                    .flex()
+                    .flex_col()
+                    .gap_4()
+                    .child(
+                        div()
+                            .text_base()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::c(FG))
+                            .child("Generate SSH Key Pair"),
+                    )
+                    .child(field_group("Label", theme::clean_input(&kg.label)))
+                    .child(field_group(
+                        "Algorithm",
+                        div().flex().flex_row().gap_2().children(
+                            ["ed25519", "ecdsa", "rsa"].into_iter().map(|a| {
+                                let active = alg == a;
+                                Button::new(SharedString::from(format!("alg-{a}")))
+                                    .with_variant(if active {
+                                        gpui_kit::component::button::ButtonVariant::Primary
+                                    } else {
+                                        gpui_kit::component::button::ButtonVariant::Secondary
+                                    })
+                                    .small()
+                                    .label(a.to_uppercase())
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if let Some(ActiveModal::KeyGen(ref mut k)) = this.modal {
+                                            k.algorithm = a.into();
+                                            cx.notify();
+                                        }
+                                    }))
+                            }),
+                        ),
+                    ))
+                    .child(field_group("Comment", theme::clean_input(&kg.comment)))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .justify_end()
+                            .gap_2()
+                            .child(
+                                Button::new("kg-cancel")
+                                    .ghost()
+                                    .small()
+                                    .label("Cancel")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.modal = None;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("kg-create")
+                                    .primary()
+                                    .small()
+                                    .label("Generate")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let label = label_e.read(cx).value().trim().to_string();
+                                        let comment = comment_e.read(cx).value().trim().to_string();
+                                        if label.is_empty() {
+                                            return;
+                                        }
+                                        match this.core.db.create_generated_ssh_key(
+                                            label,
+                                            alg.clone(),
+                                            comment,
+                                        ) {
+                                            Ok(_) => {
+                                                this.modal = None;
+                                                this.refresh_vault(cx);
+                                            }
+                                            Err(e) => {
+                                                this.banner_error = Some(e.to_string());
+                                                cx.notify();
+                                            }
+                                        }
+                                    })),
+                            ),
+                    )
+                    .into_any_element()
+            }
+
+            ActiveModal::KeyImport(ki) => {
+                let label_e = ki.label.clone();
+                let pem_e = ki.pem.clone();
+                let pass_e = ki.passphrase.clone();
+
+                div()
+                    .w(px(560.))
+                    .p_6()
+                    .rounded_xl()
+                    .bg(theme::c(SURFACE))
+                    .border_1()
+                    .border_color(theme::c(LINE))
+                    .shadow_lg()
+                    .flex()
+                    .flex_col()
+                    .gap_4()
+                    .child(
+                        div()
+                            .text_base()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::c(FG))
+                            .child("Import OpenSSH Private Key"),
+                    )
+                    .child(field_group("Label", theme::clean_input(&ki.label)))
+                    .child(field_group(
+                        "Private Key PEM",
+                        theme::clean_textarea(&ki.pem, 160.0),
+                    ))
+                    .child(field_group(
+                        "Passphrase (if encrypted)",
+                        theme::clean_input(&ki.passphrase),
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .justify_end()
+                            .gap_2()
+                            .child(
+                                Button::new("ki-cancel")
+                                    .ghost()
+                                    .small()
+                                    .label("Cancel")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.modal = None;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("ki-import")
+                                    .primary()
+                                    .small()
+                                    .label("Import Key")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let label = label_e.read(cx).value().trim().to_string();
+                                        let pem = pem_e.read(cx).value().to_string();
+                                        let pass = {
+                                            let s = pass_e.read(cx).value().to_string();
+                                            if s.is_empty() { None } else { Some(s) }
+                                        };
+                                        match this.core.db.import_ssh_key(label, pem, pass) {
+                                            Ok(_) => {
+                                                this.modal = None;
+                                                this.refresh_vault(cx);
+                                            }
+                                            Err(e) => {
+                                                this.banner_error = Some(e.to_string());
+                                                cx.notify();
+                                            }
+                                        }
+                                    })),
+                            ),
+                    )
+                    .into_any_element()
+            }
+
+            ActiveModal::KeyExport(ke) => {
+                let target = ke.target.clone();
+                let pass_e = ke.passphrase.clone();
+                let confirm_e = ke.confirm_passphrase.clone();
+                let title = match &target {
+                    Some((_, lbl)) => format!("Export Key \"{lbl}\""),
+                    None => "Backup All Keychain Keys".into(),
+                };
+
+                div()
+                    .w(px(500.))
+                    .p_6()
+                    .rounded_xl()
+                    .bg(theme::c(SURFACE))
+                    .border_1()
+                    .border_color(theme::c(LINE))
+                    .shadow_lg()
+                    .flex()
+                    .flex_col()
+                    .gap_4()
+                    .child(
+                        div()
+                            .text_base()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::c(FG))
+                            .child(title),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme::c(MUTED))
+                            .child("Exported private keys are locked to current-user permissions (0600 / owner-only ACL)."),
+                    )
+                    .child(field_group(
+                        "Passphrase (optional)",
+                        theme::clean_input(&ke.passphrase),
+                    ))
+                    .child(field_group(
+                        "Confirm Passphrase",
+                        theme::clean_input(&ke.confirm_passphrase),
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .justify_end()
+                            .gap_2()
+                            .child(
+                                Button::new("ke-cancel")
+                                    .ghost()
+                                    .small()
+                                    .label("Cancel")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.modal = None;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("ke-go")
+                                    .primary()
+                                    .small()
+                                    .label("Choose Destination & Export")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let pw = pass_e.read(cx).value().to_string();
+                                        let confirm = confirm_e.read(cx).value().to_string();
+                                        if pw != confirm {
+                                            this.banner_error =
+                                                Some("Passphrases do not match.".into());
+                                            cx.notify();
+                                            return;
+                                        }
+                                        let opt_pw = if pw.is_empty() { None } else { Some(pw) };
+                                        let start_dir = std::path::PathBuf::from(termivex_core::sftp_manager::get_default_local_dir());
+                                        match target.clone() {
+                                            Some((kid, lbl)) => {
+                                                let default_name = key_export::key_file_name(&lbl);
+                                                let rx = cx.prompt_for_new_path(
+                                                    &start_dir,
+                                                    Some(&default_name),
+                                                );
+                                                cx.spawn(async move |this, cx| {
+                                                    if let Ok(Ok(Some(dest))) = rx.await {
+                                                        let _ = this.update(cx, |this, cx| {
+                                                            match key_export::export_key_to(
+                                                                &this.core.db,
+                                                                &kid,
+                                                                &dest,
+                                                                opt_pw.as_deref(),
+                                                            ) {
+                                                                Ok(pub_p) => {
+                                                                    this.modal = None;
+                                                                    this.banner_info = Some(format!(
+                                                                        "Exported key + {}",
+                                                                        pub_p.display()
+                                                                    ));
+                                                                }
+                                                                Err(e) => {
+                                                                    this.banner_error =
+                                                                        Some(e.to_string());
+                                                                }
+                                                            }
+                                                            cx.notify();
+                                                        });
+                                                    }
+                                                })
+                                                .detach();
+                                            }
+                                            None => {
+                                                let rx = cx.prompt_for_paths(PathPromptOptions {
+                                                    files: false,
+                                                    directories: true,
+                                                    multiple: false,
+                                                    prompt: Some("Select Key Backup Folder".into()),
+                                                });
+                                                cx.spawn(async move |this, cx| {
+                                                    if let Ok(Ok(Some(paths))) = rx.await
+                                                        && let Some(dir) = paths.into_iter().next()
+                                                    {
+                                                        let _ = this.update(cx, |this, cx| {
+                                                            match key_export::backup_all_keys(
+                                                                &this.core.db,
+                                                                &dir,
+                                                                opt_pw.as_deref(),
+                                                            ) {
+                                                                Ok((f, n)) => {
+                                                                    this.modal = None;
+                                                                    this.banner_info = Some(format!(
+                                                                        "Backed up {n} key(s) to {}",
+                                                                        f.display()
+                                                                    ));
+                                                                }
+                                                                Err(e) => {
+                                                                    this.banner_error =
+                                                                        Some(e.to_string());
+                                                                }
+                                                            }
+                                                            cx.notify();
+                                                        });
+                                                    }
+                                                })
+                                                .detach();
+                                            }
+                                        }
+                                    })),
+                            ),
+                    )
+                    .into_any_element()
+            }
+
+            ActiveModal::ForwardForm(ff) => {
+                let label_e = ff.label.clone();
+                let bind_a = ff.bind_address.clone();
+                let bind_p = ff.bind_port.clone();
+                let tgt_a = ff.target_address.clone();
+                let tgt_p = ff.target_port.clone();
+                let ftype = ff.forward_type.clone();
+                let host_id = ff.host_id.clone();
+                let picker_open = ff.host_picker_open;
+                let host_search_e = ff.host_search.clone();
+
+                let selected_host_display: Option<(String, String, bool)> =
+                    if let Some(alias) = host_id.strip_prefix("sshcfg:") {
+                        self.ssh_config_hosts
+                            .iter()
+                            .find(|h| h.alias.eq_ignore_ascii_case(alias))
+                            .map(|h| {
+                                (
+                                    h.alias.clone(),
+                                    format!(
+                                        "{}@{}:{}",
+                                        h.user.as_deref().unwrap_or("root"),
+                                        h.hostname,
+                                        h.port
+                                    ),
+                                    h.is_cloudflare,
+                                )
+                            })
+                    } else {
+                        self.hosts.iter().find(|h| h.id == host_id).map(|h| {
+                            (
+                                h.label.clone(),
+                                format!("{}@{}:{}", h.username, h.address, h.port),
+                                false,
+                            )
+                        })
+                    };
+
+                let search_q = ff.host_search.read(cx).value().trim().to_lowercase();
+                let vault_opts: Vec<_> = if picker_open {
+                    self.hosts
+                        .iter()
+                        .filter(|h| {
+                            search_q.is_empty()
+                                || h.label.to_lowercase().contains(&search_q)
+                                || h.address.to_lowercase().contains(&search_q)
+                                || h.username.to_lowercase().contains(&search_q)
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                let sshcfg_opts: Vec<_> = if picker_open {
+                    self.ssh_config_hosts
+                        .iter()
+                        .filter(|h| {
+                            search_q.is_empty()
+                                || h.alias.to_lowercase().contains(&search_q)
+                                || h.hostname.to_lowercase().contains(&search_q)
+                                || h.user
+                                    .as_deref()
+                                    .unwrap_or("")
+                                    .to_lowercase()
+                                    .contains(&search_q)
+                                || (h.is_cloudflare && "cloudflare".contains(&search_q))
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+
+                div()
+                    .w(px(560.))
+                    .max_h(px(760.))
+                    .rounded_xl()
+                    .bg(theme::c(SURFACE))
+                    .border_1()
+                    .border_color(theme::c(LINE))
+                    .shadow_lg()
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .px_6()
+                            .py_4()
+                            .border_b_1()
+                            .border_color(theme::c(LINE))
+                            .child(
+                                div()
+                                    .text_base()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme::c(FG))
+                                    .child("New Port Forwarding Tunnel"),
+                            )
+                            .child(
+                                Button::new("ff-x-close")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(Icon::new(IconName::X))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.close_modal(cx);
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .px_6()
+                            .py_5()
+                            .flex()
+                            .flex_col()
+                            .gap_4()
+                            .child(field_group("Label", theme::clean_input(&ff.label)))
+                            .child(field_group(
+                                "SSH Host",
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_2()
+                                    // Dropdown Trigger (same clean UX as SFTP Host Selector)
+                                    .child(
+                                        div()
+                                            .id("pf-host-dropdown-btn")
+                                            .w_full()
+                                            .h(px(40.))
+                                            .px_3()
+                                            .rounded_lg()
+                                            .bg(theme::c(CHROME))
+                                            .border_1()
+                                            .border_color(if picker_open {
+                                                theme::c(ACCENT)
+                                            } else {
+                                                theme::c(LINE)
+                                            })
+                                            .cursor_pointer()
+                                            .hover(|d| d.border_color(theme::c(ACCENT)))
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap_2p5()
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                if let Some(ActiveModal::ForwardForm(ref mut m)) =
+                                                    this.modal
+                                                {
+                                                    m.host_picker_open = !m.host_picker_open;
+                                                    if m.host_picker_open {
+                                                        host_search_e.update(cx, |s, cx| {
+                                                            s.focus(window, cx)
+                                                        });
+                                                    }
+                                                }
+                                                cx.notify();
+                                            }))
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .flex()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap_2p5()
+                                                    .child(theme::icon(
+                                                        if selected_host_display
+                                                            .as_ref()
+                                                            .is_some_and(|x| x.2)
+                                                        {
+                                                            IconName::Cloud
+                                                        } else {
+                                                            IconName::Server
+                                                        },
+                                                        15.0,
+                                                        ACCENT_SOFT,
+                                                    ))
+                                                    .child(
+                                                        div()
+                                                            .text_sm()
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(if selected_host_display.is_some() {
+                                                                theme::c(FG)
+                                                            } else {
+                                                                theme::c(MUTED)
+                                                            })
+                                                            .truncate()
+                                                            .child(
+                                                                selected_host_display
+                                                                    .as_ref()
+                                                                    .map(|(n, _, _)| n.clone())
+                                                                    .unwrap_or_else(|| {
+                                                                        "Select an SSH host...".into()
+                                                                    }),
+                                                            ),
+                                                    )
+                                                    .when_some(selected_host_display, |d, (_, ep, _)| {
+                                                        d.child(
+                                                            div()
+                                                                .text_xs()
+                                                                .font_family(theme::mono_font())
+                                                                .text_color(theme::c(MUTED))
+                                                                .truncate()
+                                                                .child(ep),
+                                                        )
+                                                    }),
+                                            )
+                                            .child(theme::icon(
+                                                if picker_open {
+                                                    IconName::ChevronDown
+                                                } else {
+                                                    IconName::ChevronRight
+                                                },
+                                                14.0,
+                                                MUTED,
+                                            )),
+                                    )
+                                    // Expandable searchable host list (scales to hundreds of hosts!)
+                                    .when(picker_open, |d| {
+                                        d.child(
+                                            div()
+                                                .rounded_xl()
+                                                .bg(theme::c(CANVAS))
+                                                .border_1()
+                                                .border_color(theme::c(LINE))
+                                                .overflow_hidden()
+                                                .flex()
+                                                .flex_col()
+                                                .child(
+                                                    div()
+                                                        .p_2p5()
+                                                        .border_b_1()
+                                                        .border_color(theme::c(LINE))
+                                                        .child(theme::search_input(&ff.host_search)),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id("pf-host-picker-scroll")
+                                                        .h(px(210.))
+                                                        .min_h_0()
+                                                        .overflow_y_scroll()
+                                                        .on_scroll(|_, _, cx| {
+                                                            cx.stop_propagation();
+                                                        })
+                                                        .p_2()
+                                                        .flex()
+                                                        .flex_col()
+                                                        .gap_1()
+                                                        .when(
+                                                            vault_opts.is_empty()
+                                                                && sshcfg_opts.is_empty(),
+                                                            |d| {
+                                                                d.child(
+                                                                    div()
+                                                                        .py_6()
+                                                                        .text_center()
+                                                                        .text_xs()
+                                                                        .text_color(theme::c(MUTED))
+                                                                        .child("No matching hosts"),
+                                                                )
+                                                            },
+                                                        )
+                                                        .when(!vault_opts.is_empty(), |d| {
+                                                            d.child(
+                                                                div()
+                                                                    .px_2()
+                                                                    .pt_1()
+                                                                    .text_xs()
+                                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                                    .text_color(theme::c(MUTED))
+                                                                    .child(format!(
+                                                                        "SAVED VAULT ({})",
+                                                                        vault_opts.len()
+                                                                    )),
+                                                            )
+                                                            .children(vault_opts.into_iter().map(
+                                                                |h| {
+                                                                    let hid = h.id.clone();
+                                                                    let is_sel = host_id == h.id;
+                                                                    let is_key = h.auth_method == "key";
+                                                                    div()
+                                                                        .id(SharedString::from(
+                                                                            format!("pf-v-{}", h.id),
+                                                                        ))
+                                                                        .flex()
+                                                                        .flex_row()
+                                                                        .items_center()
+                                                                        .justify_between()
+                                                                        .gap_2()
+                                                                        .px_2p5()
+                                                                        .py_2()
+                                                                        .rounded_lg()
+                                                                        .cursor_pointer()
+                                                                        .when(is_sel, |d| {
+                                                                            d.bg(theme::c(
+                                                                                theme::RAISED,
+                                                                            ))
+                                                                        })
+                                                                        .hover(|d| {
+                                                                            d.bg(theme::c(
+                                                                                theme::RAISED,
+                                                                            ))
+                                                                        })
+                                                                        .on_click(cx.listener(
+                                                                            move |this, _, _, cx| {
+                                                                                if let Some(
+                                                                                    ActiveModal::ForwardForm(
+                                                                                        ref mut m,
+                                                                                    ),
+                                                                                ) = this.modal
+                                                                                {
+                                                                                    m.host_id =
+                                                                                        hid.clone();
+                                                                                    m.host_picker_open =
+                                                                                        false;
+                                                                                }
+                                                                                cx.notify();
+                                                                            },
+                                                                        ))
+                                                                        .child(
+                                                                            div()
+                                                                                .flex_1()
+                                                                                .min_w_0()
+                                                                                .flex()
+                                                                                .flex_row()
+                                                                                .items_center()
+                                                                                .gap_2()
+                                                                                .child(theme::icon(
+                                                                                    if is_key {
+                                                                                        IconName::KeyRound
+                                                                                    } else {
+                                                                                        IconName::Server
+                                                                                    },
+                                                                                    14.0,
+                                                                                    if is_key {
+                                                                                        INFO_SOFT
+                                                                                    } else {
+                                                                                        ACCENT_SOFT
+                                                                                    },
+                                                                                ))
+                                                                                .child(
+                                                                                    div()
+                                                                                        .flex_1()
+                                                                                        .min_w_0()
+                                                                                        .flex()
+                                                                                        .flex_col()
+                                                                                        .child(
+                                                                                            div()
+                                                                                                .text_xs()
+                                                                                                .font_weight(FontWeight::MEDIUM)
+                                                                                                .text_color(theme::c(FG))
+                                                                                                .truncate()
+                                                                                                .child(h.label.clone()),
+                                                                                        )
+                                                                                        .child(
+                                                                                            div()
+                                                                                                .text_xs()
+                                                                                                .font_family(theme::mono_font())
+                                                                                                .text_color(theme::c(MUTED))
+                                                                                                .truncate()
+                                                                                                .child(format!(
+                                                                                                    "{}@{}:{}",
+                                                                                                    h.username,
+                                                                                                    h.address,
+                                                                                                    h.port
+                                                                                                )),
+                                                                                        ),
+                                                                                ),
+                                                                        )
+                                                                        .when(is_sel, |d| {
+                                                                            d.child(
+                                                                                div()
+                                                                                    .w(px(7.))
+                                                                                    .h(px(7.))
+                                                                                    .rounded_full()
+                                                                                    .bg(theme::c(ACCENT)),
+                                                                            )
+                                                                        })
+                                                                },
+                                                            ))
+                                                        })
+                                                        .when(!sshcfg_opts.is_empty(), |d| {
+                                                            d.child(
+                                                                div()
+                                                                    .px_2()
+                                                                    .pt_2()
+                                                                    .text_xs()
+                                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                                    .text_color(theme::c(MUTED))
+                                                                    .child(format!(
+                                                                        "~/.SSH/CONFIG ({})",
+                                                                        sshcfg_opts.len()
+                                                                    )),
+                                                            )
+                                                            .children(sshcfg_opts.into_iter().map(
+                                                                |h| {
+                                                                    let hid =
+                                                                        format!("sshcfg:{}", h.alias);
+                                                                    let is_sel = host_id == hid;
+                                                                    div()
+                                                                        .id(SharedString::from(
+                                                                            format!(
+                                                                                "pf-c-{}",
+                                                                                h.alias
+                                                                            ),
+                                                                        ))
+                                                                        .flex()
+                                                                        .flex_row()
+                                                                        .items_center()
+                                                                        .justify_between()
+                                                                        .gap_2()
+                                                                        .px_2p5()
+                                                                        .py_2()
+                                                                        .rounded_lg()
+                                                                        .cursor_pointer()
+                                                                        .when(is_sel, |d| {
+                                                                            d.bg(theme::c(
+                                                                                theme::RAISED,
+                                                                            ))
+                                                                        })
+                                                                        .hover(|d| {
+                                                                            d.bg(theme::c(
+                                                                                theme::RAISED,
+                                                                            ))
+                                                                        })
+                                                                        .on_click(cx.listener(
+                                                                            move |this, _, _, cx| {
+                                                                                if let Some(
+                                                                                    ActiveModal::ForwardForm(
+                                                                                        ref mut m,
+                                                                                    ),
+                                                                                ) = this.modal
+                                                                                {
+                                                                                    m.host_id =
+                                                                                        hid.clone();
+                                                                                    m.host_picker_open =
+                                                                                        false;
+                                                                                }
+                                                                                cx.notify();
+                                                                            },
+                                                                        ))
+                                                                        .child(
+                                                                            div()
+                                                                                .flex_1()
+                                                                                .min_w_0()
+                                                                                .flex()
+                                                                                .flex_row()
+                                                                                .items_center()
+                                                                                .gap_2()
+                                                                                .child(theme::icon(
+                                                                                    if h.is_cloudflare {
+                                                                                        IconName::Cloud
+                                                                                    } else {
+                                                                                        IconName::Server
+                                                                                    },
+                                                                                    14.0,
+                                                                                    if h.is_cloudflare {
+                                                                                        ACCENT_SOFT
+                                                                                    } else {
+                                                                                        INFO_SOFT
+                                                                                    },
+                                                                                ))
+                                                                                .child(
+                                                                                    div()
+                                                                                        .flex_1()
+                                                                                        .min_w_0()
+                                                                                        .flex()
+                                                                                        .flex_col()
+                                                                                        .child(
+                                                                                            div()
+                                                                                                .text_xs()
+                                                                                                .font_weight(FontWeight::MEDIUM)
+                                                                                                .text_color(theme::c(FG))
+                                                                                                .truncate()
+                                                                                                .child(h.alias.clone()),
+                                                                                        )
+                                                                                        .child(
+                                                                                            div()
+                                                                                                .text_xs()
+                                                                                                .font_family(theme::mono_font())
+                                                                                                .text_color(theme::c(MUTED))
+                                                                                                .truncate()
+                                                                                                .child(format!(
+                                                                                                    "{}@{}:{}",
+                                                                                                    h.user
+                                                                                                        .as_deref()
+                                                                                                        .unwrap_or("root"),
+                                                                                                    h.hostname,
+                                                                                                    h.port
+                                                                                                )),
+                                                                                        ),
+                                                                                ),
+                                                                        )
+                                                                        .when(is_sel, |d| {
+                                                                            d.child(
+                                                                                div()
+                                                                                    .w(px(7.))
+                                                                                    .h(px(7.))
+                                                                                    .rounded_full()
+                                                                                    .bg(theme::c(ACCENT)),
+                                                                            )
+                                                                        })
+                                                                },
+                                                            ))
+                                                        }),
+                                                ),
+                                        )
+                                    }),
+                            ))
+                            .child(field_group(
+                                "Tunnel Type",
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .gap_1p5()
+                                    .p_1()
+                                    .rounded_lg()
+                                    .bg(theme::c(CHROME))
+                                    .border_1()
+                                    .border_color(theme::c(LINE))
+                                    .children(["local", "remote", "dynamic"].into_iter().map(|t| {
+                                        let active = ftype == t;
+                                        div().flex_1().child(
+                                            Button::new(SharedString::from(format!("pf-t-{t}")))
+                                                .with_variant(if active {
+                                                    gpui_kit::component::button::ButtonVariant::Primary
+                                                } else {
+                                                    gpui_kit::component::button::ButtonVariant::Ghost
+                                                })
+                                                .small()
+                                                .w_full()
+                                                .label(t.to_uppercase())
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    if let Some(ActiveModal::ForwardForm(
+                                                        ref mut m,
+                                                    )) = this.modal
+                                                    {
+                                                        m.forward_type = t.into();
+                                                        cx.notify();
+                                                    }
+                                                })),
+                                        )
+                                    })),
+                            ))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .gap_3()
+                                    .child(div().flex_1().child(field_group(
+                                        "Bind Address",
+                                        theme::clean_input(&ff.bind_address),
+                                    )))
+                                    .child(div().w(px(120.)).child(field_group(
+                                        "Bind Port",
+                                        theme::clean_input(&ff.bind_port),
+                                    ))),
+                            )
+                            .when(ftype != "dynamic", |d| {
+                                d.child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .gap_3()
+                                        .child(div().flex_1().child(field_group(
+                                            "Target Address",
+                                            theme::clean_input(&ff.target_address),
+                                        )))
+                                        .child(div().w(px(120.)).child(field_group(
+                                            "Target Port",
+                                            theme::clean_input(&ff.target_port),
+                                        ))),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .flex_row()
+                            .justify_end()
+                            .gap_2p5()
+                            .px_6()
+                            .py_4()
+                            .border_t_1()
+                            .border_color(theme::c(LINE))
+                            .bg(theme::c(CHROME))
+                            .child(
+                                Button::new("ff-cancel")
+                                    .ghost()
+                                    .small()
+                                    .label("Cancel")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.modal = None;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("ff-save")
+                                    .primary()
+                                    .small()
+                                    .label("Save Rule")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if host_id.is_empty() {
+                                            this.banner_error =
+                                                Some("Select an SSH host first.".into());
+                                            cx.notify();
+                                            return;
+                                        }
+                                        let bp = bind_p
+                                            .read(cx)
+                                            .value()
+                                            .trim()
+                                            .parse::<u16>()
+                                            .unwrap_or(8080);
+                                        let tp = tgt_p
+                                            .read(cx)
+                                            .value()
+                                            .trim()
+                                            .parse::<u16>()
+                                            .unwrap_or(80);
+                                        let lbl = label_e.read(cx).value().trim().to_string();
+                                        let input = PortForwardInput {
+                                            id: None,
+                                            label: if lbl.is_empty() {
+                                                format!("{} :{bp}", ftype.to_uppercase())
+                                            } else {
+                                                lbl
+                                            },
+                                            host_id: host_id.clone(),
+                                            forward_type: ftype.clone(),
+                                            bind_address: bind_a.read(cx).value().to_string(),
+                                            bind_port: bp,
+                                            target_address: tgt_a.read(cx).value().to_string(),
+                                            target_port: tp,
+                                        };
+                                        match this.core.db.save_port_forward(input) {
+                                            Ok(_) => {
+                                                this.modal = None;
+                                                this.refresh_vault(cx);
+                                            }
+                                            Err(e) => {
+                                                this.banner_error = Some(e.to_string());
+                                                cx.notify();
+                                            }
+                                        }
+                                    })),
+                            ),
+                    )
+                    .into_any_element()
+            }
+
+            ActiveModal::SnippetForm(sf) => {
+                let label_e = sf.label.clone();
+                let cat_e = sf.category.clone();
+                let cmd_e = sf.command.clone();
+                div()
+                    .w(px(520.))
+                    .p_6()
+                    .rounded_xl()
+                    .bg(theme::c(SURFACE))
+                    .border_1()
+                    .border_color(theme::c(LINE))
+                    .shadow_lg()
+                    .flex()
+                    .flex_col()
+                    .gap_4()
+                    .child(
+                        div()
+                            .text_base()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::c(FG))
+                            .child("New Command Snippet"),
+                    )
+                    .child(field_group("Label", theme::clean_input(&sf.label)))
+                    .child(field_group("Category", theme::clean_input(&sf.category)))
+                    .child(field_group(
+                        "Command",
+                        theme::clean_textarea(&sf.command, 110.0),
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .justify_end()
+                            .gap_2()
+                            .child(
+                                Button::new("sn-cancel")
+                                    .ghost()
+                                    .small()
+                                    .label("Cancel")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.modal = None;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("sn-save")
+                                    .primary()
+                                    .small()
+                                    .label("Save Snippet")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let label = label_e.read(cx).value().trim().to_string();
+                                        let cmd = cmd_e.read(cx).value().trim().to_string();
+                                        let cat = cat_e.read(cx).value().trim().to_string();
+                                        if label.is_empty() || cmd.is_empty() {
+                                            return;
+                                        }
+                                        if let Err(e) = this.core.db.save_snippet(
+                                            None,
+                                            label,
+                                            cmd,
+                                            if cat.is_empty() {
+                                                "General".into()
+                                            } else {
+                                                cat
+                                            },
+                                        ) {
+                                            this.banner_error = Some(e.to_string());
+                                        } else {
+                                            this.modal = None;
+                                            this.refresh_vault(cx);
+                                        }
+                                    })),
+                            ),
+                    )
+                    .into_any_element()
+            }
+
+            ActiveModal::VaultTransfer(vt) => {
+                let mode = vt.mode;
+                let pass_e = vt.passphrase.clone();
+                let confirm_e = vt.confirm_passphrase.clone();
+                let selected_path = vt.selected_path.clone();
+                let inline_err = vt.error_msg.clone();
+                let is_export = mode == VaultTransferMode::Export;
+                let selected_display = selected_path
+                    .as_deref()
+                    .and_then(|p| p.rsplit(['/', '\\']).next())
+                    .map(|s| s.to_string());
+
+                div()
+                    .w(px(520.))
+                    .p_6()
+                    .rounded_xl()
+                    .bg(theme::c(SURFACE))
+                    .border_1()
+                    .border_color(theme::c(LINE))
+                    .shadow_lg()
+                    .flex()
+                    .flex_col()
+                    .gap_4()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_base()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme::c(FG))
+                                    .child(if is_export {
+                                        "Export Encrypted Vault (.tvex)"
+                                    } else {
+                                        "Import Encrypted Vault (.tvex / .tvault)"
+                                    }),
+                            )
+                            .child(
+                                Button::new("vt-x-close")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(Icon::new(IconName::X))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.modal = None;
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme::c(MUTED))
+                            .child(if is_export {
+                                "Sealed with Argon2id + ChaCha20-Poly1305. Safe to transfer across devices."
+                            } else {
+                                "Supports both Termivex (.tvex) and legacy Terminux (.tvault) backups without overwriting local edits."
+                            }),
+                    )
+                    .when(!is_export, |d| {
+                        d.child(field_group(
+                            "Backup File (.tvex / .tvault)",
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .h(px(38.))
+                                        .px_3()
+                                        .rounded_lg()
+                                        .bg(theme::c(CHROME))
+                                        .border_1()
+                                        .border_color(theme::c(LINE))
+                                        .flex()
+                                        .items_center()
+                                        .text_xs()
+                                        .font_family(theme::mono_font())
+                                        .text_color(if selected_display.is_some() {
+                                            theme::c(FG)
+                                        } else {
+                                            theme::c(MUTED)
+                                        })
+                                        .truncate()
+                                        .child(
+                                            selected_display
+                                                .clone()
+                                                .unwrap_or_else(|| "No file selected yet...".into()),
+                                        ),
+                                )
+                                .child(
+                                    Button::new("vt-browse-import")
+                                        .secondary()
+                                        .small()
+                                        .icon(Icon::new(IconName::FolderOpen))
+                                        .label("Browse...")
+                                        .on_click(cx.listener(|_this, _, _, cx| {
+                                            let rx = cx.prompt_for_paths(PathPromptOptions {
+                                                files: true,
+                                                directories: false,
+                                                multiple: false,
+                                                prompt: Some(
+                                                    "Select Vault Backup (.tvex or .tvault)".into(),
+                                                ),
+                                            });
+                                            cx.spawn(async move |this, cx| {
+                                                let picked = rx.await;
+                                                let _ = this.update(cx, |this, cx| {
+                                                    if let Some(ActiveModal::VaultTransfer(
+                                                        ref mut m,
+                                                    )) = this.modal
+                                                    {
+                                                        match picked {
+                                                            Ok(Ok(Some(paths))) => {
+                                                                if let Some(p) =
+                                                                    paths.into_iter().next()
+                                                                {
+                                                                    m.selected_path = Some(
+                                                                        p.to_string_lossy()
+                                                                            .to_string(),
+                                                                    );
+                                                                    m.error_msg = None;
+                                                                }
+                                                            }
+                                                            Ok(Err(e)) => {
+                                                                m.error_msg = Some(format!(
+                                                                    "Could not open file picker: {e}"
+                                                                ));
+                                                            }
+                                                            _ => {}
+                                                        }
+                                                    }
+                                                    cx.notify();
+                                                });
+                                            })
+                                            .detach();
+                                        })),
+                                ),
+                        ))
+                    })
+                    .child(field_group("Passphrase", theme::clean_input(&vt.passphrase)))
+                    .when(is_export, |d| {
+                        d.child(field_group(
+                            "Confirm Passphrase",
+                            theme::clean_input(&vt.confirm_passphrase),
+                        ))
+                    })
+                    .when_some(inline_err, |d, err| {
+                        d.child(
+                            div()
+                                .px_3()
+                                .py_2()
+                                .rounded_lg()
+                                .bg(theme::c(CHROME))
+                                .border_1()
+                                .border_color(theme::c(DANGER))
+                                .text_xs()
+                                .text_color(theme::c(DANGER_SOFT))
+                                .child(err),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .justify_end()
+                            .gap_2()
+                            .pt_1()
+                            .child(
+                                Button::new("vt-cancel")
+                                    .ghost()
+                                    .small()
+                                    .label("Cancel")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.modal = None;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("vt-go")
+                                    .primary()
+                                    .small()
+                                    .label(if is_export {
+                                        "Choose File & Export"
+                                    } else if selected_path.is_some() {
+                                        "Import Vault"
+                                    } else {
+                                        "Choose File & Import"
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let pw = pass_e.read(cx).value().to_string();
+                                        if is_export {
+                                            if pw.is_empty() {
+                                                if let Some(ActiveModal::VaultTransfer(ref mut m)) =
+                                                    this.modal
+                                                {
+                                                    m.error_msg =
+                                                        Some("Enter a passphrase first.".into());
+                                                }
+                                                cx.notify();
+                                                return;
+                                            }
+                                            if pw != confirm_e.read(cx).value().as_ref() {
+                                                if let Some(ActiveModal::VaultTransfer(ref mut m)) =
+                                                    this.modal
+                                                {
+                                                    m.error_msg =
+                                                        Some("Passphrases do not match.".into());
+                                                }
+                                                cx.notify();
+                                                return;
+                                            }
+                                            let start_dir = std::path::PathBuf::from(termivex_core::sftp_manager::get_default_local_dir());
+                                            let rx = cx.prompt_for_new_path(
+                                                &start_dir,
+                                                Some("termivex-backup.tvex"),
+                                            );
+                                            cx.spawn(async move |this, cx| {
+                                                let picked = rx.await;
+                                                let _ = this.update(cx, |this, cx| {
+                                                    match picked {
+                                                        Ok(Ok(Some(path))) => {
+                                                            match vault_transfer::export_vault_file(
+                                                                &this.core.db,
+                                                                &path,
+                                                                &pw,
+                                                            ) {
+                                                                Ok(s) => {
+                                                                    this.modal = None;
+                                                                    this.banner_info = Some(format!(
+                                                                        "Exported {} hosts, {} keys, {} projects to {}",
+                                                                        s.hosts,
+                                                                        s.ssh_keys,
+                                                                        s.projects,
+                                                                        path.display()
+                                                                    ));
+                                                                }
+                                                                Err(e) => {
+                                                                    if let Some(
+                                                                        ActiveModal::VaultTransfer(
+                                                                            ref mut m,
+                                                                        ),
+                                                                    ) = this.modal
+                                                                    {
+                                                                        m.error_msg =
+                                                                            Some(e.to_string());
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                        Ok(Err(e)) => {
+                                                            if let Some(
+                                                                ActiveModal::VaultTransfer(
+                                                                    ref mut m,
+                                                                ),
+                                                            ) = this.modal
+                                                            {
+                                                                m.error_msg = Some(format!(
+                                                                    "Could not open save dialog: {e}"
+                                                                ));
+                                                            }
+                                                        }
+                                                        _ => {}
+                                                    }
+                                                    cx.notify();
+                                                });
+                                            })
+                                            .detach();
+                                        } else if let Some(ref existing) = selected_path {
+                                            if pw.is_empty() {
+                                                if let Some(ActiveModal::VaultTransfer(ref mut m)) =
+                                                    this.modal
+                                                {
+                                                    m.error_msg = Some(
+                                                        "Enter the vault backup passphrase.".into(),
+                                                    );
+                                                }
+                                                cx.notify();
+                                                return;
+                                            }
+                                            let path = std::path::PathBuf::from(existing);
+                                            match vault_transfer::import_vault_file(
+                                                &this.core.db,
+                                                &path,
+                                                &pw,
+                                            ) {
+                                                Ok(s) => {
+                                                    this.modal = None;
+                                                    this.refresh_vault(cx);
+                                                    this.banner_info = Some(format!(
+                                                        "Imported {} hosts, {} keys, {} projects ({} skipped)",
+                                                        s.hosts, s.ssh_keys, s.projects, s.skipped
+                                                    ));
+                                                }
+                                                Err(e) => {
+                                                    if let Some(ActiveModal::VaultTransfer(
+                                                        ref mut m,
+                                                    )) = this.modal
+                                                    {
+                                                        m.error_msg = Some(e.to_string());
+                                                    }
+                                                }
+                                            }
+                                            cx.notify();
+                                        } else {
+                                            // No file picked yet: open native file picker right away!
+                                            let rx = cx.prompt_for_paths(PathPromptOptions {
+                                                files: true,
+                                                directories: false,
+                                                multiple: false,
+                                                prompt: Some(
+                                                    "Select Vault Backup (.tvex or .tvault)".into(),
+                                                ),
+                                            });
+                                            cx.spawn(async move |this, cx| {
+                                                let picked = rx.await;
+                                                let _ = this.update(cx, |this, cx| {
+                                                    match picked {
+                                                        Ok(Ok(Some(paths))) => {
+                                                            if let Some(path) =
+                                                                paths.into_iter().next()
+                                                            {
+                                                                if pw.is_empty() {
+                                                                    if let Some(
+                                                                        ActiveModal::VaultTransfer(
+                                                                            ref mut m,
+                                                                        ),
+                                                                    ) = this.modal
+                                                                    {
+                                                                        m.selected_path = Some(
+                                                                            path.to_string_lossy()
+                                                                                .to_string(),
+                                                                        );
+                                                                        m.error_msg = Some(
+                                                                            "File selected. Enter your passphrase and click Import Vault.".into(),
+                                                                        );
+                                                                    }
+                                                                } else {
+                                                                    match vault_transfer::import_vault_file(
+                                                                        &this.core.db,
+                                                                        &path,
+                                                                        &pw,
+                                                                    ) {
+                                                                        Ok(s) => {
+                                                                            this.modal = None;
+                                                                            this.refresh_vault(cx);
+                                                                            this.banner_info = Some(format!(
+                                                                                "Imported {} hosts, {} keys, {} projects ({} skipped)",
+                                                                                s.hosts, s.ssh_keys, s.projects, s.skipped
+                                                                            ));
+                                                                        }
+                                                                        Err(e) => {
+                                                                            if let Some(
+                                                                                ActiveModal::VaultTransfer(
+                                                                                    ref mut m,
+                                                                                ),
+                                                                            ) = this.modal
+                                                                            {
+                                                                                m.selected_path = Some(
+                                                                                    path.to_string_lossy()
+                                                                                        .to_string(),
+                                                                                );
+                                                                                m.error_msg = Some(
+                                                                                    e.to_string(),
+                                                                                );
+                                                                            }
+                                                                        }
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                        Ok(Err(e)) => {
+                                                            if let Some(
+                                                                ActiveModal::VaultTransfer(
+                                                                    ref mut m,
+                                                                ),
+                                                            ) = this.modal
+                                                            {
+                                                                m.error_msg = Some(format!(
+                                                                    "Could not open file picker: {e}"
+                                                                ));
+                                                            }
+                                                        }
+                                                        _ => {}
+                                                    }
+                                                    cx.notify();
+                                                });
+                                            })
+                                            .detach();
+                                        }
+                                    })),
+                            ),
+                    )
+                    .into_any_element()
+            }
+
+            ActiveModal::HostKeyVerify(prompt) => {
+                let req_save = prompt.request_id.clone();
+                let req_once = prompt.request_id.clone();
+                let req_reject = prompt.request_id.clone();
+                let is_mismatch = prompt.existing_fingerprint.is_some();
+
+                div()
+                    .w(px(520.))
+                    .p_5()
+                    .rounded_xl()
+                    .bg(theme::c(SURFACE))
+                    .border_2()
+                    .border_color(if is_mismatch {
+                        theme::c(DANGER)
+                    } else {
+                        theme::c(ACCENT)
+                    })
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .child(if is_mismatch {
+                                theme::icon(IconName::ShieldAlert, 18.0, DANGER_SOFT)
+                            } else {
+                                theme::icon(IconName::Shield, 18.0, WARN_SOFT)
+                            })
+                            .child(
+                                div()
+                                    .text_base()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(if is_mismatch {
+                                        theme::c(DANGER_SOFT)
+                                    } else {
+                                        theme::c(WARN_SOFT)
+                                    })
+                                    .child(if is_mismatch {
+                                        "WARNING: SSH HOST KEY CHANGED (POSSIBLE MITM)"
+                                    } else {
+                                        "Verify SSH Server Host Key"
+                                    }),
+                            ),
+                    )
+                    .child(div().text_xs().text_color(theme::c(SOFT)).child(format!(
+                        "Server: {}:{} ({})",
+                        prompt.host, prompt.port, prompt.algorithm
+                    )))
+                    .child(
+                        div()
+                            .p_3()
+                            .rounded_md()
+                            .bg(theme::c(CHROME))
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme::c(MUTED))
+                                    .child("Presented Fingerprint:"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_family(theme::mono_font())
+                                    .text_color(theme::c(FG))
+                                    .child(prompt.fingerprint.clone()),
+                            )
+                            .when_some(prompt.existing_fingerprint.clone(), |d, prev| {
+                                d.child(
+                                    div()
+                                        .mt_2()
+                                        .text_xs()
+                                        .text_color(theme::c(DANGER_SOFT))
+                                        .child("Previously Trusted Fingerprint:"),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_family(theme::mono_font())
+                                        .text_color(theme::c(DANGER_SOFT))
+                                        .child(prev),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .justify_end()
+                            .gap_2()
+                            .child(
+                                Button::new("hk-reject")
+                                    .danger()
+                                    .small()
+                                    .label("Reject Connection")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.core
+                                            .host_keys
+                                            .resolve(&req_reject, HostKeyDecision::Reject);
+                                        this.modal = None;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("hk-once")
+                                    .secondary()
+                                    .small()
+                                    .label("Trust Once")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.core
+                                            .host_keys
+                                            .resolve(&req_once, HostKeyDecision::TrustOnce);
+                                        this.modal = None;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("hk-save")
+                                    .primary()
+                                    .small()
+                                    .label("Trust & Save")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.core
+                                            .host_keys
+                                            .resolve(&req_save, HostKeyDecision::TrustAndSave);
+                                        this.modal = None;
+                                        this.refresh_vault(cx);
+                                    })),
+                            ),
+                    )
+                    .into_any_element()
+            }
+
+            ActiveModal::UnsavedClose(uc) => {
+                let target_tab = uc.target_tab_id.clone();
+                let target_tab_save = uc.target_tab_id.clone();
+                div()
+                    .w(px(440.))
+                    .p_5()
+                    .rounded_xl()
+                    .bg(theme::c(SURFACE))
+                    .border_1()
+                    .border_color(theme::c(LINE))
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_base()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::c(FG))
+                            .child("Unsaved Files"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme::c(MUTED))
+                            .child("The following files in the Files panel have unsaved changes:"),
+                    )
+                    .child(
+                        div()
+                            .p_2()
+                            .rounded_md()
+                            .bg(theme::c(CHROME))
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .children(uc.dirty_files.iter().map(|f| {
+                                div()
+                                    .text_xs()
+                                    .font_family(theme::mono_font())
+                                    .text_color(theme::c(ACCENT_SOFT))
+                                    .child(f.clone())
+                            })),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .justify_end()
+                            .gap_2()
+                            .child(
+                                Button::new("uc-cancel")
+                                    .ghost()
+                                    .small()
+                                    .label("Cancel")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.modal = None;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("uc-discard")
+                                    .danger()
+                                    .small()
+                                    .label("Discard & Close")
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.modal = None;
+                                        if let Some(ref tid) = target_tab {
+                                            this.force_close_tab(tid.clone(), cx);
+                                        } else {
+                                            window.remove_window();
+                                        }
+                                    })),
+                            )
+                            .child(
+                                Button::new("uc-save")
+                                    .primary()
+                                    .small()
+                                    .label("Save All & Close")
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        let ok = this
+                                            .save_all_dirty_files(target_tab_save.as_deref(), cx);
+                                        if ok {
+                                            this.modal = None;
+                                            if let Some(ref tid) = target_tab_save {
+                                                this.force_close_tab(tid.clone(), cx);
+                                            } else {
+                                                window.remove_window();
+                                            }
+                                        }
+                                    })),
+                            ),
+                    )
+                    .into_any_element()
+            }
+
+            ActiveModal::UpdateDetails => {
+                let (title, body, release_opt, downloaded_path) = match &self.updater_state {
+                    UpdaterUiState::Available(r) => (
+                        format!("Termivex v{} Available", r.version),
+                        if r.notes.is_empty() {
+                            "A new GitHub Release is available.".into()
+                        } else {
+                            r.notes.clone()
+                        },
+                        Some(r.clone()),
+                        None,
+                    ),
+                    UpdaterUiState::Downloading {
+                        release,
+                        progress_pct,
+                    } => (
+                        format!("Downloading v{} ({progress_pct}%)...", release.version),
+                        "Verifying SHA-256 checksum from GitHub Releases...".into(),
+                        None,
+                        None,
+                    ),
+                    UpdaterUiState::Downloaded { release, file_path } => (
+                        format!("v{} Downloaded & Verified", release.version),
+                        format!("Saved & SHA-256 verified at:\n{file_path}"),
+                        None,
+                        Some(file_path.clone()),
+                    ),
+                    UpdaterUiState::Error(e) => {
+                        ("Update Check Error".into(), e.clone(), None, None)
+                    }
+                    _ => (
+                        "Termivex is Up to Date".into(),
+                        format!(
+                            "You are running Termivex v{}, the latest available version.",
+                            env!("CARGO_PKG_VERSION")
+                        ),
+                        None,
+                        None,
+                    ),
+                };
+
+                div()
+                    .w(px(460.))
+                    .p_5()
+                    .rounded_xl()
+                    .bg(theme::c(SURFACE))
+                    .border_1()
+                    .border_color(theme::c(LINE))
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_base()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::c(FG))
+                            .child(title),
+                    )
+                    .child(
+                        div()
+                            .p_3()
+                            .rounded_md()
+                            .bg(theme::c(CHROME))
+                            .text_xs()
+                            .text_color(theme::c(SOFT))
+                            .child(body),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .justify_end()
+                            .gap_2()
+                            .child(
+                                Button::new("upd-close")
+                                    .ghost()
+                                    .small()
+                                    .label("Close")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.modal = None;
+                                        cx.notify();
+                                    })),
+                            )
+                            .when_some(release_opt, |d, rel| {
+                                let url = rel.html_url.clone();
+                                d.child(
+                                    Button::new("upd-open-gh")
+                                        .secondary()
+                                        .small()
+                                        .label("Open GitHub Release")
+                                        .on_click(cx.listener(move |_, _, _, cx| {
+                                            cx.open_url(&url);
+                                        })),
+                                )
+                                .when(
+                                    rel.asset_url.is_some(),
+                                    |d| {
+                                        d.child(
+                                            Button::new("upd-download")
+                                                .primary()
+                                                .small()
+                                                .label("Download & Verify")
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.download_release_update(rel.clone(), cx);
+                                                })),
+                                        )
+                                    },
+                                )
+                            })
+                            .when_some(downloaded_path, |d, p| {
+                                d.child(
+                                    Button::new("upd-open-folder")
+                                        .primary()
+                                        .small()
+                                        .label("Open Download Folder")
+                                        .on_click(cx.listener(move |_, _, _, cx| {
+                                            if let Some(parent) = std::path::Path::new(&p).parent()
+                                            {
+                                                cx.open_url(&format!(
+                                                    "file://{}",
+                                                    parent.display()
+                                                ));
+                                            }
+                                        })),
+                                )
+                            }),
+                    )
+                    .into_any_element()
+            }
+
+            ActiveModal::SshConfigList => div()
+                .w(px(520.))
+                .max_h(px(560.))
+                .p_5()
+                .rounded_xl()
+                .bg(theme::c(SURFACE))
+                .border_1()
+                .border_color(theme::c(LINE))
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_base()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme::c(FG))
+                                .child("~/.ssh/config Hosts"),
+                        )
+                        .child(
+                            Button::new("sshcfg-close")
+                                .ghost()
+                                .xsmall()
+                                .label("Close")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.modal = None;
+                                    cx.notify();
+                                })),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("sshcfg-list-scroll")
+                        .flex_1()
+                        .overflow_y_scroll()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .children(self.ssh_config_hosts.iter().map(|entry| {
+                            let alias = entry.alias.clone();
+                            div()
+                                .p_3()
+                                .rounded_lg()
+                                .bg(theme::c(CANVAS))
+                                .border_1()
+                                .border_color(theme::c(LINE))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme::c(FG))
+                                                .child(entry.alias.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_family(theme::mono_font())
+                                                .text_color(theme::c(INFO_SOFT))
+                                                .child(format!(
+                                                    "{}@{}:{}",
+                                                    entry.user.as_deref().unwrap_or("root"),
+                                                    entry.hostname,
+                                                    entry.port
+                                                )),
+                                        ),
+                                )
+                                .child(
+                                    Button::new(SharedString::from(format!(
+                                        "sshcfg-go-{}",
+                                        entry.alias
+                                    )))
+                                    .primary()
+                                    .xsmall()
+                                    .label("Connect")
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.modal = None;
+                                        this.connect_ssh_config_tab(alias.clone(), window, cx);
+                                    })),
+                                )
+                        })),
+                )
+                .into_any_element(),
+
+            ActiveModal::SftpHostPicker => {
+                self.render_sftp_host_picker_modal(cx).into_any_element()
+            }
+        };
+
+        Some(
+            div()
+                .id("modal-backdrop")
+                .absolute()
+                .inset_0()
+                .occlude()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(Hsla::from(Rgba {
+                    r: 0.0,
+                    g: 0.0,
+                    b: 0.0,
+                    a: 0.74,
+                }))
+                .on_scroll(|_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.close_modal(cx);
+                    }),
+                )
+                .child(
+                    div()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .on_scroll(|_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .child(card),
+                )
+                .into_any_element(),
+        )
+    }
+}

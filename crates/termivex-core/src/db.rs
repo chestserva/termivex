@@ -1,0 +1,1484 @@
+use crate::crypto::{
+    VaultCrypto, generate_ssh_keypair, inspect_private_key, load_or_create_vault_key,
+};
+use crate::error::{AppError, AppResult};
+use chrono::Utc;
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+use std::sync::Mutex;
+use uuid::Uuid;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HostGroup {
+    pub id: String,
+    pub name: String,
+    pub icon: String,
+    pub color: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HostConfig {
+    pub id: String,
+    pub label: String,
+    pub address: String,
+    pub port: u16,
+    pub username: String,
+    pub auth_method: String, // "password" | "key"
+    pub password: Option<String>,
+    pub ssh_key_id: Option<String>,
+    pub jump_host_id: Option<String>,
+    pub group_id: Option<String>,
+    pub tags: Vec<String>,
+    pub startup_command: Option<String>,
+    pub created_at: String,
+    pub last_connected_at: Option<String>,
+}
+
+/// Safe host projection for UI lists — never carries plaintext passwords.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HostSummary {
+    pub id: String,
+    pub label: String,
+    pub address: String,
+    pub port: u16,
+    pub username: String,
+    pub auth_method: String,
+    pub has_password: bool,
+    pub ssh_key_id: Option<String>,
+    pub jump_host_id: Option<String>,
+    pub group_id: Option<String>,
+    pub tags: Vec<String>,
+    pub startup_command: Option<String>,
+    pub created_at: String,
+    pub last_connected_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HostInput {
+    pub id: Option<String>,
+    pub label: String,
+    pub address: String,
+    pub port: u16,
+    pub username: String,
+    pub auth_method: String,
+    pub password: Option<String>,
+    pub ssh_key_id: Option<String>,
+    pub jump_host_id: Option<String>,
+    pub group_id: Option<String>,
+    pub tags: Vec<String>,
+    pub startup_command: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SshKeyRecord {
+    pub id: String,
+    pub label: String,
+    pub algorithm: String,
+    pub public_key: String,
+    pub fingerprint: String,
+    pub has_passphrase: bool,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct DecryptedSshKey {
+    pub id: String,
+    pub label: String,
+    pub private_key_pem: String,
+    pub passphrase: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PortForwardRule {
+    pub id: String,
+    pub label: String,
+    pub host_id: String,
+    pub forward_type: String, // "local" | "remote" | "dynamic"
+    pub bind_address: String,
+    pub bind_port: u16,
+    pub target_address: String,
+    pub target_port: u16,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PortForwardInput {
+    pub id: Option<String>,
+    pub label: String,
+    pub host_id: String,
+    pub forward_type: String,
+    pub bind_address: String,
+    pub bind_port: u16,
+    pub target_address: String,
+    pub target_port: u16,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SnippetRecord {
+    pub id: String,
+    pub label: String,
+    pub command: String,
+    pub category: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProjectRecord {
+    pub id: String,
+    pub name: String,
+    pub path: String,
+    pub shell: String, // "powershell" | "cmd" | "wsl" | "system"
+    pub created_at: String,
+    pub last_opened_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProjectInput {
+    pub id: Option<String>,
+    pub name: String,
+    pub path: String,
+    pub shell: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct KnownHostRecord {
+    pub host: String,
+    pub port: u16,
+    pub algorithm: String,
+    pub fingerprint: String,
+    pub first_seen_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostKeyLookup {
+    Matched,
+    Unknown,
+    Mismatch { existing_fingerprint: String },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PortableKey {
+    pub id: String,
+    pub label: String,
+    pub algorithm: String,
+    pub public_key: String,
+    pub fingerprint: String,
+    pub private_key_pem: String,
+    pub passphrase: Option<String>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VaultData {
+    pub groups: Vec<HostGroup>,
+    pub hosts: Vec<HostConfig>,
+    pub ssh_keys: Vec<PortableKey>,
+    pub port_forwards: Vec<PortForwardRule>,
+    pub snippets: Vec<SnippetRecord>,
+    pub projects: Vec<ProjectRecord>,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct TransferSummary {
+    pub groups: usize,
+    pub hosts: usize,
+    pub ssh_keys: usize,
+    pub port_forwards: usize,
+    pub snippets: usize,
+    pub projects: usize,
+    pub skipped: usize,
+}
+
+pub struct VaultDb {
+    conn: Mutex<Connection>,
+    crypto: VaultCrypto,
+}
+
+impl VaultDb {
+    /// Opens the production application vault, storing its 256-bit key in the OS Keyring
+    /// (falling back to a user-only restricted keyfile when headless).
+    pub fn open(db_path: PathBuf) -> AppResult<Self> {
+        Self::open_internal(db_path, true)
+    }
+
+    /// Opens an isolated vault backed by a local restricted keyfile (never touches OS keyring).
+    pub fn open_for_tests(db_path: PathBuf) -> AppResult<Self> {
+        Self::open_internal(db_path, false)
+    }
+
+    fn open_internal(db_path: PathBuf, use_os_keyring: bool) -> AppResult<Self> {
+        if let Some(parent) = db_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let key = load_or_create_vault_key(&db_path, use_os_keyring)?;
+        let conn = Connection::open(&db_path)?;
+        let crypto = VaultCrypto::from_raw_key(key);
+
+        let db = Self {
+            conn: Mutex::new(conn),
+            crypto,
+        };
+        db.init_schema()?;
+        Ok(db)
+    }
+
+    fn init_schema(&self) -> AppResult<()> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::Crypto("Database mutex poisoned".into()))?;
+
+        conn.execute_batch(
+            "
+            PRAGMA foreign_keys = ON;
+
+            CREATE TABLE IF NOT EXISTS groups (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                icon TEXT NOT NULL DEFAULT 'server',
+                color TEXT NOT NULL DEFAULT '#d97757',
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS ssh_keys (
+                id TEXT PRIMARY KEY,
+                label TEXT NOT NULL,
+                algorithm TEXT NOT NULL,
+                public_key TEXT NOT NULL,
+                private_key_enc TEXT NOT NULL,
+                passphrase_enc TEXT NOT NULL DEFAULT '',
+                fingerprint TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS hosts (
+                id TEXT PRIMARY KEY,
+                label TEXT NOT NULL,
+                address TEXT NOT NULL,
+                port INTEGER NOT NULL DEFAULT 22,
+                username TEXT NOT NULL DEFAULT 'root',
+                auth_method TEXT NOT NULL DEFAULT 'password',
+                password_enc TEXT NOT NULL DEFAULT '',
+                ssh_key_id TEXT,
+                jump_host_id TEXT,
+                group_id TEXT,
+                tags_json TEXT NOT NULL DEFAULT '[]',
+                startup_command TEXT,
+                created_at TEXT NOT NULL,
+                last_connected_at TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS port_forwards (
+                id TEXT PRIMARY KEY,
+                label TEXT NOT NULL,
+                host_id TEXT NOT NULL,
+                forward_type TEXT NOT NULL DEFAULT 'local',
+                bind_address TEXT NOT NULL DEFAULT '127.0.0.1',
+                bind_port INTEGER NOT NULL,
+                target_address TEXT NOT NULL DEFAULT '127.0.0.1',
+                target_port INTEGER NOT NULL DEFAULT 80,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS snippets (
+                id TEXT PRIMARY KEY,
+                label TEXT NOT NULL,
+                command TEXT NOT NULL,
+                category TEXT NOT NULL DEFAULT 'General',
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS projects (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                path TEXT NOT NULL,
+                shell TEXT NOT NULL DEFAULT 'system',
+                created_at TEXT NOT NULL,
+                last_opened_at TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS known_hosts (
+                host TEXT NOT NULL,
+                port INTEGER NOT NULL,
+                algorithm TEXT NOT NULL,
+                fingerprint TEXT NOT NULL,
+                first_seen_at TEXT NOT NULL,
+                PRIMARY KEY (host, port, algorithm)
+            );
+            ",
+        )?;
+
+        let snippet_count: i64 =
+            conn.query_row("SELECT COUNT(*) FROM snippets", [], |r| r.get(0))?;
+        if snippet_count == 0 {
+            let now = Utc::now().to_rfc3339();
+            let defaults = [
+                (
+                    "System Resource Overview",
+                    "uname -a && uptime && df -h && free -m",
+                    "Diagnostics",
+                ),
+                (
+                    "Active Listening Ports",
+                    "ss -tulpn || netstat -tulpn",
+                    "Networking",
+                ),
+                (
+                    "Docker Containers Status",
+                    "docker ps --format 'table {{.Names}}\\t{{.Status}}\\t{{.Ports}}'",
+                    "Docker",
+                ),
+                (
+                    "Tail Systemd Journal",
+                    "journalctl -xe -n 50 --no-pager",
+                    "Logs",
+                ),
+            ];
+            for (label, cmd, cat) in defaults {
+                conn.execute(
+                    "INSERT INTO snippets (id, label, command, category, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![Uuid::new_v4().to_string(), label, cmd, cat, &now],
+                )?;
+            }
+        }
+
+        Ok(())
+    }
+
+    // --- KNOWN HOSTS (SSH HOST KEY VERIFICATION / TOFU) ---
+    pub fn check_known_host(
+        &self,
+        host: &str,
+        port: u16,
+        algorithm: &str,
+        fingerprint: &str,
+    ) -> AppResult<HostKeyLookup> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::Crypto("Database mutex poisoned".into()))?;
+        let host_norm = host.trim().to_lowercase();
+        let existing: Option<String> = conn
+            .query_row(
+                "SELECT fingerprint FROM known_hosts WHERE host = ?1 AND port = ?2 AND algorithm = ?3",
+                params![&host_norm, port, algorithm],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match existing {
+            None => Ok(HostKeyLookup::Unknown),
+            Some(fp) if fp == fingerprint => Ok(HostKeyLookup::Matched),
+            Some(fp) => Ok(HostKeyLookup::Mismatch {
+                existing_fingerprint: fp,
+            }),
+        }
+    }
+
+    pub fn save_known_host(
+        &self,
+        host: &str,
+        port: u16,
+        algorithm: &str,
+        fingerprint: &str,
+    ) -> AppResult<()> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::Crypto("Database mutex poisoned".into()))?;
+        let host_norm = host.trim().to_lowercase();
+        let now = Utc::now().to_rfc3339();
+        conn.execute(
+            "INSERT INTO known_hosts (host, port, algorithm, fingerprint, first_seen_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(host, port, algorithm) DO UPDATE SET
+                fingerprint = excluded.fingerprint,
+                first_seen_at = excluded.first_seen_at",
+            params![&host_norm, port, algorithm, fingerprint, &now],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_known_hosts(&self) -> AppResult<Vec<KnownHostRecord>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::Crypto("Database mutex poisoned".into()))?;
+        let mut stmt = conn.prepare(
+            "SELECT host, port, algorithm, fingerprint, first_seen_at
+             FROM known_hosts ORDER BY host ASC, port ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(KnownHostRecord {
+                host: r.get(0)?,
+                port: r.get(1)?,
+                algorithm: r.get(2)?,
+                fingerprint: r.get(3)?,
+                first_seen_at: r.get(4)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn delete_known_host(&self, host: &str, port: u16, algorithm: &str) -> AppResult<()> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::Crypto("Database mutex poisoned".into()))?;
+        conn.execute(
+            "DELETE FROM known_hosts WHERE host = ?1 AND port = ?2 AND algorithm = ?3",
+            params![host.trim().to_lowercase(), port, algorithm],
+        )?;
+        Ok(())
+    }
+
+    // --- GROUPS ---
+    pub fn list_groups(&self) -> AppResult<Vec<HostGroup>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::Crypto("Database mutex poisoned".into()))?;
+        let mut stmt =
+            conn.prepare("SELECT id, name, icon, color, created_at FROM groups ORDER BY name ASC")?;
+        let rows = stmt.query_map([], |row| {
+            Ok(HostGroup {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                icon: row.get(2)?,
+                color: row.get(3)?,
+                created_at: row.get(4)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn save_group(
+        &self,
+        id: Option<String>,
+        name: String,
+        icon: String,
+        color: String,
+    ) -> AppResult<HostGroup> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::Crypto("Database mutex poisoned".into()))?;
+        let gid = id.unwrap_or_else(|| Uuid::new_v4().to_string());
+        let now = Utc::now().to_rfc3339();
+        conn.execute(
+            "INSERT INTO groups (id, name, icon, color, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(id) DO UPDATE SET name = excluded.name, icon = excluded.icon, color = excluded.color",
+            params![&gid, &name, &icon, &color, &now],
+        )?;
+        Ok(HostGroup {
+            id: gid,
+            name,
+            icon,
+            color,
+            created_at: now,
+        })
+    }
+
+    pub fn delete_group(&self, id: &str) -> AppResult<()> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::Crypto("Database mutex poisoned".into()))?;
+        conn.execute(
+            "UPDATE hosts SET group_id = NULL WHERE group_id = ?1",
+            params![id],
+        )?;
+        conn.execute("DELETE FROM groups WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    // --- HOSTS ---
+    /// Lists hosts without decrypting passwords (safe for UI display).
+    pub fn list_host_summaries(&self) -> AppResult<Vec<HostSummary>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::Crypto("Database mutex poisoned".into()))?;
+        let mut stmt = conn.prepare(
+            "SELECT id, label, address, port, username, auth_method, password_enc,
+                    ssh_key_id, jump_host_id, group_id, tags_json, startup_command,
+                    created_at, last_connected_at
+             FROM hosts ORDER BY label COLLATE NOCASE ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let password_enc: String = row.get(6)?;
+            let tags_json: String = row.get(10)?;
+            let tags: Vec<String> = serde_json::from_str(&tags_json).unwrap_or_default();
+            Ok(HostSummary {
+                id: row.get(0)?,
+                label: row.get(1)?,
+                address: row.get(2)?,
+                port: row.get(3)?,
+                username: row.get(4)?,
+                auth_method: row.get(5)?,
+                has_password: !password_enc.is_empty(),
+                ssh_key_id: row.get(7)?,
+                jump_host_id: row.get(8)?,
+                group_id: row.get(9)?,
+                tags,
+                startup_command: row.get(11)?,
+                created_at: row.get(12)?,
+                last_connected_at: row.get(13)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn list_hosts(&self) -> AppResult<Vec<HostConfig>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::Crypto("Database mutex poisoned".into()))?;
+        let mut stmt = conn.prepare(
+            "SELECT id, label, address, port, username, auth_method, password_enc,
+                    ssh_key_id, jump_host_id, group_id, tags_json, startup_command,
+                    created_at, last_connected_at
+             FROM hosts ORDER BY label COLLATE NOCASE ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, u16>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, String>(6)?,
+                row.get::<_, Option<String>>(7)?,
+                row.get::<_, Option<String>>(8)?,
+                row.get::<_, Option<String>>(9)?,
+                row.get::<_, String>(10)?,
+                row.get::<_, Option<String>>(11)?,
+                row.get::<_, String>(12)?,
+                row.get::<_, Option<String>>(13)?,
+            ))
+        })?;
+
+        let mut out = Vec::new();
+        for r in rows {
+            let (
+                id,
+                label,
+                address,
+                port,
+                username,
+                auth_method,
+                password_enc,
+                ssh_key_id,
+                jump_host_id,
+                group_id,
+                tags_json,
+                startup_command,
+                created_at,
+                last_connected_at,
+            ) = r?;
+            let dec_pw = if password_enc.is_empty() {
+                None
+            } else {
+                self.crypto.decrypt(&password_enc).ok()
+            };
+            let tags: Vec<String> = serde_json::from_str(&tags_json).unwrap_or_default();
+            out.push(HostConfig {
+                id,
+                label,
+                address,
+                port,
+                username,
+                auth_method,
+                password: dec_pw,
+                ssh_key_id,
+                jump_host_id,
+                group_id,
+                tags,
+                startup_command,
+                created_at,
+                last_connected_at,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Direct indexed single-row lookup (no full-table scan).
+    pub fn get_host(&self, id: &str) -> AppResult<HostConfig> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::Crypto("Database mutex poisoned".into()))?;
+        let row = conn
+            .query_row(
+                "SELECT id, label, address, port, username, auth_method, password_enc,
+                        ssh_key_id, jump_host_id, group_id, tags_json, startup_command,
+                        created_at, last_connected_at
+                 FROM hosts WHERE id = ?1",
+                params![id],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, u16>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, String>(5)?,
+                        row.get::<_, String>(6)?,
+                        row.get::<_, Option<String>>(7)?,
+                        row.get::<_, Option<String>>(8)?,
+                        row.get::<_, Option<String>>(9)?,
+                        row.get::<_, String>(10)?,
+                        row.get::<_, Option<String>>(11)?,
+                        row.get::<_, String>(12)?,
+                        row.get::<_, Option<String>>(13)?,
+                    ))
+                },
+            )
+            .optional()?;
+
+        let Some((
+            id,
+            label,
+            address,
+            port,
+            username,
+            auth_method,
+            password_enc,
+            ssh_key_id,
+            jump_host_id,
+            group_id,
+            tags_json,
+            startup_command,
+            created_at,
+            last_connected_at,
+        )) = row
+        else {
+            return Err(AppError::NotFound(format!("Host {id} not found")));
+        };
+
+        let dec_pw = if password_enc.is_empty() {
+            None
+        } else {
+            self.crypto.decrypt(&password_enc).ok()
+        };
+        let tags: Vec<String> = serde_json::from_str(&tags_json).unwrap_or_default();
+        Ok(HostConfig {
+            id,
+            label,
+            address,
+            port,
+            username,
+            auth_method,
+            password: dec_pw,
+            ssh_key_id,
+            jump_host_id,
+            group_id,
+            tags,
+            startup_command,
+            created_at,
+            last_connected_at,
+        })
+    }
+
+    pub fn save_host(&self, input: HostInput) -> AppResult<HostConfig> {
+        if input.address.trim().is_empty() {
+            return Err(AppError::InvalidInput(
+                "Host address cannot be empty".into(),
+            ));
+        }
+        let id = input.id.unwrap_or_else(|| Uuid::new_v4().to_string());
+        let now = Utc::now().to_rfc3339();
+        let password_enc = match &input.password {
+            Some(pw) if !pw.is_empty() => self.crypto.encrypt(pw)?,
+            _ => String::new(),
+        };
+        let tags_json = serde_json::to_string(&input.tags).unwrap_or_else(|_| "[]".into());
+
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::Crypto("Database mutex poisoned".into()))?;
+        conn.execute(
+            "INSERT INTO hosts (
+                id, label, address, port, username, auth_method, password_enc,
+                ssh_key_id, jump_host_id, group_id, tags_json, startup_command, created_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+            ON CONFLICT(id) DO UPDATE SET
+                label = excluded.label,
+                address = excluded.address,
+                port = excluded.port,
+                username = excluded.username,
+                auth_method = excluded.auth_method,
+                password_enc = CASE WHEN excluded.password_enc = '' THEN hosts.password_enc ELSE excluded.password_enc END,
+                ssh_key_id = excluded.ssh_key_id,
+                jump_host_id = excluded.jump_host_id,
+                group_id = excluded.group_id,
+                tags_json = excluded.tags_json,
+                startup_command = excluded.startup_command",
+            params![
+                &id,
+                input.label.trim(),
+                input.address.trim(),
+                input.port,
+                input.username.trim(),
+                &input.auth_method,
+                &password_enc,
+                &input.ssh_key_id,
+                &input.jump_host_id,
+                &input.group_id,
+                &tags_json,
+                &input.startup_command,
+                &now
+            ],
+        )?;
+        drop(conn);
+        self.get_host(&id)
+    }
+
+    pub fn touch_host_connected(&self, id: &str) -> AppResult<()> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::Crypto("Database mutex poisoned".into()))?;
+        let now = Utc::now().to_rfc3339();
+        conn.execute(
+            "UPDATE hosts SET last_connected_at = ?1 WHERE id = ?2",
+            params![now, id],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_host(&self, id: &str) -> AppResult<()> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::Crypto("Database mutex poisoned".into()))?;
+        conn.execute("DELETE FROM port_forwards WHERE host_id = ?1", params![id])?;
+        conn.execute(
+            "UPDATE hosts SET jump_host_id = NULL WHERE jump_host_id = ?1",
+            params![id],
+        )?;
+        conn.execute("DELETE FROM hosts WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    // --- SSH KEYS (KEYCHAIN) ---
+    pub fn list_ssh_keys(&self) -> AppResult<Vec<SshKeyRecord>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::Crypto("Database mutex poisoned".into()))?;
+        let mut stmt = conn.prepare(
+            "SELECT id, label, algorithm, public_key, passphrase_enc, fingerprint, created_at
+             FROM ssh_keys ORDER BY created_at DESC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let pass_enc: String = row.get(4)?;
+            Ok(SshKeyRecord {
+                id: row.get(0)?,
+                label: row.get(1)?,
+                algorithm: row.get(2)?,
+                public_key: row.get(3)?,
+                has_passphrase: !pass_enc.is_empty(),
+                fingerprint: row.get(5)?,
+                created_at: row.get(6)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn create_generated_ssh_key(
+        &self,
+        label: String,
+        algorithm: String,
+        comment: String,
+    ) -> AppResult<SshKeyRecord> {
+        let generated = generate_ssh_keypair(&algorithm, &comment)?;
+        let id = Uuid::new_v4().to_string();
+        let now = Utc::now().to_rfc3339();
+        let priv_enc = self.crypto.encrypt(&generated.private_key_pem)?;
+
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::Crypto("Database mutex poisoned".into()))?;
+        conn.execute(
+            "INSERT INTO ssh_keys (id, label, algorithm, public_key, private_key_enc, passphrase_enc, fingerprint, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, '', ?6, ?7)",
+            params![
+                &id,
+                label.trim(),
+                &generated.algorithm,
+                &generated.public_key,
+                &priv_enc,
+                &generated.fingerprint,
+                &now
+            ],
+        )?;
+
+        Ok(SshKeyRecord {
+            id,
+            label,
+            algorithm: generated.algorithm,
+            public_key: generated.public_key,
+            fingerprint: generated.fingerprint,
+            has_passphrase: false,
+            created_at: now,
+        })
+    }
+
+    pub fn import_ssh_key(
+        &self,
+        label: String,
+        private_key_pem: String,
+        passphrase: Option<String>,
+    ) -> AppResult<SshKeyRecord> {
+        let (algorithm, public_key, fingerprint) =
+            inspect_private_key(&private_key_pem, passphrase.as_deref())?;
+        let id = Uuid::new_v4().to_string();
+        let now = Utc::now().to_rfc3339();
+        let priv_enc = self.crypto.encrypt(private_key_pem.trim())?;
+        let pass_enc = match &passphrase {
+            Some(p) if !p.is_empty() => self.crypto.encrypt(p)?,
+            _ => String::new(),
+        };
+
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::Crypto("Database mutex poisoned".into()))?;
+        conn.execute(
+            "INSERT INTO ssh_keys (id, label, algorithm, public_key, private_key_enc, passphrase_enc, fingerprint, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                &id,
+                label.trim(),
+                &algorithm,
+                &public_key,
+                &priv_enc,
+                &pass_enc,
+                &fingerprint,
+                &now
+            ],
+        )?;
+
+        Ok(SshKeyRecord {
+            id,
+            label,
+            algorithm,
+            public_key,
+            fingerprint,
+            has_passphrase: !pass_enc.is_empty(),
+            created_at: now,
+        })
+    }
+
+    pub fn get_decrypted_ssh_key(&self, id: &str) -> AppResult<DecryptedSshKey> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::Crypto("Database mutex poisoned".into()))?;
+        let row: Option<(String, String, String)> = conn
+            .query_row(
+                "SELECT label, private_key_enc, passphrase_enc FROM ssh_keys WHERE id = ?1",
+                params![id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+
+        let (label, priv_enc, pass_enc) =
+            row.ok_or_else(|| AppError::NotFound(format!("SSH Key {id} not found")))?;
+        let private_key_pem = self.crypto.decrypt(&priv_enc)?;
+        let passphrase = if pass_enc.is_empty() {
+            None
+        } else {
+            Some(self.crypto.decrypt(&pass_enc)?)
+        };
+
+        Ok(DecryptedSshKey {
+            id: id.to_string(),
+            label,
+            private_key_pem,
+            passphrase,
+        })
+    }
+
+    pub fn delete_ssh_key(&self, id: &str) -> AppResult<()> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::Crypto("Database mutex poisoned".into()))?;
+        conn.execute(
+            "UPDATE hosts SET ssh_key_id = NULL WHERE ssh_key_id = ?1",
+            params![id],
+        )?;
+        conn.execute("DELETE FROM ssh_keys WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    // --- PORT FORWARDS ---
+    pub fn list_port_forwards(&self) -> AppResult<Vec<PortForwardRule>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::Crypto("Database mutex poisoned".into()))?;
+        let mut stmt = conn.prepare(
+            "SELECT id, label, host_id, forward_type, bind_address, bind_port, target_address, target_port, created_at
+             FROM port_forwards ORDER BY created_at DESC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(PortForwardRule {
+                id: row.get(0)?,
+                label: row.get(1)?,
+                host_id: row.get(2)?,
+                forward_type: row.get(3)?,
+                bind_address: row.get(4)?,
+                bind_port: row.get(5)?,
+                target_address: row.get(6)?,
+                target_port: row.get(7)?,
+                created_at: row.get(8)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn save_port_forward(&self, input: PortForwardInput) -> AppResult<PortForwardRule> {
+        let id = input.id.unwrap_or_else(|| Uuid::new_v4().to_string());
+        let now = Utc::now().to_rfc3339();
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::Crypto("Database mutex poisoned".into()))?;
+        conn.execute(
+            "INSERT INTO port_forwards (id, label, host_id, forward_type, bind_address, bind_port, target_address, target_port, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(id) DO UPDATE SET
+                label = excluded.label,
+                host_id = excluded.host_id,
+                forward_type = excluded.forward_type,
+                bind_address = excluded.bind_address,
+                bind_port = excluded.bind_port,
+                target_address = excluded.target_address,
+                target_port = excluded.target_port",
+            params![
+                &id,
+                input.label.trim(),
+                &input.host_id,
+                &input.forward_type,
+                input.bind_address.trim(),
+                input.bind_port,
+                input.target_address.trim(),
+                input.target_port,
+                &now
+            ],
+        )?;
+        Ok(PortForwardRule {
+            id,
+            label: input.label,
+            host_id: input.host_id,
+            forward_type: input.forward_type,
+            bind_address: input.bind_address,
+            bind_port: input.bind_port,
+            target_address: input.target_address,
+            target_port: input.target_port,
+            created_at: now,
+        })
+    }
+
+    pub fn delete_port_forward(&self, id: &str) -> AppResult<()> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::Crypto("Database mutex poisoned".into()))?;
+        conn.execute("DELETE FROM port_forwards WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    // --- SNIPPETS ---
+    pub fn list_snippets(&self) -> AppResult<Vec<SnippetRecord>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::Crypto("Database mutex poisoned".into()))?;
+        let mut stmt = conn.prepare(
+            "SELECT id, label, command, category, created_at FROM snippets ORDER BY label ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(SnippetRecord {
+                id: row.get(0)?,
+                label: row.get(1)?,
+                command: row.get(2)?,
+                category: row.get(3)?,
+                created_at: row.get(4)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn save_snippet(
+        &self,
+        id: Option<String>,
+        label: String,
+        command: String,
+        category: String,
+    ) -> AppResult<SnippetRecord> {
+        let sid = id.unwrap_or_else(|| Uuid::new_v4().to_string());
+        let now = Utc::now().to_rfc3339();
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::Crypto("Database mutex poisoned".into()))?;
+        conn.execute(
+            "INSERT INTO snippets (id, label, command, category, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(id) DO UPDATE SET
+                label = excluded.label,
+                command = excluded.command,
+                category = excluded.category",
+            params![&sid, label.trim(), command.trim(), category.trim(), &now],
+        )?;
+        Ok(SnippetRecord {
+            id: sid,
+            label,
+            command,
+            category,
+            created_at: now,
+        })
+    }
+
+    pub fn delete_snippet(&self, id: &str) -> AppResult<()> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::Crypto("Database mutex poisoned".into()))?;
+        conn.execute("DELETE FROM snippets WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    // --- PROJECTS ---
+    pub fn list_projects(&self) -> AppResult<Vec<ProjectRecord>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::Crypto("Database mutex poisoned".into()))?;
+        let mut stmt = conn.prepare(
+            "SELECT id, name, path, shell, created_at, last_opened_at FROM projects ORDER BY name COLLATE NOCASE ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(ProjectRecord {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                path: row.get(2)?,
+                shell: row.get(3)?,
+                created_at: row.get(4)?,
+                last_opened_at: row.get(5)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// Direct indexed single-row lookup (no full-table scan).
+    pub fn get_project(&self, id: &str) -> AppResult<ProjectRecord> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::Crypto("Database mutex poisoned".into()))?;
+        conn.query_row(
+            "SELECT id, name, path, shell, created_at, last_opened_at FROM projects WHERE id = ?1",
+            params![id],
+            |row| {
+                Ok(ProjectRecord {
+                    id: row.get(0)?,
+                    name: row.get(1)?,
+                    path: row.get(2)?,
+                    shell: row.get(3)?,
+                    created_at: row.get(4)?,
+                    last_opened_at: row.get(5)?,
+                })
+            },
+        )
+        .optional()?
+        .ok_or_else(|| AppError::NotFound(format!("Project {id} not found")))
+    }
+
+    pub fn save_project(&self, input: ProjectInput) -> AppResult<ProjectRecord> {
+        let name = input.name.trim();
+        let path = input.path.trim();
+        if name.is_empty() {
+            return Err(AppError::InvalidInput(
+                "Project name cannot be empty".into(),
+            ));
+        }
+        if path.is_empty() {
+            return Err(AppError::InvalidInput(
+                "Project folder cannot be empty".into(),
+            ));
+        }
+        let shell = match input.shell.as_str() {
+            "powershell" | "cmd" | "wsl" | "system" => input.shell.as_str(),
+            other => {
+                return Err(AppError::InvalidInput(format!(
+                    "Unsupported shell: {other}"
+                )));
+            }
+        };
+        if shell != "wsl" && !std::path::Path::new(path).is_dir() {
+            return Err(AppError::InvalidInput(format!("Folder not found: {path}")));
+        }
+
+        let id = input.id.unwrap_or_else(|| Uuid::new_v4().to_string());
+        let now = Utc::now().to_rfc3339();
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::Crypto("Database mutex poisoned".into()))?;
+        conn.execute(
+            "INSERT INTO projects (id, name, path, shell, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(id) DO UPDATE SET
+                name = excluded.name,
+                path = excluded.path,
+                shell = excluded.shell",
+            params![&id, name, path, shell, &now],
+        )?;
+        drop(conn);
+        self.get_project(&id)
+    }
+
+    pub fn touch_project_opened(&self, id: &str) -> AppResult<()> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::Crypto("Database mutex poisoned".into()))?;
+        conn.execute(
+            "UPDATE projects SET last_opened_at = ?1 WHERE id = ?2",
+            params![Utc::now().to_rfc3339(), id],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_project(&self, id: &str) -> AppResult<()> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::Crypto("Database mutex poisoned".into()))?;
+        conn.execute("DELETE FROM projects WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    // --- WHOLE-VAULT BACKUP ---
+    pub fn export_data(&self) -> AppResult<VaultData> {
+        let mut ssh_keys = Vec::new();
+        for key in self.list_ssh_keys()? {
+            let secret = self.get_decrypted_ssh_key(&key.id)?;
+            ssh_keys.push(PortableKey {
+                id: key.id,
+                label: key.label,
+                algorithm: key.algorithm,
+                public_key: key.public_key,
+                fingerprint: key.fingerprint,
+                private_key_pem: secret.private_key_pem,
+                passphrase: secret.passphrase,
+                created_at: key.created_at,
+            });
+        }
+        Ok(VaultData {
+            groups: self.list_groups()?,
+            hosts: self.list_hosts()?,
+            ssh_keys,
+            port_forwards: self.list_port_forwards()?,
+            snippets: self.list_snippets()?,
+            projects: self.list_projects()?,
+        })
+    }
+
+    pub fn import_data(&self, data: &VaultData) -> AppResult<TransferSummary> {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::Crypto("Database mutex poisoned".into()))?;
+        let tx = conn.transaction()?;
+        let mut summary = TransferSummary::default();
+
+        let id_exists = |table: &str, id: &str| -> AppResult<bool> {
+            let found: Option<i64> = tx
+                .query_row(
+                    &format!("SELECT 1 FROM {table} WHERE id = ?1"),
+                    params![id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            Ok(found.is_some())
+        };
+
+        for g in &data.groups {
+            if id_exists("groups", &g.id)? {
+                summary.skipped += 1;
+                continue;
+            }
+            tx.execute(
+                "INSERT INTO groups (id, name, icon, color, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![g.id, g.name, g.icon, g.color, g.created_at],
+            )?;
+            summary.groups += 1;
+        }
+
+        let mut key_ids: std::collections::HashMap<&str, String> = std::collections::HashMap::new();
+        for k in &data.ssh_keys {
+            let same_key: Option<String> = tx
+                .query_row(
+                    "SELECT id FROM ssh_keys WHERE id = ?1 OR fingerprint = ?2 LIMIT 1",
+                    params![k.id, k.fingerprint],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(local_id) = same_key {
+                key_ids.insert(&k.id, local_id);
+                summary.skipped += 1;
+                continue;
+            }
+            tx.execute(
+                "INSERT INTO ssh_keys (id, label, algorithm, public_key, private_key_enc, passphrase_enc, fingerprint, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    k.id,
+                    k.label,
+                    k.algorithm,
+                    k.public_key,
+                    self.crypto.encrypt(&k.private_key_pem)?,
+                    self.crypto.encrypt(k.passphrase.as_deref().unwrap_or(""))?,
+                    k.fingerprint,
+                    k.created_at
+                ],
+            )?;
+            summary.ssh_keys += 1;
+        }
+
+        for h in &data.hosts {
+            if id_exists("hosts", &h.id)? {
+                summary.skipped += 1;
+                continue;
+            }
+            let ssh_key_id = h
+                .ssh_key_id
+                .as_deref()
+                .map(|id| key_ids.get(id).map(String::as_str).unwrap_or(id));
+            tx.execute(
+                "INSERT INTO hosts (
+                    id, label, address, port, username, auth_method, password_enc, ssh_key_id,
+                    jump_host_id, group_id, tags_json, startup_command, created_at, last_connected_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                params![
+                    h.id,
+                    h.label,
+                    h.address,
+                    h.port,
+                    h.username,
+                    h.auth_method,
+                    self.crypto.encrypt(h.password.as_deref().unwrap_or(""))?,
+                    ssh_key_id,
+                    h.jump_host_id,
+                    h.group_id,
+                    serde_json::to_string(&h.tags).unwrap_or_else(|_| "[]".into()),
+                    h.startup_command,
+                    h.created_at,
+                    h.last_connected_at
+                ],
+            )?;
+            summary.hosts += 1;
+        }
+
+        for f in &data.port_forwards {
+            if id_exists("port_forwards", &f.id)? {
+                summary.skipped += 1;
+                continue;
+            }
+            tx.execute(
+                "INSERT INTO port_forwards (id, label, host_id, forward_type, bind_address, bind_port, target_address, target_port, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![
+                    f.id,
+                    f.label,
+                    f.host_id,
+                    f.forward_type,
+                    f.bind_address,
+                    f.bind_port,
+                    f.target_address,
+                    f.target_port,
+                    f.created_at
+                ],
+            )?;
+            summary.port_forwards += 1;
+        }
+
+        for s in &data.snippets {
+            let same: Option<i64> = tx
+                .query_row(
+                    "SELECT 1 FROM snippets WHERE id = ?1 OR (label = ?2 AND command = ?3)",
+                    params![s.id, s.label, s.command],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if same.is_some() {
+                summary.skipped += 1;
+                continue;
+            }
+            tx.execute(
+                "INSERT INTO snippets (id, label, command, category, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![s.id, s.label, s.command, s.category, s.created_at],
+            )?;
+            summary.snippets += 1;
+        }
+
+        for p in &data.projects {
+            if id_exists("projects", &p.id)? {
+                summary.skipped += 1;
+                continue;
+            }
+            tx.execute(
+                "INSERT INTO projects (id, name, path, shell, created_at, last_opened_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![p.id, p.name, p.path, p.shell, p.created_at, p.last_opened_at],
+            )?;
+            summary.projects += 1;
+        }
+
+        tx.commit()?;
+        Ok(summary)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_db() -> (VaultDb, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("termivex-test-{}", Uuid::new_v4()));
+        let db = VaultDb::open_for_tests(dir.join("vault.sqlite3")).expect("open db");
+        (db, dir)
+    }
+
+    #[test]
+    fn test_known_hosts_tofu_and_mismatch_detection() {
+        let (db, dir) = temp_db();
+        assert_eq!(
+            db.check_known_host("example.com", 22, "ssh-ed25519", "SHA256:aaa")
+                .unwrap(),
+            HostKeyLookup::Unknown
+        );
+        db.save_known_host("EXAMPLE.COM", 22, "ssh-ed25519", "SHA256:aaa")
+            .unwrap();
+        assert_eq!(
+            db.check_known_host("example.com", 22, "ssh-ed25519", "SHA256:aaa")
+                .unwrap(),
+            HostKeyLookup::Matched
+        );
+        assert_eq!(
+            db.check_known_host("example.com", 22, "ssh-ed25519", "SHA256:bbb")
+                .unwrap(),
+            HostKeyLookup::Mismatch {
+                existing_fingerprint: "SHA256:aaa".into()
+            }
+        );
+        assert_eq!(db.list_known_hosts().unwrap().len(), 1);
+        db.delete_known_host("example.com", 22, "ssh-ed25519")
+            .unwrap();
+        assert!(db.list_known_hosts().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn test_project_save_list_update_delete() {
+        let (db, dir) = temp_db();
+        let folder = dir.to_string_lossy().to_string();
+
+        let saved = db
+            .save_project(ProjectInput {
+                id: None,
+                name: "  termivex-dev ".into(),
+                path: folder.clone(),
+                shell: "powershell".into(),
+            })
+            .expect("save");
+        assert_eq!(saved.name, "termivex-dev");
+        assert_eq!(db.list_projects().unwrap().len(), 1);
+
+        let renamed = db
+            .save_project(ProjectInput {
+                id: Some(saved.id.clone()),
+                name: "renamed".into(),
+                path: folder,
+                shell: "cmd".into(),
+            })
+            .expect("update");
+        assert_eq!(renamed.name, "renamed");
+        assert_eq!(renamed.shell, "cmd");
+        assert_eq!(renamed.created_at, saved.created_at);
+
+        db.touch_project_opened(&saved.id).unwrap();
+        assert!(db.get_project(&saved.id).unwrap().last_opened_at.is_some());
+
+        db.delete_project(&saved.id).unwrap();
+        assert!(db.list_projects().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn test_host_summary_hides_password_and_get_host_returns_it() {
+        let (db, dir) = temp_db();
+        let saved = db
+            .save_host(HostInput {
+                id: None,
+                label: "prod".into(),
+                address: "10.0.0.10".into(),
+                port: 22,
+                username: "ops".into(),
+                auth_method: "password".into(),
+                password: Some("s3cret".into()),
+                ssh_key_id: None,
+                jump_host_id: None,
+                group_id: None,
+                tags: vec!["prod".into()],
+                startup_command: None,
+            })
+            .unwrap();
+        let summaries = db.list_host_summaries().unwrap();
+        assert_eq!(summaries.len(), 1);
+        assert!(summaries[0].has_password);
+        assert_eq!(
+            db.get_host(&saved.id).unwrap().password.as_deref(),
+            Some("s3cret")
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}

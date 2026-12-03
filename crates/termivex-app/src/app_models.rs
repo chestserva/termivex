@@ -1,0 +1,177 @@
+use crate::files_panel::FilesPanelView;
+use crate::terminal_view::TerminalView;
+use gpui_kit::Entity;
+use gpui_kit::component::input::{InputState, TextareaState};
+use termivex_core::events::HostKeyPrompt;
+use termivex_core::sftp_manager::SftpEntry;
+use termivex_updater::ReleaseInfo;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NavSection {
+    Hosts,
+    Projects,
+    Sftp,
+    Keychain,
+    PortForward,
+    Snippets,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TabKind {
+    Local { shell: String },
+    Ssh { host_id: String },
+    SshConfig { alias: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TabStatus {
+    Connecting,
+    Connected,
+    Disconnected,
+    Error(String),
+}
+
+pub struct WorkspaceTab {
+    pub id: String,
+    pub session_id: Option<String>,
+    pub title: String,
+    pub subtitle: String,
+    pub kind: TabKind,
+    pub status: TabStatus,
+    pub cwd: Option<String>,
+    pub files_open: bool,
+    pub terminal: Entity<TerminalView>,
+    pub files_panel: Entity<FilesPanelView>,
+}
+
+pub struct HostFormModal {
+    pub editing_id: Option<String>,
+    pub label: Entity<InputState>,
+    pub address: Entity<InputState>,
+    pub port: Entity<InputState>,
+    pub username: Entity<InputState>,
+    pub auth_method: String, // "password" | "key"
+    pub password: Entity<InputState>,
+    pub ssh_key_id: Option<String>,
+    pub jump_host_id: Option<String>,
+    pub group_id: Option<String>,
+    pub tags: Entity<InputState>,
+    pub startup_command: Entity<InputState>,
+}
+
+pub struct GroupFormModal {
+    pub name: Entity<InputState>,
+    pub color: String,
+}
+
+pub struct ProjectFormModal {
+    pub editing_id: Option<String>,
+    pub name: Entity<InputState>,
+    pub path: Entity<InputState>,
+    pub shell: String,
+}
+
+pub struct KeyGenFormModal {
+    pub label: Entity<InputState>,
+    pub algorithm: String,
+    pub comment: Entity<InputState>,
+}
+
+pub struct KeyImportFormModal {
+    pub label: Entity<InputState>,
+    pub pem: Entity<TextareaState>,
+    pub passphrase: Entity<InputState>,
+}
+
+pub struct KeyExportFormModal {
+    /// `None` = backup all keys to a folder, `Some((id, label))` = export single key
+    pub target: Option<(String, String)>,
+    pub passphrase: Entity<InputState>,
+    pub confirm_passphrase: Entity<InputState>,
+}
+
+pub struct ForwardFormModal {
+    pub label: Entity<InputState>,
+    pub host_id: String,
+    pub host_picker_open: bool,
+    pub host_search: Entity<InputState>,
+    pub forward_type: String, // "local" | "remote" | "dynamic"
+    pub bind_address: Entity<InputState>,
+    pub bind_port: Entity<InputState>,
+    pub target_address: Entity<InputState>,
+    pub target_port: Entity<InputState>,
+}
+
+pub struct SnippetFormModal {
+    pub label: Entity<InputState>,
+    pub category: Entity<InputState>,
+    pub command: Entity<TextareaState>,
+}
+
+pub struct VaultTransferModal {
+    pub mode: VaultTransferMode,
+    pub selected_path: Option<String>,
+    pub passphrase: Entity<InputState>,
+    pub confirm_passphrase: Entity<InputState>,
+    pub error_msg: Option<String>,
+    pub busy: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VaultTransferMode {
+    Export,
+    Import,
+}
+
+pub struct UnsavedCloseModal {
+    pub target_tab_id: Option<String>, // None = closing entire window
+    pub dirty_files: Vec<String>,
+}
+
+pub enum ActiveModal {
+    HostForm(HostFormModal),
+    GroupForm(GroupFormModal),
+    ProjectForm(ProjectFormModal),
+    KeyGen(KeyGenFormModal),
+    KeyImport(KeyImportFormModal),
+    KeyExport(KeyExportFormModal),
+    ForwardForm(ForwardFormModal),
+    SnippetForm(SnippetFormModal),
+    VaultTransfer(VaultTransferModal),
+    HostKeyVerify(HostKeyPrompt),
+    UnsavedClose(UnsavedCloseModal),
+    UpdateDetails,
+    SshConfigList,
+    SftpHostPicker,
+}
+
+#[derive(Debug, Clone)]
+pub enum UpdaterUiState {
+    Idle,
+    Checking,
+    Available(ReleaseInfo),
+    Downloading {
+        release: ReleaseInfo,
+        progress_pct: u8,
+    },
+    Downloaded {
+        release: ReleaseInfo,
+        file_path: String,
+    },
+    Error(String),
+}
+
+pub struct SftpUiState {
+    pub local_path: String,
+    pub local_entries: Vec<SftpEntry>,
+    pub selected_local: Option<SftpEntry>,
+    pub selected_host_id: Option<String>,
+    pub sftp_id: Option<String>,
+    pub remote_path: String,
+    pub remote_entries: Vec<SftpEntry>,
+    pub selected_remote: Option<SftpEntry>,
+    pub busy: bool,
+    pub status: Option<String>,
+    pub new_dir_input: Entity<InputState>,
+    pub host_search_input: Entity<InputState>,
+}
