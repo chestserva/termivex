@@ -39,7 +39,8 @@ There is no Electron, no WebView2/WebKitGTK, and no Node.js runtime — just a s
 - Automatic tab close on shell/SSH exit (`exit` / `Ctrl+D`) with unsaved-file protection when the Files Panel has pending edits.
 
 ### Native SSH Client (`russh`) & `~/.ssh/config` Integration
-- **One-click connect** directly from full-width Vault Host cards or your automatically discovered **`~/.ssh/config`** hosts.
+- **One-click connect** directly from full-width Vault Host cards or your automatically discovered **`~/.ssh/config`** hosts (with `Include`, wildcard inheritance, `ProxyJump`, and `ProxyCommand` support).
+- **SSH Client Import Wizard**: Migrate existing hosts, folder groups, jump-host chains, and SSH keys from **OpenSSH (`~/.ssh/config`)**, **PuTTY** (Windows `.reg` exports & `~/.putty/sessions/`), **MobaXterm** (`.mxtsessions`), and **WindTerm** (`user.sessions`) with duplicate detection, key import or path-linking, dry-run preview, and a detailed summary report. *(Termius users can export via `termius export-ssh-config` and import with OpenSSH Config.)*
 - Multi-hop **ProxyJump** chains (up to 5 hops) and cross-platform **`ProxyCommand`** support, including **Cloudflare Tunnel (`cloudflared`)** on Linux, macOS, and Windows.
 - Quick-connect omnibar (`ssh user@host[:port]` or `~/.ssh/config` alias), host grouping, tags, password/key auth, and startup commands.
 

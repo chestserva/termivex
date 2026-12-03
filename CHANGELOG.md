@@ -2,6 +2,12 @@
 
 All notable changes to **Termivex** will be documented in this file.
 
+## [Unreleased]
+
+### Added
+- **SSH Client Import Wizard**: Import hosts, groups/folders, `ProxyJump` chains, and SSH keys from **OpenSSH Config** (`Include`, wildcards, negation, quoting, `ProxyJump`, `ProxyCommand`, `IdentityFile`), **PuTTY** (UTF-8 / UTF-16 LE `.reg` exports & `~/.putty/sessions/`), **MobaXterm** (`.mxtsessions`), and **WindTerm** (`user.sessions`). Includes duplicate detection by `(host, port, user)`, choice to import keys into Keychain (fingerprint-deduplicated) or link by filesystem path, dry-run mode, and a per-host summary report.
+- **Linked Identity Files & Vault `ProxyCommand`**: Backward-compatible SQLite migration adding nullable `identity_file_path` and `proxy_command` columns to `hosts`, preserving full compatibility with existing vaults and `.tvex`/`.tvault` backups.
+
 ## [0.3.1] - 2026-12-03
 
 ### Added
