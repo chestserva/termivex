@@ -1,0 +1,44 @@
+# Maintainer: chestserva <https://github.com/chestserva/termivex>
+pkgname=termivex
+pkgver=0.3.0
+pkgrel=1
+pkgdesc="Native GPU-accelerated SSH client, SFTP manager, keychain, port forwarding & terminal workspace"
+arch=('x86_64')
+url="https://github.com/chestserva/termivex"
+license=('MIT')
+depends=('vulkan-icd-loader' 'libxkbcommon' 'libxcb' 'wayland' 'fontconfig' 'openssh')
+makedepends=('rust' 'cargo' 'pkgconf')
+options=('!lto' '!debug')
+source=("${pkgname}-${pkgver}.tar.gz::${url}/archive/refs/tags/v${pkgver}.tar.gz")
+sha256sums=('SKIP')
+
+prepare() {
+  cd "${srcdir}/${pkgname}-${pkgver}"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+  cd "${srcdir}/${pkgname}-${pkgver}"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo build --frozen --release --bin termivex
+}
+
+check() {
+  cd "${srcdir}/${pkgname}-${pkgver}"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo test --frozen --workspace --exclude termivex
+}
+
+package() {
+  cd "${srcdir}/${pkgname}-${pkgver}"
+  install -Dm755 target/release/termivex "${pkgdir}/usr/bin/termivex"
+  install -Dm644 packaging/arch/termivex.desktop "${pkgdir}/usr/share/applications/termivex.desktop"
+  install -Dm644 assets/icons/32x32.png "${pkgdir}/usr/share/icons/hicolor/32x32/apps/termivex.png"
+  install -Dm644 assets/icons/64x64.png "${pkgdir}/usr/share/icons/hicolor/64x64/apps/termivex.png"
+  install -Dm644 assets/icons/128x128.png "${pkgdir}/usr/share/icons/hicolor/128x128/apps/termivex.png"
+  install -Dm644 assets/icons/256x256.png "${pkgdir}/usr/share/icons/hicolor/256x256/apps/termivex.png"
+  install -Dm644 LICENSE "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+}

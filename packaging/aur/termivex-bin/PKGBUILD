@@ -1,0 +1,24 @@
+# Maintainer: chestserva <https://github.com/chestserva/termivex>
+pkgname=termivex-bin
+pkgver=0.3.0
+pkgrel=1
+pkgdesc="Native GPU-accelerated SSH client, SFTP manager, keychain, port forwarding & terminal workspace (prebuilt binary)"
+arch=('x86_64')
+url="https://github.com/chestserva/termivex"
+license=('MIT')
+depends=('vulkan-icd-loader' 'libxkbcommon' 'libxcb' 'wayland' 'fontconfig' 'openssh')
+provides=('termivex')
+conflicts=('termivex')
+source=("${url}/releases/download/v${pkgver}/termivex-${pkgver}-linux-x86_64.tar.gz")
+sha256sums=('SKIP')
+
+package() {
+  cd "${srcdir}/termivex-${pkgver}-linux-x86_64"
+  install -Dm755 termivex "${pkgdir}/usr/bin/termivex"
+  install -Dm644 termivex.desktop "${pkgdir}/usr/share/applications/termivex.desktop"
+  install -Dm644 icons/32x32.png "${pkgdir}/usr/share/icons/hicolor/32x32/apps/termivex.png"
+  install -Dm644 icons/64x64.png "${pkgdir}/usr/share/icons/hicolor/64x64/apps/termivex.png"
+  install -Dm644 icons/128x128.png "${pkgdir}/usr/share/icons/hicolor/128x128/apps/termivex.png"
+  install -Dm644 icons/256x256.png "${pkgdir}/usr/share/icons/hicolor/256x256/apps/termivex.png"
+  install -Dm644 LICENSE "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+}

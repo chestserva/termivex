@@ -244,7 +244,23 @@ fn pick_platform_asset(assets: &[GhAsset]) -> Option<&GhAsset> {
     let patterns: &[&str] = if cfg!(target_os = "windows") {
         &["setup.exe", "windows-x86_64.zip", ".msi", ".exe"]
     } else if cfg!(target_os = "macos") {
-        &[".dmg", "macos", "darwin"]
+        if cfg!(target_arch = "aarch64") {
+            &[
+                "macos-aarch64.dmg",
+                "macos-aarch64.tar.gz",
+                ".dmg",
+                "macos",
+                "darwin",
+            ]
+        } else {
+            &[
+                "macos-x86_64.dmg",
+                "macos-x86_64.tar.gz",
+                ".dmg",
+                "macos",
+                "darwin",
+            ]
+        }
     } else {
         &[".AppImage", "linux-x86_64.tar.gz", ".deb", ".pkg.tar.zst"]
     };

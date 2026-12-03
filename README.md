@@ -90,9 +90,14 @@ crates/
 ## Installation
 
 ### Prebuilt Binaries
-Download the latest release for **Linux** or **Windows** from the [GitHub Releases](https://github.com/chestserva/termivex/releases) page.
+Download the latest release for **Linux**, **Windows**, **macOS (Apple Silicon & Intel)**, or **Arch Linux (`.pkg.tar.zst`)** from the [GitHub Releases](https://github.com/chestserva/termivex/releases) page.
 
 ### Arch Linux / CachyOS
+Install directly from the release package:
+```bash
+sudo pacman -U termivex-*-x86_64.pkg.tar.zst
+```
+Or build locally from source:
 ```bash
 git clone https://github.com/chestserva/termivex.git
 cd termivex/packaging/arch

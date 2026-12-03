@@ -26,23 +26,50 @@ jobs:
           sudo apt-get install -y \
             libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libxcb-render0-dev \
             libxcb-shape0-dev libxcb-xfixes0-dev libwayland-dev libfontconfig1-dev \
-            libfreetype-dev libasound2-dev pkg-config libvulkan-dev
+            libfreetype-dev libasound2-dev pkg-config libvulkan-dev libdbus-1-dev
       - name: Build release binary
         run: cargo build --release --bin termivex
-      - name: Package tarball
+      - name: Package Linux tarball
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
+          if [ "$VERSION" = "main" ] || [ -z "$VERSION" ]; then
+            VERSION="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)"
+          fi
           STAGE="termivex-${VERSION}-linux-x86_64"
           mkdir -p "$STAGE/icons"
           cp target/release/termivex "$STAGE/"
           cp packaging/arch/termivex.desktop "$STAGE/"
-          cp assets/icons/128x128.png "$STAGE/icons/termivex.png"
+          cp assets/icons/32x32.png "$STAGE/icons/32x32.png"
+          cp assets/icons/64x64.png "$STAGE/icons/64x64.png"
+          cp assets/icons/128x128.png "$STAGE/icons/128x128.png"
+          cp assets/icons/256x256.png "$STAGE/icons/256x256.png"
           cp LICENSE README.md "$STAGE/"
           tar -czf "${STAGE}.tar.gz" "$STAGE"
       - uses: actions/upload-artifact@v4
         with:
           name: release-linux
           path: termivex-*-linux-x86_64.tar.gz
+
+  build-arch:
+    name: Build Arch Linux Package (x86_64)
+    runs-on: ubuntu-latest
+    container:
+      image: archlinux:base-devel
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Arch build dependencies
+        run: |
+          pacman -Syu --noconfirm --needed \
+            rust pkgconf vulkan-icd-loader libxkbcommon libxcb wayland fontconfig openssh git dbus
+      - name: Build Arch package (.pkg.tar.zst)
+        run: |
+          useradd -m builder
+          chown -R builder:builder .
+          su - builder -c "cd '$PWD/packaging/arch' && makepkg -f --noconfirm --nocheck"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-arch
+          path: packaging/arch/termivex-*.pkg.tar.zst
 
   build-windows:
     name: Build Windows (x86_64)
@@ -53,10 +80,13 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Build release binary
         run: cargo build --release --bin termivex
-      - name: Package zip
+      - name: Package Windows zip
         shell: pwsh
         run: |
           $version = $env:GITHUB_REF_NAME.TrimStart('v')
+          if ([string]::IsNullOrWhiteSpace($version) -or $version -eq "main") {
+            $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+          }
           $stage = "termivex-$version-windows-x86_64"
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
           Copy-Item target/release/termivex.exe "$stage/"
@@ -67,9 +97,85 @@ jobs:
           name: release-windows
           path: termivex-*-windows-x86_64.zip
 
+  build-macos:
+    name: Build macOS (${{ matrix.arch }})
+    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: aarch64
+            target: aarch64-apple-darwin
+          - arch: x86_64
+            target: x86_64-apple-darwin
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+      - name: Build release binary
+        run: cargo build --release --target ${{ matrix.target }} --bin termivex
+      - name: Bundle .app & .dmg
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          if [ "$VERSION" = "main" ] || [ -z "$VERSION" ]; then
+            VERSION="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)"
+          fi
+          APP="Termivex.app"
+          mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+          cp "target/${{ matrix.target }}/release/termivex" "$APP/Contents/MacOS/termivex"
+          chmod +x "$APP/Contents/MacOS/termivex"
+
+          # Generate .icns from PNG icon set
+          mkdir -p termivex.iconset
+          cp assets/icons/32x32.png termivex.iconset/icon_32x32.png
+          cp assets/icons/64x64.png termivex.iconset/icon_32x32@2x.png
+          cp assets/icons/128x128.png termivex.iconset/icon_128x128.png
+          cp assets/icons/256x256.png termivex.iconset/icon_128x128@2x.png
+          cp assets/icons/256x256.png termivex.iconset/icon_256x256.png
+          cp assets/icons/512x512.png termivex.iconset/icon_256x256@2x.png
+          cp assets/icons/512x512.png termivex.iconset/icon_512x512.png
+          iconutil -c icns termivex.iconset -o "$APP/Contents/Resources/termivex.icns" || true
+
+          cat > "$APP/Contents/Info.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleName</key><string>Termivex</string>
+            <key>CFBundleDisplayName</key><string>Termivex</string>
+            <key>CFBundleIdentifier</key><string>com.chestserva.termivex</string>
+            <key>CFBundleVersion</key><string>${VERSION}</string>
+            <key>CFBundleShortVersionString</key><string>${VERSION}</string>
+            <key>CFBundleExecutable</key><string>termivex</string>
+            <key>CFBundleIconFile</key><string>termivex</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>LSMinimumSystemVersion</key><string>12.0</string>
+            <key>NSHighResolutionCapable</key><true/>
+          </dict>
+          </plist>
+          EOF
+
+          # Create DMG + tarball
+          DMG_STAGE="dmg-stage"
+          mkdir -p "$DMG_STAGE"
+          cp -R "$APP" "$DMG_STAGE/"
+          ln -s /Applications "$DMG_STAGE/Applications"
+          hdiutil create -volname "Termivex ${VERSION}" -srcfolder "$DMG_STAGE" -ov -format UDZO \
+            "Termivex-${VERSION}-macos-${{ matrix.arch }}.dmg"
+          tar -czf "termivex-${VERSION}-macos-${{ matrix.arch }}.tar.gz" "$APP" LICENSE README.md
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-macos-${{ matrix.arch }}
+          path: |
+            Termivex-*-macos-${{ matrix.arch }}.dmg
+            termivex-*-macos-${{ matrix.arch }}.tar.gz
+
   publish:
     name: Publish GitHub Release
-    needs: [build-linux, build-windows]
+    needs: [build-linux, build-arch, build-windows, build-macos]
+    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
