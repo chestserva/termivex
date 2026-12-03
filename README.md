@@ -128,6 +128,16 @@ cargo test --workspace --exclude termivex
 
 ---
 
+## Acknowledgments
+
+Termivex is made possible by the Rust open-source ecosystem. Special thanks to the authors and maintainers of:
+
+- **[Alacritty (`alacritty_terminal`)](https://github.com/alacritty/alacritty)** *(Apache-2.0)* — VT100/xterm terminal emulation engine
+- **[Zed GPUI](https://github.com/zed-industries/zed)** & **[gpui-kit](https://crates.io/crates/gpui-kit)** *(Apache-2.0)* — GPU-accelerated native Rust UI framework and components
+- **[russh](https://github.com/Eugeny/russh)** & **[russh-sftp](https://crates.io/crates/russh-sftp)** *(Apache-2.0)* — Pure-Rust async SSH and SFTP protocol implementation
+- **[portable-pty (WezTerm)](https://github.com/wezterm/wezterm)** *(MIT)* — Cross-platform native PTY support
+- **[Lucide Icons](https://lucide.dev)** *(ISC)* — Crisp monochrome vector iconography
+
 ## Contributing
 
 Contributions, bug reports, and feature suggestions are welcome. Please review [CONTRIBUTING.md](CONTRIBUTING.md) before opening a pull request.
