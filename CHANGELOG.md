@@ -2,6 +2,12 @@
 
 All notable changes to **Termivex** will be documented in this file.
 
+## [0.3.1] - 2026-12-03
+
+### Added
+- **1-Click Update & Restart**: In-app updater now streams live download progress (percentage + MB), verifies `SHA256SUMS.txt`, atomically replaces the running executable or macOS `.app` bundle, and relaunches Termivex automatically (with a `sudo pacman -U` copy-command fallback for system-managed Linux installs).
+- **Windows NSIS Installer (`-setup.exe`)**: Per-user NSIS installer (`%LOCALAPPDATA%\Programs\Termivex`, no admin/UAC prompt required) with Start Menu & Desktop shortcuts, Add/Remove Programs entry, uninstaller, embedded Windows `.ico` resource, and silent `/S /RELAUNCH` self-update support.
+
 ## [0.3.0] - 2026-12-03
 
 ### Added

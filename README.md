@@ -54,7 +54,7 @@ There is no Electron, no WebView2/WebKitGTK, and no Node.js runtime — just a s
 - **Port Forwarding & SOCKS5 Tunnels**: Manage Local (`-L`), Remote (`-R`), and Dynamic SOCKS5 (`-D`) tunnels over Vault or `~/.ssh/config` hosts with live connection counts and transfer metrics.
 - **Projects**: Bookmark local workspaces and open a terminal directly inside the project directory in one click.
 - **Command Snippets**: Save reusable shell commands and copy or execute them straight into the active terminal.
-- **GitHub Releases Auto-Updater**: Checks GitHub Releases with ETag caching and verifies downloaded binaries against `SHA256SUMS.txt`.
+- **1-Click GitHub Releases Auto-Updater**: Checks GitHub Releases with ETag caching, streams live download progress, verifies SHA-256 checksums against `SHA256SUMS.txt`, and performs 1-click self-update & restart on Linux, macOS (`.app`), and Windows (NSIS).
 
 ---
 
@@ -90,7 +90,7 @@ crates/
 ## Installation
 
 ### Prebuilt Binaries
-Download the latest release for **Linux**, **Windows**, **macOS (Apple Silicon & Intel)**, or **Arch Linux (`.pkg.tar.zst`)** from the [GitHub Releases](https://github.com/chestserva/termivex/releases) page.
+Download the latest release for **Windows (NSIS installer)**, **macOS (Apple Silicon & Intel `.dmg`)**, **Linux (`.tar.gz`)**, or **Arch Linux (`.pkg.tar.zst`)** from the [GitHub Releases](https://github.com/chestserva/termivex/releases) page.
 
 ### Arch Linux / CachyOS
 Install directly from the release package:

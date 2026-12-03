@@ -1,6 +1,6 @@
 # Maintainer: chestserva <https://github.com/chestserva/termivex>
 pkgname=termivex-bin
-pkgver=0.3.0
+pkgver=0.3.1
 pkgrel=1
 pkgdesc="Native GPU-accelerated SSH client, SFTP manager, keychain, port forwarding & terminal workspace (prebuilt binary)"
 arch=('x86_64')

@@ -8,7 +8,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.3.0"
+version = "0.3.1"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/chestserva/termivex"
@@ -50,6 +50,9 @@ alacritty_terminal = "0.26.0"
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "json", "stream"] }
 semver = "1.0.28"
 sha2 = "0.11.3"
+flate2 = "1.1"
+tar = "0.4"
+zip = { version = "2", default-features = false, features = ["deflate"] }
 
 # GPUI native desktop UI (unified umbrella crate: gpui + gpui-platform + gpui-base + gpui-component + assets)
 gpui-kit = { version = "0.12.0", features = [

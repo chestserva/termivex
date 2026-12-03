@@ -2269,48 +2269,110 @@ impl TermivexApp {
             }
 
             ActiveModal::UpdateDetails => {
-                let (title, body, release_opt, downloaded_path) = match &self.updater_state {
-                    UpdaterUiState::Available(r) => (
-                        format!("Termivex v{} Available", r.version),
-                        if r.notes.is_empty() {
-                            "A new GitHub Release is available.".into()
-                        } else {
-                            r.notes.clone()
-                        },
-                        Some(r.clone()),
-                        None,
-                    ),
-                    UpdaterUiState::Downloading {
-                        release,
-                        progress_pct,
-                    } => (
-                        format!("Downloading v{} ({progress_pct}%)...", release.version),
-                        "Verifying SHA-256 checksum from GitHub Releases...".into(),
-                        None,
-                        None,
-                    ),
-                    UpdaterUiState::Downloaded { release, file_path } => (
-                        format!("v{} Downloaded & Verified", release.version),
-                        format!("Saved & SHA-256 verified at:\n{file_path}"),
-                        None,
-                        Some(file_path.clone()),
-                    ),
-                    UpdaterUiState::Error(e) => {
-                        ("Update Check Error".into(), e.clone(), None, None)
-                    }
-                    _ => (
-                        "Termivex is Up to Date".into(),
-                        format!(
-                            "You are running Termivex v{}, the latest available version.",
-                            env!("CARGO_PKG_VERSION")
+                let can_self_replace = matches!(
+                    termivex_updater::detect_install_capability(),
+                    termivex_updater::InstallCapability::SelfReplaceable
+                );
+
+                let (title, body, release_opt, progress_opt, downloaded_opt, show_retry) =
+                    match &self.updater_state {
+                        UpdaterUiState::Checking => (
+                            "Checking for Updates...".into(),
+                            format!(
+                                "Current version: v{}. Querying latest release...",
+                                env!("CARGO_PKG_VERSION")
+                            ),
+                            None,
+                            None,
+                            None,
+                            false,
                         ),
-                        None,
-                        None,
-                    ),
+                        UpdaterUiState::Available(r) => (
+                            format!("Termivex v{} Available", r.version),
+                            if r.notes.is_empty() {
+                                "A new release is ready to install.".into()
+                            } else {
+                                r.notes.clone()
+                            },
+                            Some(r.clone()),
+                            None,
+                            None,
+                            false,
+                        ),
+                        UpdaterUiState::Downloading {
+                            release,
+                            progress_pct,
+                            downloaded_bytes,
+                            total_bytes,
+                        } => {
+                            let size_info = if *total_bytes > 0 {
+                                format!(
+                                    "{:.1} / {:.1} MB",
+                                    *downloaded_bytes as f64 / 1_048_576.0,
+                                    *total_bytes as f64 / 1_048_576.0
+                                )
+                            } else {
+                                format!("{:.1} MB", *downloaded_bytes as f64 / 1_048_576.0)
+                            };
+                            (
+                                format!("Downloading v{} ({progress_pct}%)...", release.version),
+                                format!(
+                                    "Downloaded {size_info}. SHA-256 checksum will be verified automatically before installing."
+                                ),
+                                None,
+                                Some((*progress_pct, false)),
+                                None,
+                                false,
+                            )
+                        }
+                        UpdaterUiState::Installing { release } => (
+                            format!("Installing v{}...", release.version),
+                            "Extracting verified binary and restarting Termivex...".into(),
+                            None,
+                            Some((100, true)),
+                            None,
+                            false,
+                        ),
+                        UpdaterUiState::Downloaded {
+                            release,
+                            file_path,
+                            command_hint,
+                        } => (
+                            format!("v{} Downloaded & Verified", release.version),
+                            format!("Saved & SHA-256 verified at:\n{file_path}"),
+                            None,
+                            None,
+                            Some((file_path.clone(), command_hint.clone())),
+                            false,
+                        ),
+                        UpdaterUiState::Error(e) => {
+                            ("Update Error".into(), e.clone(), None, None, None, true)
+                        }
+                        UpdaterUiState::Idle => (
+                            "Termivex is Up to Date".into(),
+                            format!(
+                                "You are running Termivex v{}, the latest available version.",
+                                env!("CARGO_PKG_VERSION")
+                            ),
+                            None,
+                            None,
+                            None,
+                            true,
+                        ),
+                    };
+
+                let is_busy = matches!(
+                    self.updater_state,
+                    UpdaterUiState::Downloading { .. } | UpdaterUiState::Installing { .. }
+                );
+                let primary_label = if can_self_replace {
+                    "Update & Restart"
+                } else {
+                    "Download & Verify"
                 };
 
                 div()
-                    .w(px(460.))
+                    .w(px(500.))
                     .p_5()
                     .rounded_xl()
                     .bg(theme::c(SURFACE))
@@ -2328,6 +2390,10 @@ impl TermivexApp {
                     )
                     .child(
                         div()
+                            .id("upd-notes-scroll")
+                            .max_h(px(240.))
+                            .min_h_0()
+                            .overflow_y_scroll()
                             .p_3()
                             .rounded_md()
                             .bg(theme::c(CHROME))
@@ -2335,50 +2401,128 @@ impl TermivexApp {
                             .text_color(theme::c(SOFT))
                             .child(body),
                     )
+                    .when_some(progress_opt, |d, (pct, installing)| {
+                        let fill_w = if installing {
+                            1.0_f32
+                        } else {
+                            (pct as f32 / 100.0).clamp(0.02, 1.0)
+                        };
+                        d.child(
+                            div()
+                                .w_full()
+                                .h(px(6.))
+                                .rounded_full()
+                                .bg(theme::c(CHROME))
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .h_full()
+                                        .w(relative(fill_w))
+                                        .rounded_full()
+                                        .bg(theme::c(ACCENT)),
+                                ),
+                        )
+                    })
+                    .when(
+                        release_opt.is_some() && !can_self_replace,
+                        |d| {
+                            d.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme::c(MUTED))
+                                    .child("Installed in a system-managed path — Termivex will download & verify the package for you to install."),
+                            )
+                        },
+                    )
+                    .when_some(
+                        downloaded_opt
+                            .as_ref()
+                            .and_then(|(_, hint)| hint.clone()),
+                        |d, cmd| {
+                            d.child(
+                                div()
+                                    .p_2p5()
+                                    .rounded_md()
+                                    .bg(theme::c(CANVAS))
+                                    .border_1()
+                                    .border_color(theme::c(LINE))
+                                    .font_family(theme::mono_font())
+                                    .text_xs()
+                                    .text_color(theme::c(FG))
+                                    .child(cmd),
+                            )
+                        },
+                    )
                     .child(
                         div()
                             .flex()
                             .flex_row()
                             .justify_end()
                             .gap_2()
-                            .child(
-                                Button::new("upd-close")
-                                    .ghost()
-                                    .small()
-                                    .label("Close")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.modal = None;
-                                        cx.notify();
-                                    })),
-                            )
+                            .when(!is_busy, |d| {
+                                d.child(
+                                    Button::new("upd-close")
+                                        .ghost()
+                                        .small()
+                                        .label("Close")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.modal = None;
+                                            cx.notify();
+                                        })),
+                                )
+                            })
+                            .when(show_retry, |d| {
+                                d.child(
+                                    Button::new("upd-check-again")
+                                        .secondary()
+                                        .small()
+                                        .label("Check Again")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.check_github_updates(cx);
+                                        })),
+                                )
+                            })
                             .when_some(release_opt, |d, rel| {
                                 let url = rel.html_url.clone();
                                 d.child(
                                     Button::new("upd-open-gh")
                                         .secondary()
                                         .small()
-                                        .label("Open GitHub Release")
+                                        .label("Release Notes")
                                         .on_click(cx.listener(move |_, _, _, cx| {
                                             cx.open_url(&url);
                                         })),
                                 )
-                                .when(
-                                    rel.asset_url.is_some(),
-                                    |d| {
-                                        d.child(
-                                            Button::new("upd-download")
-                                                .primary()
-                                                .small()
-                                                .label("Download & Verify")
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.download_release_update(rel.clone(), cx);
-                                                })),
-                                        )
-                                    },
-                                )
+                                .when(rel.asset_url.is_some(), |d| {
+                                    d.child(
+                                        Button::new("upd-install")
+                                            .primary()
+                                            .small()
+                                            .label(primary_label)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.install_release_update(rel.clone(), cx);
+                                            })),
+                                    )
+                                })
                             })
-                            .when_some(downloaded_path, |d, p| {
-                                d.child(
+                            .when_some(downloaded_opt, |d, (p, hint)| {
+                                d.when_some(hint, |d, cmd| {
+                                    d.child(
+                                        Button::new("upd-copy-cmd")
+                                            .secondary()
+                                            .small()
+                                            .label("Copy Command")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.write_to_clipboard(
+                                                    gpui::ClipboardItem::new_string(cmd.clone()),
+                                                );
+                                                this.banner_info =
+                                                    Some("Install command copied to clipboard.".into());
+                                                cx.notify();
+                                            })),
+                                    )
+                                })
+                                .child(
                                     Button::new("upd-open-folder")
                                         .primary()
                                         .small()

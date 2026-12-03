@@ -80,26 +80,40 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Build release binary
         run: cargo build --release --bin termivex
-      - name: Package Windows zip
+      - name: Build Windows NSIS installer
         shell: pwsh
         run: |
           $version = $env:GITHUB_REF_NAME.TrimStart('v')
           if ([string]::IsNullOrWhiteSpace($version) -or $version -eq "main") {
             $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
           }
-          $stage = "termivex-$version-windows-x86_64"
-          New-Item -ItemType Directory -Force -Path $stage | Out-Null
-          Copy-Item target/release/termivex.exe "$stage/"
-          Copy-Item LICENSE, README.md "$stage/"
-          Compress-Archive -Path "$stage/*" -DestinationPath "$stage.zip" -Force
+          $makensis = (Get-Command makensis -ErrorAction SilentlyContinue)?.Source
+          if (-not $makensis -and (Test-Path "C:\Program Files (x86)\NSIS\makensis.exe")) {
+            $makensis = "C:\Program Files (x86)\NSIS\makensis.exe"
+          }
+          if (-not $makensis) {
+            choco install nsis -y
+            $makensis = "C:\Program Files (x86)\NSIS\makensis.exe"
+          }
+          $root = (Get-Location).Path
+          $outFile = Join-Path $root "Termivex-$version-windows-x86_64-setup.exe"
+          & $makensis `
+            "/DAPP_VERSION=$version" `
+            "/DBIN_PATH=$(Join-Path $root 'target\release\termivex.exe')" `
+            "/DICON_PATH=$(Join-Path $root 'assets\icons\icon.ico')" `
+            "/DLICENSE_PATH=$(Join-Path $root 'LICENSE')" `
+            "/DREADME_PATH=$(Join-Path $root 'README.md')" `
+            "/DOUT_FILE=$outFile" `
+            "packaging\windows\installer.nsi"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - uses: actions/upload-artifact@v4
         with:
           name: release-windows
-          path: termivex-*-windows-x86_64.zip
+          path: Termivex-*-windows-x86_64-setup.exe
 
   build-macos:
     name: Build macOS (aarch64 + x86_64)
-    runs-on: macos-latest
+    runs-on: macos-14
     env:
       MACOSX_DEPLOYMENT_TARGET: "12.0"
     steps:
@@ -213,7 +227,7 @@ jobs:
               Download `Termivex-*-macos-aarch64.dmg` (M1/M2/M3/M4) or `Termivex-*-macos-x86_64.dmg` (Intel), open it, and drag **Termivex.app** to **Applications**.
               > If macOS shows an unsigned app warning, run: `xattr -cr /Applications/Termivex.app`
             - **Windows (`x86_64`)**:
-              Download `termivex-*-windows-x86_64.zip`, extract, and launch `termivex.exe`.
+              Download `Termivex-*-windows-x86_64-setup.exe` and run the installer (per-user install, no admin/UAC prompt required).
 
             ### Verify Checksums
             ```bash

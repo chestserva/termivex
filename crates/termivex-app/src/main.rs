@@ -31,7 +31,10 @@ use termivex_core::events::CoreEvent;
 use termivex_core::forward_manager::PortForwardStatus;
 use termivex_core::pty_manager::{SshConfigHost, parse_user_ssh_config};
 use termivex_core::{CoreState, sftp_manager};
-use termivex_updater::{GitHubUpdater, ReleaseInfo, UpdateCheckResult};
+use termivex_updater::{
+    GitHubUpdater, InstallOutcome, ReleaseInfo, UpdateCheckResult, cleanup_stale_update_files,
+    install_and_relaunch,
+};
 use uuid::Uuid;
 
 pub struct TermivexApp {
@@ -195,6 +198,7 @@ impl TermivexApp {
             _keystroke_sub: keystroke_sub,
         };
 
+        cleanup_stale_update_files();
         app.refresh_vault(cx);
         app.start_event_loop(cx);
         app.start_status_poller(cx);
@@ -316,37 +320,122 @@ impl TermivexApp {
         .detach();
     }
 
-    pub fn download_release_update(&mut self, release: ReleaseInfo, cx: &mut Context<Self>) {
+    pub fn install_release_update(&mut self, release: ReleaseInfo, cx: &mut Context<Self>) {
         self.updater_state = UpdaterUiState::Downloading {
             release: release.clone(),
             progress_pct: 0,
+            downloaded_bytes: 0,
+            total_bytes: 0,
         };
         cx.notify();
         let rt = self.rt.clone();
         let rel_clone = release.clone();
         let dest = termivex_core::default_app_data_dir().join("updates");
+        let (prog_tx, mut prog_rx) = tokio::sync::watch::channel((0u64, 0u64));
+
+        // Stream live download progress into GPUI state
+        let rel_for_prog = release.clone();
+        cx.spawn(async move |this, cx| {
+            let mut last_pct: u8 = 0;
+            while prog_rx.changed().await.is_ok() {
+                let (done, total) = *prog_rx.borrow();
+                let pct = done
+                    .saturating_mul(100)
+                    .checked_div(total)
+                    .unwrap_or(0)
+                    .min(100) as u8;
+                if pct != last_pct || done == total {
+                    last_pct = pct;
+                    let rel = rel_for_prog.clone();
+                    let still_downloading = this
+                        .update(cx, |this, cx| {
+                            if matches!(this.updater_state, UpdaterUiState::Downloading { .. }) {
+                                this.updater_state = UpdaterUiState::Downloading {
+                                    release: rel,
+                                    progress_pct: pct,
+                                    downloaded_bytes: done,
+                                    total_bytes: total,
+                                };
+                                cx.notify();
+                                true
+                            } else {
+                                false
+                            }
+                        })
+                        .unwrap_or(false);
+                    if !still_downloading {
+                        break;
+                    }
+                }
+            }
+        })
+        .detach();
 
         cx.spawn(async move |this, cx| {
-            let res = rt
+            let dl_res = rt
                 .spawn(async move {
                     let updater = GitHubUpdater::for_termivex();
                     updater
-                        .download_and_verify(&rel_clone, &dest, |_done, _total| {})
+                        .download_and_verify(&rel_clone, &dest, move |done, total| {
+                            let _ = prog_tx.send((done, total));
+                        })
                         .await
                 })
                 .await;
-            let _ = this.update(cx, |this, cx| {
-                match res {
-                    Ok(Ok(path)) => {
-                        this.updater_state = UpdaterUiState::Downloaded {
-                            release,
-                            file_path: path.to_string_lossy().to_string(),
-                        };
-                    }
-                    Ok(Err(e)) => this.updater_state = UpdaterUiState::Error(e.to_string()),
-                    Err(e) => this.updater_state = UpdaterUiState::Error(e.to_string()),
+
+            let archive_path = match dl_res {
+                Ok(Ok(path)) => path,
+                Ok(Err(e)) => {
+                    let _ = this.update(cx, |this, cx| {
+                        this.updater_state = UpdaterUiState::Error(e.to_string());
+                        cx.notify();
+                    });
+                    return;
                 }
+                Err(e) => {
+                    let _ = this.update(cx, |this, cx| {
+                        this.updater_state = UpdaterUiState::Error(e.to_string());
+                        cx.notify();
+                    });
+                    return;
+                }
+            };
+
+            let rel_for_install = release.clone();
+            let _ = this.update(cx, |this, cx| {
+                this.updater_state = UpdaterUiState::Installing {
+                    release: rel_for_install,
+                };
                 cx.notify();
+            });
+
+            let install_res = rt
+                .spawn_blocking(move || install_and_relaunch(&archive_path))
+                .await;
+
+            let _ = this.update(cx, |this, cx| match install_res {
+                Ok(Ok(InstallOutcome::ReplacedAndRelaunched { .. })) => {
+                    cx.quit();
+                }
+                Ok(Ok(InstallOutcome::ManualInstallRequired {
+                    archive_path,
+                    command_hint,
+                })) => {
+                    this.updater_state = UpdaterUiState::Downloaded {
+                        release,
+                        file_path: archive_path.to_string_lossy().to_string(),
+                        command_hint,
+                    };
+                    cx.notify();
+                }
+                Ok(Err(e)) => {
+                    this.updater_state = UpdaterUiState::Error(e.to_string());
+                    cx.notify();
+                }
+                Err(e) => {
+                    this.updater_state = UpdaterUiState::Error(e.to_string());
+                    cx.notify();
+                }
             });
         })
         .detach();
@@ -700,6 +789,7 @@ impl TermivexApp {
             UpdaterUiState::Downloading { progress_pct, .. } => {
                 Some(format!("Downloading {progress_pct}%"))
             }
+            UpdaterUiState::Installing { .. } => Some("Installing...".into()),
             UpdaterUiState::Downloaded { release, .. } => {
                 Some(format!("Install v{}", release.version))
             }

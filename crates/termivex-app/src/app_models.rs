@@ -153,10 +153,16 @@ pub enum UpdaterUiState {
     Downloading {
         release: ReleaseInfo,
         progress_pct: u8,
+        downloaded_bytes: u64,
+        total_bytes: u64,
+    },
+    Installing {
+        release: ReleaseInfo,
     },
     Downloaded {
         release: ReleaseInfo,
         file_path: String,
+        command_hint: Option<String>,
     },
     Error(String),
 }

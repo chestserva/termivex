@@ -3,6 +3,13 @@
 //! Replaces Cloudflare R2 / Tauri updater with direct GitHub Releases API checks,
 //! ETag caching (HTTP 304 costs zero rate-limit quota), and SHA-256 checksum verification.
 
+pub mod install;
+
+pub use install::{
+    InstallCapability, InstallOutcome, cleanup_stale_update_files, detect_install_capability,
+    install_and_relaunch,
+};
+
 use futures::StreamExt;
 use reqwest::header::{ETAG, IF_NONE_MATCH, USER_AGENT};
 use semver::Version;
@@ -31,6 +38,9 @@ pub enum UpdaterError {
 
     #[error("SHA-256 verification failed: expected {expected}, got {actual}")]
     ChecksumMismatch { expected: String, actual: String },
+
+    #[error("Install error: {0}")]
+    Install(String),
 }
 
 #[derive(Debug, Clone)]
@@ -148,7 +158,13 @@ impl GitHubUpdater {
             return Ok(UpdateCheckResult::UpToDate);
         }
 
-        let selected = pick_platform_asset(&release.assets);
+        let prefer_arch_pkg = matches!(
+            detect_install_capability(),
+            InstallCapability::PackageManaged {
+                manager_hint: Some(ref m)
+            } if m == "pacman"
+        );
+        let selected = pick_platform_asset(&release.assets, prefer_arch_pkg);
         let sha256sums_url = release
             .assets
             .iter()
@@ -240,29 +256,39 @@ impl GitHubUpdater {
     }
 }
 
-fn pick_platform_asset(assets: &[GhAsset]) -> Option<&GhAsset> {
+fn pick_platform_asset(assets: &[GhAsset], prefer_arch_pkg: bool) -> Option<&GhAsset> {
     let patterns: &[&str] = if cfg!(target_os = "windows") {
-        &["setup.exe", "windows-x86_64.zip", ".msi", ".exe"]
+        &[
+            "windows-x86_64-setup.exe",
+            "setup.exe",
+            "windows-x86_64.zip",
+            ".msi",
+            ".exe",
+        ]
     } else if cfg!(target_os = "macos") {
         if cfg!(target_arch = "aarch64") {
             &[
-                "macos-aarch64.dmg",
                 "macos-aarch64.tar.gz",
+                "macos-aarch64.dmg",
+                ".tar.gz",
                 ".dmg",
                 "macos",
                 "darwin",
             ]
         } else {
             &[
-                "macos-x86_64.dmg",
                 "macos-x86_64.tar.gz",
+                "macos-x86_64.dmg",
+                ".tar.gz",
                 ".dmg",
                 "macos",
                 "darwin",
             ]
         }
+    } else if prefer_arch_pkg {
+        &[".pkg.tar.zst", "linux-x86_64.tar.gz", ".AppImage", ".deb"]
     } else {
-        &[".AppImage", "linux-x86_64.tar.gz", ".deb", ".pkg.tar.zst"]
+        &["linux-x86_64.tar.gz", ".AppImage", ".pkg.tar.zst", ".deb"]
     };
 
     for pat in patterns {
