@@ -7,6 +7,7 @@ pub mod error;
 pub mod events;
 pub mod files;
 pub mod forward_manager;
+pub mod importer;
 pub mod key_export;
 pub mod pty_manager;
 pub mod sftp_manager;
