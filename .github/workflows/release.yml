@@ -60,7 +60,7 @@ jobs:
       - name: Install Arch build dependencies
         run: |
           pacman -Syu --noconfirm --needed \
-            rust pkgconf vulkan-icd-loader libxkbcommon libxcb wayland fontconfig openssh git dbus
+            rust pkgconf vulkan-icd-loader libxkbcommon libxkbcommon-x11 libxcb wayland fontconfig freetype2 openssh git dbus
       - name: Build Arch package (.pkg.tar.zst)
         run: |
           useradd -m builder
@@ -98,36 +98,29 @@ jobs:
           path: termivex-*-windows-x86_64.zip
 
   build-macos:
-    name: Build macOS (${{ matrix.arch }})
+    name: Build macOS (aarch64 + x86_64)
     runs-on: macos-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: aarch64
-            target: aarch64-apple-darwin
-          - arch: x86_64
-            target: x86_64-apple-darwin
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "12.0"
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
       - uses: Swatinem/rust-cache@v2
-      - name: Build release binary
-        run: cargo build --release --target ${{ matrix.target }} --bin termivex
-      - name: Bundle .app & .dmg
+      - name: Build macOS release binaries
         run: |
+          cargo build --release --target aarch64-apple-darwin --bin termivex
+          cargo build --release --target x86_64-apple-darwin --bin termivex
+      - name: Bundle .app, .dmg & .tar.gz
+        run: |
+          set -euo pipefail
           VERSION="${GITHUB_REF_NAME#v}"
           if [ "$VERSION" = "main" ] || [ -z "$VERSION" ]; then
             VERSION="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)"
           fi
-          APP="Termivex.app"
-          mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-          cp "target/${{ matrix.target }}/release/termivex" "$APP/Contents/MacOS/termivex"
-          chmod +x "$APP/Contents/MacOS/termivex"
 
-          # Generate .icns from PNG icon set
+          # Generate .icns once from PNG icon set
           mkdir -p termivex.iconset
           cp assets/icons/32x32.png termivex.iconset/icon_32x32.png
           cp assets/icons/64x64.png termivex.iconset/icon_32x32@2x.png
@@ -136,9 +129,22 @@ jobs:
           cp assets/icons/256x256.png termivex.iconset/icon_256x256.png
           cp assets/icons/512x512.png termivex.iconset/icon_256x256@2x.png
           cp assets/icons/512x512.png termivex.iconset/icon_512x512.png
-          iconutil -c icns termivex.iconset -o "$APP/Contents/Resources/termivex.icns" || true
+          iconutil -c icns termivex.iconset -o termivex.icns || true
 
-          cat > "$APP/Contents/Info.plist" <<EOF
+          for entry in "aarch64:aarch64-apple-darwin" "x86_64:x86_64-apple-darwin"; do
+            ARCH="${entry%%:*}"
+            TARGET="${entry##*:}"
+            WORK="macos-${ARCH}-stage"
+            APP="${WORK}/Termivex.app"
+            rm -rf "$WORK"
+            mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+            cp "target/${TARGET}/release/termivex" "$APP/Contents/MacOS/termivex"
+            chmod +x "$APP/Contents/MacOS/termivex"
+            if [ -f termivex.icns ]; then
+              cp termivex.icns "$APP/Contents/Resources/termivex.icns"
+            fi
+
+            cat > "$APP/Contents/Info.plist" <<EOF
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
           <plist version="1.0">
@@ -157,20 +163,20 @@ jobs:
           </plist>
           EOF
 
-          # Create DMG + tarball
-          DMG_STAGE="dmg-stage"
-          mkdir -p "$DMG_STAGE"
-          cp -R "$APP" "$DMG_STAGE/"
-          ln -s /Applications "$DMG_STAGE/Applications"
-          hdiutil create -volname "Termivex ${VERSION}" -srcfolder "$DMG_STAGE" -ov -format UDZO \
-            "Termivex-${VERSION}-macos-${{ matrix.arch }}.dmg"
-          tar -czf "termivex-${VERSION}-macos-${{ matrix.arch }}.tar.gz" "$APP" LICENSE README.md
+            DMG_STAGE="${WORK}/dmg-stage"
+            mkdir -p "$DMG_STAGE"
+            cp -R "$APP" "$DMG_STAGE/"
+            ln -s /Applications "$DMG_STAGE/Applications"
+            hdiutil create -volname "Termivex ${VERSION}" -srcfolder "$DMG_STAGE" -ov -format UDZO \
+              "Termivex-${VERSION}-macos-${ARCH}.dmg"
+            tar -C "$WORK" -czf "termivex-${VERSION}-macos-${ARCH}.tar.gz" Termivex.app
+          done
       - uses: actions/upload-artifact@v4
         with:
-          name: release-macos-${{ matrix.arch }}
+          name: release-macos
           path: |
-            Termivex-*-macos-${{ matrix.arch }}.dmg
-            termivex-*-macos-${{ matrix.arch }}.tar.gz
+            Termivex-*-macos-*.dmg
+            termivex-*-macos-*.tar.gz
 
   publish:
     name: Publish GitHub Release
@@ -189,4 +195,28 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
+          body: |
+            ## Termivex ${{ github.ref_name }}
+
+            Native, 100% pure Rust + GPU-accelerated SSH client, SFTP browser, encrypted keychain vault, port forwarding manager, snippets library, and terminal emulator.
+
+            ### Downloads & Installation
+
+            - **Arch Linux / CachyOS / EndeavourOS (`x86_64`)**:
+              Download `termivex-*-x86_64.pkg.tar.zst` and install with:
+              ```bash
+              sudo pacman -U termivex-*-x86_64.pkg.tar.zst
+              ```
+            - **Linux (`x86_64` generic)**:
+              Download `termivex-*-linux-x86_64.tar.gz`, extract, and run `./termivex` (or move to `~/.local/bin/termivex`).
+            - **macOS (Apple Silicon `aarch64` / Intel `x86_64`)**:
+              Download `Termivex-*-macos-aarch64.dmg` (M1/M2/M3/M4) or `Termivex-*-macos-x86_64.dmg` (Intel), open it, and drag **Termivex.app** to **Applications**.
+              > If macOS shows an unsigned app warning, run: `xattr -cr /Applications/Termivex.app`
+            - **Windows (`x86_64`)**:
+              Download `termivex-*-windows-x86_64.zip`, extract, and launch `termivex.exe`.
+
+            ### Verify Checksums
+            ```bash
+            sha256sum -c SHA256SUMS.txt --ignore-missing
+            ```
           files: dist-artifacts/*

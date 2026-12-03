@@ -7,7 +7,7 @@ pkgdesc="Native GPU-accelerated SSH, SFTP, Keychain, Port Forwarding & Terminal 
 arch=('x86_64')
 url="https://github.com/chestserva/termivex"
 license=('MIT')
-depends=('vulkan-icd-loader' 'libxkbcommon' 'libxcb' 'wayland' 'fontconfig' 'openssh')
+depends=('vulkan-icd-loader' 'libxkbcommon' 'libxkbcommon-x11' 'libxcb' 'wayland' 'fontconfig' 'freetype2' 'dbus' 'openssh')
 makedepends=('rust' 'cargo' 'pkgconf')
 options=('!lto' '!debug')
 
