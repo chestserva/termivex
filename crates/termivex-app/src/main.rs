@@ -9,10 +9,10 @@ mod theme;
 mod views;
 
 use app_models::{
-    ActiveModal, AgentDrawerMode, AgentDrawerState, AgentsSubTab, AuthPromptModal,
-    ConfirmBroadcastModal, ConfirmRecordingModal, HostFormModal, NavSection, PaneServerStatus,
-    ReconnectSignal, SftpUiState, SplitHostPickerModal, TabKind, TabStatus, TerminalPane,
-    UnsavedCloseModal, UpdaterUiState, VaultTransferMode, WorkspaceTab,
+    ActiveModal, AgentChatMessage, AgentChatThread, AgentDrawerMode, AgentDrawerState,
+    AgentsSubTab, AuthPromptModal, ConfirmBroadcastModal, ConfirmRecordingModal, HostFormModal,
+    NavSection, PaneServerStatus, ReconnectSignal, SftpUiState, SplitHostPickerModal, TabKind,
+    TabStatus, TerminalPane, UnsavedCloseModal, UpdaterUiState, VaultTransferMode, WorkspaceTab,
 };
 use assets::TermivexAssets;
 use docker_panel::{DockerExecRequest, DockerPanelView};
@@ -159,6 +159,35 @@ impl TermivexApp {
             .flatten()
             .map(|s| AgentPermissionMode::from_str_lossy(&s))
             .unwrap_or(AgentPermissionMode::Ask);
+        let saved_threads: Vec<AgentChatThread> = core
+            .db
+            .list_agent_chat_threads()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|r| {
+                let mut messages: Vec<AgentChatMessage> =
+                    serde_json::from_str(&r.messages_json).unwrap_or_default();
+                for m in &mut messages {
+                    m.streaming = false;
+                    for tc in &mut m.tools {
+                        tc.running = false;
+                    }
+                }
+                AgentChatThread {
+                    id: r.id,
+                    harness_id: r.harness_id,
+                    title: r.title,
+                    resume_session_id: r.resume_session_id,
+                    model: r.model,
+                    input_tokens: r.input_tokens,
+                    output_tokens: r.output_tokens,
+                    context_window: r.context_window,
+                    messages,
+                    streaming: false,
+                }
+            })
+            .collect();
+        let initial_thread_id = saved_threads.last().map(|t| t.id.clone());
         let local_listing =
             sftp_manager::list_local_dir(None).unwrap_or(sftp_manager::DirListResponse {
                 current_path: sftp_manager::get_default_local_dir(),
@@ -236,6 +265,34 @@ impl TermivexApp {
                 if drawer_composer_focused {
                     app.update(cx, |this, cx| {
                         this.submit_agent_drawer_composer(window, cx);
+                    });
+                    cx.stop_propagation();
+                    return;
+                }
+            }
+
+            // Agent Chat Composer: Ctrl+V / Cmd+V pastes clipboard screenshots or files as attachments!
+            if ((ctrl && !shift) || (cmd && !shift)) && ks.key.eq_ignore_ascii_case("v") {
+                let drawer_composer_focused = {
+                    let st = app.read(cx);
+                    (st.agent_drawer.open || st.agent_drawer.full_screen)
+                        && st.modal.is_none()
+                        && st.agent_drawer.composer.focus_handle(cx).is_focused(window)
+                };
+                if drawer_composer_focused
+                    && let Ok(payload) =
+                        termivex_core::clipboard_manager::read_clipboard_with_timeout(
+                            Duration::from_millis(350),
+                        )
+                    && matches!(payload.kind.as_str(), "image" | "files")
+                    && let Some(path_str) = payload.saved_path
+                {
+                    let path = PathBuf::from(path_str);
+                    app.update(cx, |this, cx| {
+                        if !this.agent_drawer.attachments.iter().any(|p| p == &path) {
+                            this.agent_drawer.attachments.push(path);
+                        }
+                        cx.notify();
                     });
                     cx.stop_propagation();
                     return;
@@ -433,8 +490,10 @@ impl TermivexApp {
                 model_search: agent_model_search,
                 attachments: Vec::new(),
                 open_popover: None,
-                threads: Vec::new(),
-                active_thread_id: None,
+                threads: saved_threads,
+                active_thread_id: initial_thread_id,
+                chat_scroll_handle: ScrollHandle::new(),
+                copied_message_id: None,
                 composer: agent_drawer_composer,
                 broker_session_id: None,
                 broker_token: None,

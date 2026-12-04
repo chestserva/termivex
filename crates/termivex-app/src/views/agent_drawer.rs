@@ -23,13 +23,13 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::input::Textarea;
 use gpui_kit::component::spinner::Spinner;
-use gpui_kit::component::text::TextView;
+use gpui_kit::component::text::{TextView, TextViewStyle};
 use gpui_kit::component::{Disableable as _, Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     AnyElement, AppContext as _, Context, FontWeight, InteractiveElement, IntoElement, MouseButton,
     ParentElement, PathPromptOptions, SharedString, StatefulInteractiveElement, StyleRefinement,
-    Styled, Window, div, px,
+    Styled, Window, div, img, px,
 };
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -40,6 +40,7 @@ use termivex_core::agent::chat::{
 };
 use termivex_core::agent::{ENV_AGENT_TOKEN, ENV_BROKER_ADDR};
 use termivex_core::clipboard_manager::write_clipboard_text;
+use termivex_core::db::AgentChatThreadRecord;
 use uuid::Uuid;
 
 pub const SETTING_DEFAULT_AGENT_HARNESS: &str = "default_agent_harness";
@@ -419,6 +420,7 @@ impl TermivexApp {
             self.agent_drawer.mode = AgentDrawerMode::Chat;
             self.agent_drawer.open_popover = None;
             self.ensure_harness_models_loaded(&hid, cx);
+            self.agent_drawer.chat_scroll_handle.scroll_to_bottom();
             cx.notify();
         }
     }
@@ -428,12 +430,58 @@ impl TermivexApp {
         if was_active {
             self.cancel_active_agent_chat_turn(cx);
         }
+        let _ = self.core.db.delete_agent_chat_thread(&thread_id);
         self.agent_drawer.threads.retain(|t| t.id != thread_id);
         if was_active {
             self.agent_drawer.active_thread_id =
                 self.agent_drawer.threads.last().map(|t| t.id.clone());
         }
         cx.notify();
+    }
+
+    fn persist_agent_thread(&self, thread_id: &str) {
+        let Some(t) = self.agent_drawer.threads.iter().find(|t| t.id == thread_id) else {
+            return;
+        };
+        let Ok(messages_json) = serde_json::to_string(&t.messages) else {
+            return;
+        };
+        let rec = AgentChatThreadRecord {
+            id: t.id.clone(),
+            harness_id: t.harness_id.clone(),
+            title: t.title.clone(),
+            resume_session_id: t.resume_session_id.clone(),
+            model: t.model.clone(),
+            input_tokens: t.input_tokens,
+            output_tokens: t.output_tokens,
+            context_window: t.context_window,
+            messages_json,
+            updated_at: chrono::Utc::now().to_rfc3339(),
+        };
+        let _ = self.core.db.save_agent_chat_thread(&rec);
+    }
+
+    pub fn copy_chat_message_with_feedback(
+        &mut self,
+        msg_id: String,
+        text: String,
+        cx: &mut Context<Self>,
+    ) {
+        let _ = write_clipboard_text(text);
+        self.agent_drawer.copied_message_id = Some(msg_id.clone());
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(1800))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.agent_drawer.copied_message_id.as_deref() == Some(msg_id.as_str()) {
+                    this.agent_drawer.copied_message_id = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     pub fn submit_agent_drawer_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -576,6 +624,7 @@ impl TermivexApp {
         let resume_session_id = thread.resume_session_id.clone();
         let model_snapshot = selected_model.clone().or_else(|| thread.model.clone());
 
+        let now_hhmm = chrono::Local::now().format("%H:%M").to_string();
         thread.messages.push(AgentChatMessage {
             id: Uuid::new_v4().to_string(),
             role: AgentChatRole::User,
@@ -585,6 +634,7 @@ impl TermivexApp {
             thinking: String::new(),
             tools: Vec::new(),
             attachments: attachment_names,
+            created_at: now_hhmm.clone(),
             streaming: false,
         });
 
@@ -598,9 +648,12 @@ impl TermivexApp {
             thinking: String::new(),
             tools: Vec::new(),
             attachments: Vec::new(),
+            created_at: now_hhmm,
             streaming: true,
         });
         thread.streaming = true;
+        self.persist_agent_thread(&thread_id);
+        self.agent_drawer.chat_scroll_handle.scroll_to_bottom();
 
         let mut extra_env = vec![(ENV_AGENT_TOKEN.to_string(), broker_token)];
         if let Some(ep) = &self.broker_endpoint {
@@ -661,9 +714,13 @@ impl TermivexApp {
             return;
         };
 
+        let mut should_scroll = false;
+        let mut should_persist = false;
+
         match event {
             AgentChatEvent::SessionId(sid) => {
                 thread.resume_session_id = Some(sid);
+                should_persist = true;
             }
             AgentChatEvent::Model(m) => {
                 thread.model = Some(m.clone());
@@ -688,6 +745,7 @@ impl TermivexApp {
                 }
             }
             AgentChatEvent::TextDelta(delta) => {
+                should_scroll = true;
                 if let Some(am) = thread
                     .messages
                     .iter_mut()
@@ -698,6 +756,7 @@ impl TermivexApp {
                 }
             }
             AgentChatEvent::ReplaceText(full) => {
+                should_scroll = true;
                 if let Some(am) = thread
                     .messages
                     .iter_mut()
@@ -708,6 +767,7 @@ impl TermivexApp {
                 }
             }
             AgentChatEvent::ThinkingDelta(th) => {
+                should_scroll = true;
                 if let Some(am) = thread
                     .messages
                     .iter_mut()
@@ -718,6 +778,7 @@ impl TermivexApp {
                 }
             }
             AgentChatEvent::ToolStart { id, name, summary } => {
+                should_scroll = true;
                 if let Some(am) = thread
                     .messages
                     .iter_mut()
@@ -747,6 +808,7 @@ impl TermivexApp {
                 output_preview,
                 is_error,
             } => {
+                should_scroll = true;
                 if let Some(am) = thread
                     .messages
                     .iter_mut()
@@ -772,6 +834,8 @@ impl TermivexApp {
                 }
             }
             AgentChatEvent::Error(err_text) => {
+                should_scroll = true;
+                should_persist = true;
                 let hid = thread.harness_id.clone();
                 thread.messages.push(AgentChatMessage {
                     id: Uuid::new_v4().to_string(),
@@ -782,10 +846,13 @@ impl TermivexApp {
                     thinking: String::new(),
                     tools: Vec::new(),
                     attachments: Vec::new(),
+                    created_at: chrono::Local::now().format("%H:%M").to_string(),
                     streaming: false,
                 });
             }
             AgentChatEvent::Done { .. } => {
+                should_scroll = true;
+                should_persist = true;
                 thread.streaming = false;
                 self.agent_drawer.active_cancel_tx = None;
                 let has_err = thread
@@ -800,6 +867,7 @@ impl TermivexApp {
                     .find(|m| m.id == assistant_msg_id)
                 {
                     am.streaming = false;
+                    am.created_at = chrono::Local::now().format("%H:%M").to_string();
                     for t in &mut am.tools {
                         t.running = false;
                     }
@@ -815,6 +883,13 @@ impl TermivexApp {
                     thread.messages.retain(|m| m.id != assistant_msg_id);
                 }
             }
+        }
+
+        if should_persist {
+            self.persist_agent_thread(thread_id);
+        }
+        if should_scroll {
+            self.agent_drawer.chat_scroll_handle.scroll_to_bottom();
         }
     }
 
@@ -1757,6 +1832,7 @@ impl TermivexApp {
 
         let timeline = div()
             .id("agent-drawer-chat-scroll")
+            .track_scroll(&self.agent_drawer.chat_scroll_handle)
             .flex_1()
             .min_h_0()
             .w_full()
@@ -1830,20 +1906,40 @@ impl TermivexApp {
                                     .and_then(|n| n.to_str())
                                     .unwrap_or("file")
                                     .to_string();
+                                let is_img = path
+                                    .extension()
+                                    .and_then(|e| e.to_str())
+                                    .map(str::to_ascii_lowercase)
+                                    .is_some_and(|ext| {
+                                        matches!(
+                                            ext.as_str(),
+                                            "png" | "jpg" | "jpeg" | "webp" | "gif"
+                                        )
+                                    });
                                 div()
                                     .flex()
                                     .flex_row()
                                     .items_center()
                                     .gap_1p5()
                                     .px_2()
-                                    .py_0p5()
+                                    .py_1()
                                     .rounded_md()
                                     .bg(theme::c(CHROME))
                                     .border_1()
                                     .border_color(theme::c(LINE))
                                     .text_xs()
                                     .text_color(theme::c(SOFT))
-                                    .child(theme::icon(IconName::File, 11.0, ACCENT_SOFT))
+                                    .child(if is_img {
+                                        img(path.clone())
+                                            .w(px(28.))
+                                            .h(px(28.))
+                                            .rounded_sm()
+                                            .flex_shrink_0()
+                                            .into_any_element()
+                                    } else {
+                                        theme::icon(IconName::File, 12.0, ACCENT_SOFT)
+                                            .into_any_element()
+                                    })
                                     .child(fname)
                                     .child(
                                         div()
@@ -2034,7 +2130,9 @@ impl TermivexApp {
                                         cx.notify();
                                     }))
                                     .child(div().w(px(7.)).h(px(7.)).rounded_full().bg(theme::c(
-                                        if ctx_pct >= 80 {
+                                        if context_window == 0 {
+                                            MUTED
+                                        } else if ctx_pct >= 80 {
                                             DANGER
                                         } else if ctx_pct >= 50 {
                                             WARN
@@ -2047,7 +2145,13 @@ impl TermivexApp {
                                             .font_family(theme::mono_font())
                                             .text_xs()
                                             .text_color(theme::c(SOFT))
-                                            .child(format!("{ctx_pct}%")),
+                                            .child(if context_window > 0 {
+                                                format!("{ctx_pct}%")
+                                            } else if input_tokens > 0 {
+                                                format_compact_tokens(input_tokens)
+                                            } else {
+                                                "--".to_string()
+                                            }),
                                     ),
                             )
                             // Primary Send / Stop Button
@@ -2479,7 +2583,23 @@ impl TermivexApp {
         ctx_pct: u64,
         _cx: &mut Context<Self>,
     ) -> AnyElement {
-        let bar_fill_w = ((ctx_pct as f32 / 100.0) * 244.0).clamp(2.0, 244.0);
+        let bar_fill_w = if context_window > 0 {
+            ((ctx_pct as f32 / 100.0) * 244.0).clamp(2.0, 244.0)
+        } else {
+            0.0
+        };
+        let ratio_label = if context_window > 0 {
+            format!(
+                "{}/{}",
+                format_compact_tokens(input_tokens),
+                format_compact_tokens(context_window)
+            )
+        } else if input_tokens > 0 {
+            format!("{} tokens", format_compact_tokens(input_tokens))
+        } else {
+            "No usage yet".to_string()
+        };
+        let _ = output_tokens;
         div()
             .id("popover-context-info")
             .absolute()
@@ -2506,20 +2626,20 @@ impl TermivexApp {
                     .justify_between()
                     .child(
                         div()
-                            .text_xs()
+                            .text_sm()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme::c(FG))
-                            .child("Context Window"),
+                            .child("Context"),
                     )
                     .child(
                         div()
                             .font_family(theme::mono_font())
                             .text_xs()
-                            .text_color(theme::c(ACCENT_SOFT))
-                            .child(format!("{ctx_pct}%")),
+                            .text_color(theme::c(SOFT))
+                            .child(ratio_label),
                     ),
             )
-            // Usage bar
+            // Usage bar (matches Orca Image #5)
             .child(
                 div()
                     .w(px(244.))
@@ -2527,27 +2647,23 @@ impl TermivexApp {
                     .rounded_full()
                     .bg(theme::c(CHROME))
                     .overflow_hidden()
-                    .child(div().w(px(bar_fill_w)).h_full().rounded_full().bg(theme::c(
-                        if ctx_pct >= 80 {
-                            DANGER
-                        } else if ctx_pct >= 50 {
-                            WARN
-                        } else {
-                            OK
-                        },
-                    ))),
+                    .when(bar_fill_w > 0.0, |d| {
+                        d.child(div().w(px(bar_fill_w)).h_full().rounded_full().bg(theme::c(
+                            if ctx_pct >= 80 {
+                                DANGER
+                            } else if ctx_pct >= 50 {
+                                WARN
+                            } else {
+                                FG
+                            },
+                        )))
+                    }),
             )
             .child(
                 div()
-                    .font_family(theme::mono_font())
                     .text_xs()
-                    .text_color(theme::c(SOFT))
-                    .child(format!(
-                        "In: {} · Out: {} · Max: {}",
-                        format_compact_tokens(input_tokens),
-                        format_compact_tokens(output_tokens),
-                        format_compact_tokens(context_window)
-                    )),
+                    .text_color(theme::c(MUTED))
+                    .child("Estimated from the last response."),
             )
             .child(
                 div()
@@ -2567,49 +2683,101 @@ impl TermivexApp {
         msg: &AgentChatMessage,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let is_copied = self.agent_drawer.copied_message_id.as_deref() == Some(msg.id.as_str());
+        let hover_grp = SharedString::from(format!("msg-grp-{}", msg.id));
+
         match msg.role {
-            AgentChatRole::User => div()
-                .w_full()
-                .min_w_0()
-                .flex()
-                .flex_row()
-                .justify_end()
-                .child(
-                    div()
-                        .max_w(px(520.))
-                        .min_w_0()
-                        .px_3p5()
-                        .py_2p5()
-                        .rounded_xl()
-                        .bg(theme::hsla(ACCENT).opacity(0.16))
-                        .border_1()
-                        .border_color(theme::hsla(ACCENT).opacity(0.36))
-                        .flex()
-                        .flex_col()
-                        .gap_1p5()
-                        .when(!msg.attachments.is_empty(), |d| {
-                            d.child(div().flex().flex_row().flex_wrap().gap_1().children(
-                                msg.attachments.iter().map(|a| {
-                                    div()
-                                        .px_1p5()
-                                        .py_0p5()
-                                        .rounded_sm()
-                                        .bg(theme::c(CHROME))
-                                        .text_xs()
-                                        .text_color(theme::c(SOFT))
-                                        .child(format!("📎 {a}"))
-                                }),
-                            ))
-                        })
-                        .child(
-                            div()
-                                .text_size(px(14.))
-                                .line_height(px(21.))
-                                .text_color(theme::c(FG))
-                                .whitespace_normal()
-                                .child(msg.text.clone()),
-                        ),
-                ),
+            AgentChatRole::User => {
+                let copy_text = msg.text.clone();
+                let mid = msg.id.clone();
+                let ts = msg.created_at.clone();
+                div()
+                    .group(hover_grp.clone())
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .items_end()
+                    .gap_1()
+                    .child(
+                        div()
+                            .max_w(px(520.))
+                            .min_w_0()
+                            .px_3p5()
+                            .py_2p5()
+                            .rounded_xl()
+                            .bg(theme::hsla(ACCENT).opacity(0.16))
+                            .border_1()
+                            .border_color(theme::hsla(ACCENT).opacity(0.36))
+                            .flex()
+                            .flex_col()
+                            .gap_1p5()
+                            .when(!msg.attachments.is_empty(), |d| {
+                                d.child(div().flex().flex_row().flex_wrap().gap_1().children(
+                                    msg.attachments.iter().map(|a| {
+                                        div()
+                                            .px_1p5()
+                                            .py_0p5()
+                                            .rounded_sm()
+                                            .bg(theme::c(CHROME))
+                                            .text_xs()
+                                            .text_color(theme::c(SOFT))
+                                            .child(format!("📎 {a}"))
+                                    }),
+                                ))
+                            })
+                            .child(
+                                div()
+                                    .text_size(px(14.))
+                                    .line_height(px(21.))
+                                    .text_color(theme::c(FG))
+                                    .whitespace_normal()
+                                    .child(msg.text.clone()),
+                            ),
+                    )
+                    // Hover-only footer: Copy (with green checkmark feedback) + timestamp
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_1p5()
+                            .pr_1()
+                            .opacity(if is_copied { 1.0 } else { 0.0 })
+                            .group_hover(hover_grp, |s| s.opacity(1.0))
+                            .when(!ts.is_empty(), |d| {
+                                d.child(div().text_xs().text_color(theme::c(MUTED)).child(ts))
+                            })
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("copy-msg-{mid}")))
+                                    .w(px(24.))
+                                    .h(px(24.))
+                                    .rounded_md()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .hover(|d| d.bg(theme::c(RAISED)))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.copy_chat_message_with_feedback(
+                                            mid.clone(),
+                                            copy_text.clone(),
+                                            cx,
+                                        );
+                                    }))
+                                    .child(theme::icon(
+                                        if is_copied {
+                                            IconName::Check
+                                        } else {
+                                            IconName::Copy
+                                        },
+                                        13.0,
+                                        if is_copied { OK_SOFT } else { MUTED },
+                                    )),
+                            ),
+                    )
+            }
             AgentChatRole::Error => div()
                 .w_full()
                 .min_w_0()
@@ -2664,7 +2832,9 @@ impl TermivexApp {
             AgentChatRole::Assistant => {
                 let copy_text = msg.text.clone();
                 let mid = msg.id.clone();
+                let ts = msg.created_at.clone();
                 div()
+                    .group(hover_grp.clone())
                     .w_full()
                     .min_w_0()
                     .flex()
@@ -2786,7 +2956,7 @@ impl TermivexApp {
                             }),
                         ))
                     })
-                    // Native GPUI Markdown Renderer (GFM tables, inline code pills, headings, bold, lists, highlighted code)
+                    // Native GPUI Markdown Renderer with elevated Code Cards, Copy Code action, GFM tables & inline code pills
                     .when(!msg.text.is_empty(), |d| {
                         let inline_code = StyleRefinement::default()
                             .bg(theme::c(RAISED))
@@ -2795,6 +2965,15 @@ impl TermivexApp {
                             .rounded_sm()
                             .px_1()
                             .font_family(theme::mono_font());
+                        let code_card = StyleRefinement::default()
+                            .bg(theme::c(SURFACE))
+                            .border_1()
+                            .border_color(theme::c(LINE_STRONG))
+                            .rounded_lg()
+                            .p_3()
+                            .font_family(theme::mono_font())
+                            .text_size(px(13.));
+                        let md_style = TextViewStyle::default().code_block(code_card);
                         d.child(
                             div()
                                 .w_full()
@@ -2809,31 +2988,105 @@ impl TermivexApp {
                                         msg.text.clone(),
                                     )
                                     .selectable(true)
-                                    .inline_code_style(inline_code),
+                                    .style(md_style)
+                                    .inline_code_style(inline_code)
+                                    .code_block_actions(
+                                        |block, _window, _cx| {
+                                            let code = block.code().to_string();
+                                            let lang = block
+                                                .lang()
+                                                .map(|l| l.to_string())
+                                                .unwrap_or_else(|| "code".into());
+                                            let btn_id = SharedString::from(format!(
+                                                "copy-code-{}-{}",
+                                                lang,
+                                                code.len()
+                                            ));
+                                            div()
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap_1p5()
+                                                .px_1p5()
+                                                .py_0p5()
+                                                .rounded_md()
+                                                .bg(theme::c(CHROME))
+                                                .border_1()
+                                                .border_color(theme::c(LINE))
+                                                .child(
+                                                    div()
+                                                        .font_family(theme::mono_font())
+                                                        .text_xs()
+                                                        .text_color(theme::c(MUTED))
+                                                        .child(lang),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id(btn_id)
+                                                        .w(px(22.))
+                                                        .h(px(22.))
+                                                        .rounded_sm()
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .cursor_pointer()
+                                                        .hover(|h| h.bg(theme::c(RAISED)))
+                                                        .on_click(move |_, _, _| {
+                                                            let _ =
+                                                                write_clipboard_text(code.clone());
+                                                        })
+                                                        .child(theme::icon(
+                                                            IconName::Copy,
+                                                            12.0,
+                                                            SOFT,
+                                                        )),
+                                                )
+                                        },
+                                    ),
                                 ),
                         )
                     })
-                    // Unobtrusive bottom Copy action once finished
+                    // Hover-only Orca-style footer: Copy (turns into green ✓ for 1.8s) + timestamp
                     .when(!msg.streaming && !msg.text.is_empty(), |d| {
                         d.child(
                             div()
                                 .flex()
                                 .flex_row()
                                 .items_center()
-                                .justify_start()
+                                .gap_1p5()
+                                .opacity(if is_copied { 1.0 } else { 0.0 })
+                                .group_hover(hover_grp, |s| s.opacity(1.0))
                                 .child(
-                                    Button::new(SharedString::from(format!("copy-msg-{mid}")))
-                                        .ghost()
-                                        .hd_icon()
-                                        .icon(Icon::new(IconName::Copy))
-                                        .tooltip("Copy response")
+                                    div()
+                                        .id(SharedString::from(format!("copy-msg-{mid}")))
+                                        .w(px(24.))
+                                        .h(px(24.))
+                                        .rounded_md()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor_pointer()
+                                        .hover(|d| d.bg(theme::c(RAISED)))
                                         .on_click(cx.listener(move |this, _, _, cx| {
-                                            let _ = write_clipboard_text(copy_text.clone());
-                                            this.banner_info =
-                                                Some("Agent response copied to clipboard.".into());
-                                            cx.notify();
-                                        })),
-                                ),
+                                            this.copy_chat_message_with_feedback(
+                                                mid.clone(),
+                                                copy_text.clone(),
+                                                cx,
+                                            );
+                                        }))
+                                        .child(theme::icon(
+                                            if is_copied {
+                                                IconName::Check
+                                            } else {
+                                                IconName::Copy
+                                            },
+                                            13.0,
+                                            if is_copied { OK_SOFT } else { MUTED },
+                                        )),
+                                )
+                                .when(!ts.is_empty(), |d| {
+                                    d.child(div().text_xs().text_color(theme::c(MUTED)).child(ts))
+                                }),
                         )
                     })
             }

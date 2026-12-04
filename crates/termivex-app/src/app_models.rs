@@ -2,7 +2,8 @@ use crate::docker_panel::DockerPanelView;
 use crate::files_panel::FilesPanelView;
 use crate::terminal_view::{BroadcastSink, TerminalView};
 use gpui_kit::component::input::{InputState, TextareaState};
-use gpui_kit::{App, Entity, Subscription};
+use gpui_kit::{App, Entity, ScrollHandle, Subscription};
+use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::time::Instant;
 use termivex_core::agent::AgentApprovalPrompt;
@@ -536,14 +537,14 @@ pub enum AgentDrawerPopover {
     ContextInfo,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AgentChatRole {
     User,
     Assistant,
     Error,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentChatToolCall {
     pub id: String,
     pub name: String,
@@ -553,7 +554,7 @@ pub struct AgentChatToolCall {
     pub is_error: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentChatMessage {
     pub id: String,
     pub role: AgentChatRole,
@@ -562,7 +563,11 @@ pub struct AgentChatMessage {
     pub text: String,
     pub thinking: String,
     pub tools: Vec<AgentChatToolCall>,
+    #[serde(default)]
     pub attachments: Vec<String>,
+    #[serde(default)]
+    pub created_at: String,
+    #[serde(default)]
     pub streaming: bool,
 }
 
@@ -590,7 +595,7 @@ impl AgentChatThread {
             model: None,
             input_tokens: 0,
             output_tokens: 0,
-            context_window: 200_000,
+            context_window: 0,
             messages: Vec::new(),
             streaming: false,
         }
@@ -623,6 +628,8 @@ pub struct AgentDrawerState {
     pub open_popover: Option<AgentDrawerPopover>,
     pub threads: Vec<AgentChatThread>,
     pub active_thread_id: Option<String>,
+    pub chat_scroll_handle: ScrollHandle,
+    pub copied_message_id: Option<String>,
     pub composer: Entity<TextareaState>,
     pub broker_session_id: Option<String>,
     pub broker_token: Option<String>,
