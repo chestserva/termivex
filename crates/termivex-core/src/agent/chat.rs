@@ -850,7 +850,8 @@ fn find_sibling_tvx_binary() -> Option<PathBuf> {
 /// - `claude-code`: `claude -p --output-format stream-json` + per-session `--mcp-config` (`tvx mcp`)
 /// - `pi`: `pi --mode rpc` (structured JSON-RPC with `abort` cancellation)
 /// - `omp` / `opencode` / `antigravity-cli`: generic ACP JSON-RPC stdio (`initialize` -> `session/new` -> `session/prompt` + `session/cancel` + Termivex MCP injection)
-/// - `codex` & custom CLIs: structured NDJSON CLI stream (`codex exec --json`, etc.)
+/// - `codex`: `codex app-server` JSON-RPC (`thread/start|resume` → `turn/start`, `turn/interrupt`)
+/// - custom CLIs: structured NDJSON CLI stream
 pub fn spawn_chat_turn(req: AgentChatTurnRequest) -> RunningChatTurn {
     let (ev_tx, ev_rx) = mpsc::unbounded_channel();
     let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
@@ -871,7 +872,13 @@ pub fn spawn_chat_turn(req: AgentChatTurnRequest) -> RunningChatTurn {
             return;
         }
 
-        // 3. Claude Code (`stream-json` + per-session `--mcp-config` for `tvx mcp`) / Codex / Custom
+        // 3. Codex JSON-RPC chat transport (`codex app-server`)
+        if req.harness_id == "codex" {
+            run_codex_app_server_chat_turn(req, ev_tx, cancel_rx).await;
+            return;
+        }
+
+        // 4. Claude Code (`stream-json` + per-session `--mcp-config` for `tvx mcp`) / Custom
         let mut spec = build_turn_command(&req);
         let mut temp_mcp_cfg: Option<PathBuf> = None;
         if req.harness_id == "claude-code"
@@ -1379,6 +1386,15 @@ async fn run_pi_rpc_chat_turn(
     use tokio::io::AsyncWriteExt as _;
 
     let mut args = vec!["--mode".to_string(), "rpc".to_string()];
+    let resuming = if let Some(sid) = req.resume_session_id.as_deref().filter(|s| !s.is_empty()) {
+        // `--session-id` opens the cwd's session with this id, or creates it (verified pi 1.8.0;
+        // `--session` hard-fails on an unknown id).
+        args.push("--session-id".into());
+        args.push(sid.to_string());
+        true
+    } else {
+        false
+    };
     if let Some(m) = req.model.as_deref().filter(|s| !s.trim().is_empty()) {
         args.push("--model".into());
         if !m.contains(':') {
@@ -1387,10 +1403,11 @@ async fn run_pi_rpc_chat_turn(
             args.push(m.into());
         }
     }
-    if let Some(ctx) = req
-        .system_context
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
+    if !resuming
+        && let Some(ctx) = req
+            .system_context
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
     {
         args.push("--append-system-prompt".into());
         args.push(ctx.to_string());
@@ -1432,6 +1449,9 @@ async fn run_pi_rpc_chat_turn(
             prompt_text.push_str(&format!("- {}\n", p.display()));
         }
     }
+    // `get_state` reports the persisted `sessionId` so the next turn can `--session` resume it.
+    let state_cmd = serde_json::json!({ "id": "tvx-state", "type": "get_state" });
+    let _ = stdin.write_all(format!("{state_cmd}\n").as_bytes()).await;
     let prompt_cmd = serde_json::json!({
         "id": "tvx-prompt-1",
         "type": "prompt",
@@ -1459,6 +1479,14 @@ async fn run_pi_rpc_chat_turn(
                 let trimmed = line.trim();
                 if !trimmed.starts_with('{') { continue; }
                 if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+                    if val.get("id").and_then(Value::as_str) == Some("tvx-state") {
+                        if let Some(sid) = val.pointer("/data/sessionId").and_then(Value::as_str)
+                            && !sid.is_empty()
+                        {
+                            let _ = ev_tx.send(AgentChatEvent::SessionId(sid.to_string()));
+                        }
+                        continue;
+                    }
                     if val.get("type").and_then(Value::as_str) == Some("response")
                         && val.get("command").and_then(Value::as_str) == Some("prompt")
                         && val.get("success").and_then(Value::as_bool) == Some(false)
@@ -1485,6 +1513,536 @@ async fn run_pi_rpc_chat_turn(
     drop(stdin);
     let _ = child.start_kill();
     let _ = child.wait().await;
+    let _ = ev_tx.send(AgentChatEvent::Done { exit_code });
+}
+
+/// Per-turn state for the `codex app-server` notification parser.
+#[derive(Debug, Default)]
+pub struct CodexAppServerState {
+    /// Active turn id (needed for `turn/interrupt`).
+    pub turn_id: Option<String>,
+    /// Exit code once `turn/completed` arrived (`0` ok, `1` failed, `130` interrupted).
+    pub finished: Option<i32>,
+    delta_items: std::collections::HashSet<String>,
+    last_text_item: Option<String>,
+}
+
+impl CodexAppServerState {
+    fn text_chunk(&mut self, item_id: &str, text: &str) -> String {
+        let sep = match &self.last_text_item {
+            Some(prev) if prev != item_id => "\n\n",
+            _ => "",
+        };
+        self.last_text_item = Some(item_id.to_string());
+        format!("{sep}{text}")
+    }
+}
+
+/// Map one `codex app-server` (v2 protocol) server notification onto `AgentChatEvent`s.
+///
+/// Shapes verified against `codex app-server generate-json-schema` (codex-cli 0.174.0).
+pub fn parse_codex_app_server_notification(
+    val: &Value,
+    state: &mut CodexAppServerState,
+) -> Vec<AgentChatEvent> {
+    let mut out = Vec::new();
+    let method = val.get("method").and_then(Value::as_str).unwrap_or("");
+    let params = val.get("params").cloned().unwrap_or(Value::Null);
+    let pstr = |ptr: &str| params.pointer(ptr).and_then(Value::as_str).unwrap_or("");
+
+    match method {
+        "item/agentMessage/delta" => {
+            let delta = pstr("/delta");
+            if !delta.is_empty() {
+                let item_id = pstr("/itemId").to_string();
+                state.delta_items.insert(item_id.clone());
+                out.push(AgentChatEvent::TextDelta(state.text_chunk(&item_id, delta)));
+            }
+        }
+        "item/reasoning/summaryTextDelta" | "item/reasoning/textDelta" => {
+            let delta = pstr("/delta");
+            if !delta.is_empty() {
+                out.push(AgentChatEvent::ThinkingDelta(delta.to_string()));
+            }
+        }
+        "item/started" | "item/completed" => {
+            let Some(item) = params.get("item") else {
+                return out;
+            };
+            let started = method == "item/started";
+            let itype = item.get("type").and_then(Value::as_str).unwrap_or("");
+            let id = item
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or("item")
+                .to_string();
+            let status = item.get("status").and_then(Value::as_str).unwrap_or("");
+            let status_failed = matches!(status, "failed" | "declined");
+
+            let tool: Option<(String, String)> = match itype {
+                "commandExecution" => Some((
+                    "Shell".into(),
+                    truncate_chars(
+                        item.get("command").and_then(Value::as_str).unwrap_or(""),
+                        120,
+                    ),
+                )),
+                "fileChange" => {
+                    let paths: Vec<&str> = item
+                        .get("changes")
+                        .and_then(Value::as_array)
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(|c| c.get("path").and_then(Value::as_str))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    Some(("Edit".into(), truncate_chars(&paths.join(", "), 120)))
+                }
+                "mcpToolCall" => Some((
+                    format!(
+                        "{}.{}",
+                        item.get("server").and_then(Value::as_str).unwrap_or("mcp"),
+                        item.get("tool").and_then(Value::as_str).unwrap_or("tool")
+                    ),
+                    summarize_tool_input(item.get("arguments")),
+                )),
+                "dynamicToolCall" => Some((
+                    item.get("tool")
+                        .and_then(Value::as_str)
+                        .unwrap_or("tool")
+                        .to_string(),
+                    summarize_tool_input(item.get("arguments")),
+                )),
+                "webSearch" => Some((
+                    "WebSearch".into(),
+                    truncate_chars(item.get("query").and_then(Value::as_str).unwrap_or(""), 120),
+                )),
+                _ => None,
+            };
+
+            if let Some((name, summary)) = tool {
+                if started {
+                    out.push(AgentChatEvent::ToolStart { id, name, summary });
+                } else {
+                    let (preview, is_error) = match itype {
+                        "commandExecution" => (
+                            truncate_chars(
+                                item.get("aggregatedOutput")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or(""),
+                                240,
+                            ),
+                            status_failed
+                                || item
+                                    .get("exitCode")
+                                    .and_then(Value::as_i64)
+                                    .is_some_and(|c| c != 0),
+                        ),
+                        "mcpToolCall" => {
+                            let err = item
+                                .pointer("/error/message")
+                                .and_then(Value::as_str)
+                                .map(|s| truncate_chars(s, 240));
+                            let has_err = err.is_some();
+                            (
+                                err.unwrap_or_else(|| extract_content_preview(item.get("result"))),
+                                status_failed || has_err,
+                            )
+                        }
+                        _ => (String::new(), status_failed),
+                    };
+                    out.push(AgentChatEvent::ToolEnd {
+                        id,
+                        name,
+                        output_preview: preview,
+                        is_error,
+                    });
+                }
+            } else if itype == "agentMessage" && !started && !state.delta_items.contains(&id) {
+                // No streamed deltas for this message (e.g. delivered whole): emit it once.
+                if let Some(text) = item.get("text").and_then(Value::as_str)
+                    && !text.is_empty()
+                {
+                    out.push(AgentChatEvent::TextDelta(state.text_chunk(&id, text)));
+                }
+            }
+        }
+        "thread/tokenUsage/updated" => {
+            let last = params.pointer("/tokenUsage/last");
+            let n = |k: &str| {
+                last.and_then(|l| l.get(k))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0)
+            };
+            out.push(AgentChatEvent::Usage {
+                input_tokens: n("inputTokens"),
+                output_tokens: n("outputTokens"),
+                context_window: params
+                    .pointer("/tokenUsage/modelContextWindow")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0),
+            });
+        }
+        "model/rerouted" => {
+            let to = pstr("/toModel");
+            if !to.is_empty() {
+                out.push(AgentChatEvent::Model(to.to_string()));
+            }
+        }
+        "turn/started" => {
+            let tid = pstr("/turn/id");
+            if !tid.is_empty() {
+                state.turn_id = Some(tid.to_string());
+            }
+        }
+        "turn/completed" => {
+            match pstr("/turn/status") {
+                "failed" => {
+                    let msg = params
+                        .pointer("/turn/error/message")
+                        .and_then(Value::as_str)
+                        .unwrap_or("Codex turn failed");
+                    out.push(AgentChatEvent::Error(msg.to_string()));
+                    state.finished = Some(1);
+                }
+                "interrupted" => state.finished = Some(130),
+                _ => state.finished = Some(0),
+            };
+        }
+        "error" => {
+            let will_retry = params
+                .get("willRetry")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if !will_retry {
+                let msg = params
+                    .pointer("/error/message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Codex error");
+                out.push(AgentChatEvent::Error(msg.to_string()));
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+/// Reply to a `codex app-server` server→client request so the turn never hangs.
+///
+/// Turns run with `approvalPolicy: "never"`, so approvals should not arrive; if one does,
+/// accept it only in Full Access mode. Interactive requests Termivex cannot render
+/// (user-input prompts, MCP elicitation, auth refresh) get a JSON-RPC error.
+pub fn codex_app_server_request_reply(val: &Value, permission: AgentPermissionMode) -> Value {
+    let id = val.get("id").cloned().unwrap_or(Value::Null);
+    let allow = permission == AgentPermissionMode::FullAccess;
+    let result = match val.get("method").and_then(Value::as_str).unwrap_or("") {
+        "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" => {
+            Some(serde_json::json!({ "decision": if allow { "accept" } else { "decline" } }))
+        }
+        "applyPatchApproval" | "execCommandApproval" => {
+            Some(serde_json::json!({ "decision": if allow { "approved" } else { "denied" } }))
+        }
+        _ => None,
+    };
+    match result {
+        Some(r) => serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": r }),
+        None => serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": { "code": -32601, "message": "Not supported by Termivex chat" }
+        }),
+    }
+}
+
+/// Codex structured JSON-RPC chat turn over `codex app-server` (v2 thread/turn protocol):
+/// `initialize` → `initialized` → `thread/start` | `thread/resume` → `turn/start`,
+/// cancelled with `turn/interrupt`. The Termivex MCP server is injected per thread through
+/// `config.mcp_servers`, and the broker token reaches it via `env_vars` (never argv).
+async fn run_codex_app_server_chat_turn(
+    req: AgentChatTurnRequest,
+    ev_tx: mpsc::UnboundedSender<AgentChatEvent>,
+    mut cancel_rx: oneshot::Receiver<()>,
+) {
+    use tokio::io::AsyncWriteExt as _;
+
+    const ID_INIT: u64 = 1;
+    const ID_THREAD: u64 = 2;
+    const ID_THREAD_FALLBACK: u64 = 3;
+    const ID_TURN: u64 = 4;
+
+    let mut cmd = tokio::process::Command::new(&req.binary_path);
+    cmd.arg("app-server")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    configure_structured_child_env(&mut cmd, &req);
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = ev_tx.send(AgentChatEvent::Error(format!(
+                "Failed to launch `{} app-server`: {e}",
+                req.binary_path.display()
+            )));
+            let _ = ev_tx.send(AgentChatEvent::Done { exit_code: -1 });
+            return;
+        }
+    };
+    let (Some(mut stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+        let _ = child.start_kill();
+        let _ = ev_tx.send(AgentChatEvent::Done { exit_code: -1 });
+        return;
+    };
+    let stderr_task = child.stderr.take().map(|err| {
+        tokio::spawn(async move {
+            let mut collected = String::new();
+            let mut reader = BufReader::new(err).lines();
+            while let Ok(Some(line)) = reader.next_line().await {
+                if collected.len() < 4000 && !line.trim().is_empty() {
+                    collected.push_str(line.trim());
+                    collected.push('\n');
+                }
+            }
+            collected
+        })
+    });
+
+    let cwd_str = req
+        .cwd
+        .as_deref()
+        .filter(|p| p.is_dir())
+        .and_then(|p| p.to_str())
+        .map(str::to_string);
+
+    let mut config = serde_json::Map::new();
+    if let Some(tvx_bin) = find_sibling_tvx_binary() {
+        let forwarded: Vec<&str> = req
+            .extra_env
+            .iter()
+            .map(|(k, _)| k.as_str())
+            .filter(|k| *k == crate::agent::ENV_AGENT_TOKEN || *k == crate::agent::ENV_BROKER_ADDR)
+            .collect();
+        config.insert(
+            "mcp_servers".into(),
+            serde_json::json!({
+                "termivex": {
+                    "command": tvx_bin.to_string_lossy(),
+                    "args": ["mcp"],
+                    "env_vars": forwarded
+                }
+            }),
+        );
+    }
+    let sandbox = if req.permission_mode == AgentPermissionMode::FullAccess {
+        "danger-full-access"
+    } else {
+        "workspace-write"
+    };
+    let mut thread_params = serde_json::json!({
+        "cwd": cwd_str,
+        "approvalPolicy": "never",
+        "sandbox": sandbox,
+        "config": Value::Object(config),
+    });
+    if let Some(m) = req.model.as_deref().filter(|s| !s.trim().is_empty()) {
+        thread_params["model"] = Value::String(m.to_string());
+    }
+    let mut start_params = thread_params.clone();
+    if let Some(ctx) = req
+        .system_context
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
+        start_params["developerInstructions"] = Value::String(ctx.trim().to_string());
+    }
+    let resume_id = req
+        .resume_session_id
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let send = |v: Value| format!("{v}\n");
+    let init = serde_json::json!({
+        "jsonrpc": "2.0", "id": ID_INIT, "method": "initialize",
+        "params": { "clientInfo": { "name": "termivex", "title": "Termivex", "version": env!("CARGO_PKG_VERSION") } }
+    });
+    let _ = stdin.write_all(send(init).as_bytes()).await;
+    let _ = stdin
+        .write_all(
+            send(serde_json::json!({ "jsonrpc": "2.0", "method": "initialized" })).as_bytes(),
+        )
+        .await;
+    let thread_req = match &resume_id {
+        Some(tid) => {
+            let mut p = thread_params.clone();
+            p["threadId"] = Value::String(tid.clone());
+            serde_json::json!({ "jsonrpc": "2.0", "id": ID_THREAD, "method": "thread/resume", "params": p })
+        }
+        None => {
+            serde_json::json!({ "jsonrpc": "2.0", "id": ID_THREAD, "method": "thread/start", "params": start_params })
+        }
+    };
+    let _ = stdin.write_all(send(thread_req).as_bytes()).await;
+    let _ = stdin.flush().await;
+
+    // Prompt: images go as `localImage` inputs, other attachments are listed in the text.
+    let mut prompt_text = req.prompt.clone();
+    let mut image_inputs = Vec::new();
+    let mut other_files = Vec::new();
+    for p in &req.attachments {
+        if is_image_path(p) {
+            image_inputs
+                .push(serde_json::json!({ "type": "localImage", "path": p.display().to_string() }));
+        } else {
+            other_files.push(p);
+        }
+    }
+    if !other_files.is_empty() {
+        prompt_text.push_str("\n\nAttached files (inspect directly if relevant):\n");
+        for p in other_files {
+            prompt_text.push_str(&format!("- {}\n", p.display()));
+        }
+    }
+    let mut input = vec![serde_json::json!({ "type": "text", "text": prompt_text })];
+    input.extend(image_inputs);
+    let effort = match req.effort {
+        AgentEffortLevel::Low => "low",
+        AgentEffortLevel::Medium => "medium",
+        AgentEffortLevel::High => "high",
+        AgentEffortLevel::Max => "xhigh",
+    };
+
+    let mut lines = BufReader::new(stdout).lines();
+    let mut state = CodexAppServerState::default();
+    let mut thread_id: Option<String> = None;
+    let mut exit_code = 0;
+    let mut got_any_output = false;
+
+    loop {
+        tokio::select! {
+            _ = &mut cancel_rx => {
+                if let (Some(tid), Some(turn)) = (&thread_id, &state.turn_id) {
+                    let interrupt = serde_json::json!({
+                        "jsonrpc": "2.0", "id": 99, "method": "turn/interrupt",
+                        "params": { "threadId": tid, "turnId": turn }
+                    });
+                    let _ = stdin.write_all(send(interrupt).as_bytes()).await;
+                    let _ = stdin.flush().await;
+                    // Give Codex a moment to record the interruption in the rollout.
+                    let _ = tokio::time::timeout(Duration::from_millis(400), lines.next_line()).await;
+                }
+                exit_code = 130;
+                break;
+            }
+            next = lines.next_line() => {
+                let Ok(Some(line)) = next else { break };
+                let trimmed = line.trim();
+                if !trimmed.starts_with('{') { continue; }
+                let Ok(val) = serde_json::from_str::<Value>(trimmed) else { continue };
+                got_any_output = true;
+                let id = val.get("id").and_then(Value::as_u64);
+                let is_request = val.get("method").is_some() && val.get("id").is_some();
+
+                if is_request {
+                    let reply = codex_app_server_request_reply(&val, req.permission_mode);
+                    let _ = stdin.write_all(send(reply).as_bytes()).await;
+                    let _ = stdin.flush().await;
+                    continue;
+                }
+
+                if matches!(id, Some(ID_THREAD | ID_THREAD_FALLBACK)) {
+                    if let Some(err) = val.get("error") {
+                        if id == Some(ID_THREAD) && resume_id.is_some() {
+                            // Stale/unknown thread: start a fresh one instead of failing the turn.
+                            let fresh = serde_json::json!({
+                                "jsonrpc": "2.0", "id": ID_THREAD_FALLBACK,
+                                "method": "thread/start", "params": start_params
+                            });
+                            let _ = stdin.write_all(send(fresh).as_bytes()).await;
+                            let _ = stdin.flush().await;
+                            continue;
+                        }
+                        let msg = err.get("message").and_then(Value::as_str).unwrap_or("Codex thread error");
+                        let _ = ev_tx.send(AgentChatEvent::Error(msg.to_string()));
+                        exit_code = 1;
+                        break;
+                    }
+                    let Some(tid) = val.pointer("/result/thread/id").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    thread_id = Some(tid.to_string());
+                    let _ = ev_tx.send(AgentChatEvent::SessionId(tid.to_string()));
+                    if let Some(m) = val.pointer("/result/model").and_then(Value::as_str)
+                        && !m.is_empty()
+                    {
+                        let _ = ev_tx.send(AgentChatEvent::Model(m.to_string()));
+                    }
+                    let mut turn_params = serde_json::json!({
+                        "threadId": tid,
+                        "input": input,
+                        "effort": effort,
+                        "approvalPolicy": "never",
+                    });
+                    if let Some(m) = req.model.as_deref().filter(|s| !s.trim().is_empty()) {
+                        turn_params["model"] = Value::String(m.to_string());
+                    }
+                    let turn = serde_json::json!({
+                        "jsonrpc": "2.0", "id": ID_TURN, "method": "turn/start", "params": turn_params
+                    });
+                    let _ = stdin.write_all(send(turn).as_bytes()).await;
+                    let _ = stdin.flush().await;
+                    continue;
+                }
+
+                if id == Some(ID_TURN) {
+                    if let Some(err) = val.get("error") {
+                        let msg = err.get("message").and_then(Value::as_str).unwrap_or("Codex turn/start failed");
+                        let _ = ev_tx.send(AgentChatEvent::Error(msg.to_string()));
+                        exit_code = 1;
+                        break;
+                    }
+                    if let Some(turn) = val.pointer("/result/turn/id").and_then(Value::as_str) {
+                        state.turn_id = Some(turn.to_string());
+                    }
+                    continue;
+                }
+
+                if id.is_some() {
+                    continue; // e.g. initialize / interrupt responses
+                }
+
+                for ev in parse_codex_app_server_notification(&val, &mut state) {
+                    let _ = ev_tx.send(ev);
+                }
+                if let Some(code) = state.finished {
+                    exit_code = code;
+                    break;
+                }
+            }
+        }
+    }
+
+    drop(stdin);
+    let _ = child.start_kill();
+    let _ = child.wait().await;
+    let stderr = match stderr_task {
+        Some(task) => task.await.unwrap_or_default(),
+        None => String::new(),
+    };
+    // Stream ended before `turn/completed` (crash, auth failure, bad flag): surface why.
+    if exit_code == 0 && state.finished.is_none() {
+        let msg = if !stderr.trim().is_empty() {
+            truncate_chars(stderr.trim(), 1200)
+        } else if got_any_output {
+            "Codex app-server exited before the turn completed.".to_string()
+        } else {
+            "Codex app-server produced no output.".to_string()
+        };
+        let _ = ev_tx.send(AgentChatEvent::Error(msg));
+        exit_code = 1;
+    }
     let _ = ev_tx.send(AgentChatEvent::Done { exit_code });
 }
 
@@ -2303,5 +2861,126 @@ mod tests {
         assert_eq!(om.len(), 1);
         assert_eq!(om[0].id, "ollama-cloud/beam");
         assert!(om[0].is_default);
+    }
+
+    #[test]
+    fn codex_app_server_notifications_map_to_chat_events() {
+        let mut st = CodexAppServerState::default();
+        let parse = |st: &mut CodexAppServerState, raw: &str| {
+            parse_codex_app_server_notification(&serde_json::from_str(raw).unwrap(), st)
+        };
+
+        assert!(parse(&mut st, r#"{"method":"turn/started","params":{"threadId":"t1","turn":{"id":"turn-1","items":[],"status":"inProgress"}}}"#).is_empty());
+        assert_eq!(st.turn_id.as_deref(), Some("turn-1"));
+
+        let ev = parse(
+            &mut st,
+            r#"{"method":"item/agentMessage/delta","params":{"delta":"Hel","itemId":"m1","threadId":"t1","turnId":"turn-1"}}"#,
+        );
+        assert_eq!(ev, vec![AgentChatEvent::TextDelta("Hel".into())]);
+        // Completed message already streamed: no duplicate text.
+        assert!(parse(&mut st, r#"{"method":"item/completed","params":{"item":{"type":"agentMessage","id":"m1","text":"Hello"},"threadId":"t1","turnId":"turn-1","completedAtMs":1}}"#).is_empty());
+
+        let ev = parse(
+            &mut st,
+            r#"{"method":"item/started","params":{"item":{"type":"commandExecution","id":"c1","command":"ls -la","status":"inProgress"},"threadId":"t1","turnId":"turn-1","startedAtMs":1}}"#,
+        );
+        assert_eq!(
+            ev,
+            vec![AgentChatEvent::ToolStart {
+                id: "c1".into(),
+                name: "Shell".into(),
+                summary: "ls -la".into()
+            }]
+        );
+        let ev = parse(
+            &mut st,
+            r#"{"method":"item/completed","params":{"item":{"type":"commandExecution","id":"c1","command":"ls -la","status":"failed","exitCode":2,"aggregatedOutput":"nope"},"threadId":"t1","turnId":"turn-1","completedAtMs":2}}"#,
+        );
+        assert_eq!(
+            ev,
+            vec![AgentChatEvent::ToolEnd {
+                id: "c1".into(),
+                name: "Shell".into(),
+                output_preview: "nope".into(),
+                is_error: true
+            }]
+        );
+
+        let ev = parse(
+            &mut st,
+            r#"{"method":"item/started","params":{"item":{"type":"mcpToolCall","id":"x1","server":"termivex","tool":"termivex_hosts","arguments":{},"status":"inProgress"},"threadId":"t1","turnId":"turn-1","startedAtMs":3}}"#,
+        );
+        assert!(
+            matches!(&ev[0], AgentChatEvent::ToolStart { name, .. } if name == "termivex.termivex_hosts")
+        );
+
+        // A second, non-streamed agent message is separated from the first.
+        let ev = parse(
+            &mut st,
+            r#"{"method":"item/completed","params":{"item":{"type":"agentMessage","id":"m2","text":"Done."},"threadId":"t1","turnId":"turn-1","completedAtMs":4}}"#,
+        );
+        assert_eq!(ev, vec![AgentChatEvent::TextDelta("\n\nDone.".into())]);
+
+        let ev = parse(
+            &mut st,
+            r#"{"method":"thread/tokenUsage/updated","params":{"threadId":"t1","turnId":"turn-1","tokenUsage":{"last":{"inputTokens":1200,"cachedInputTokens":0,"outputTokens":30,"reasoningOutputTokens":0,"totalTokens":1230},"total":{"inputTokens":1200,"cachedInputTokens":0,"outputTokens":30,"reasoningOutputTokens":0,"totalTokens":1230},"modelContextWindow":272000}}}"#,
+        );
+        assert_eq!(
+            ev,
+            vec![AgentChatEvent::Usage {
+                input_tokens: 1200,
+                output_tokens: 30,
+                context_window: 272000
+            }]
+        );
+
+        // Retried errors are not surfaced; final ones are.
+        assert!(parse(&mut st, r#"{"method":"error","params":{"error":{"message":"overloaded"},"threadId":"t1","turnId":"turn-1","willRetry":true}}"#).is_empty());
+        assert_eq!(st.finished, None);
+
+        let ev = parse(
+            &mut st,
+            r#"{"method":"turn/completed","params":{"threadId":"t1","turn":{"id":"turn-1","items":[],"status":"failed","error":{"message":"usage limit reached"}}}}"#,
+        );
+        assert_eq!(
+            ev,
+            vec![AgentChatEvent::Error("usage limit reached".into())]
+        );
+        assert_eq!(st.finished, Some(1));
+
+        let mut st2 = CodexAppServerState::default();
+        parse(
+            &mut st2,
+            r#"{"method":"turn/completed","params":{"threadId":"t1","turn":{"id":"turn-2","items":[],"status":"interrupted"}}}"#,
+        );
+        assert_eq!(st2.finished, Some(130));
+    }
+
+    #[test]
+    fn codex_app_server_server_requests_always_get_a_reply() {
+        let approval: Value = serde_json::from_str(
+            r#"{"jsonrpc":"2.0","id":7,"method":"item/commandExecution/requestApproval","params":{}}"#,
+        )
+        .unwrap();
+        let r = codex_app_server_request_reply(&approval, AgentPermissionMode::Ask);
+        assert_eq!(r["id"], 7);
+        assert_eq!(r["result"]["decision"], "decline");
+        let r = codex_app_server_request_reply(&approval, AgentPermissionMode::FullAccess);
+        assert_eq!(r["result"]["decision"], "accept");
+
+        let legacy: Value =
+            serde_json::from_str(r#"{"id":"a","method":"execCommandApproval","params":{}}"#)
+                .unwrap();
+        assert_eq!(
+            codex_app_server_request_reply(&legacy, AgentPermissionMode::FullAccess)["result"]["decision"],
+            "approved"
+        );
+
+        let input: Value =
+            serde_json::from_str(r#"{"id":9,"method":"item/tool/requestUserInput","params":{}}"#)
+                .unwrap();
+        let r = codex_app_server_request_reply(&input, AgentPermissionMode::FullAccess);
+        assert_eq!(r["error"]["code"], -32601);
     }
 }
