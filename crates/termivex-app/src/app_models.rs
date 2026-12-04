@@ -6,6 +6,7 @@ use gpui_kit::{App, Entity, Subscription};
 use std::collections::HashSet;
 use std::time::Instant;
 use termivex_core::agent::AgentApprovalPrompt;
+use termivex_core::agent::chat::{AgentEffortLevel, AgentPermissionMode, HarnessModelOption};
 use termivex_core::events::{AuthInputPrompt, HostKeyPrompt};
 use termivex_core::pane_tree::{BroadcastState, PaneNode, SplitAxis};
 use termivex_core::recording::SessionRecorder;
@@ -527,6 +528,14 @@ pub enum AgentDrawerMode {
     Tui,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentDrawerPopover {
+    Harness,
+    Permission,
+    ModelEffort,
+    ContextInfo,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AgentChatRole {
     User,
@@ -553,15 +562,39 @@ pub struct AgentChatMessage {
     pub text: String,
     pub thinking: String,
     pub tools: Vec<AgentChatToolCall>,
+    pub attachments: Vec<String>,
     pub streaming: bool,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct AgentChatThread {
+    pub id: String,
+    pub harness_id: String,
+    pub title: String,
     pub resume_session_id: Option<String>,
     pub model: Option<String>,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub context_window: u64,
     pub messages: Vec<AgentChatMessage>,
     pub streaming: bool,
+}
+
+impl AgentChatThread {
+    pub fn new(id: String, harness_id: String) -> Self {
+        Self {
+            id,
+            harness_id,
+            title: "New Chat".into(),
+            resume_session_id: None,
+            model: None,
+            input_tokens: 0,
+            output_tokens: 0,
+            context_window: 200_000,
+            messages: Vec::new(),
+            streaming: false,
+        }
+    }
 }
 
 pub struct AgentDrawerTui {
@@ -575,10 +608,20 @@ pub struct AgentDrawerTui {
 
 pub struct AgentDrawerState {
     pub open: bool,
+    pub full_screen: bool,
     pub wide: bool,
     pub mode: AgentDrawerMode,
+    pub default_harness_id: String,
     pub active_harness_id: String,
-    pub threads: std::collections::HashMap<String, AgentChatThread>,
+    pub permission_mode: AgentPermissionMode,
+    pub effort: AgentEffortLevel,
+    pub selected_models: std::collections::HashMap<String, String>,
+    pub model_catalogs: std::collections::HashMap<String, Vec<HarnessModelOption>>,
+    pub model_search: Entity<InputState>,
+    pub attachments: Vec<std::path::PathBuf>,
+    pub open_popover: Option<AgentDrawerPopover>,
+    pub threads: Vec<AgentChatThread>,
+    pub active_thread_id: Option<String>,
     pub composer: Entity<TextareaState>,
     pub broker_session_id: Option<String>,
     pub broker_token: Option<String>,

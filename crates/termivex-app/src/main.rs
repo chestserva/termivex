@@ -29,6 +29,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use terminal_view::TerminalView;
+use termivex_core::agent::chat::{AgentEffortLevel, AgentPermissionMode};
 use termivex_core::agent::{
     AgentAccessLevel, AgentApprovalDecision, AgentApprovalPrompt, AgentSessionInfo,
     ENV_AGENT_TOKEN, ENV_BROKER_ADDR, HubDetectionReport, start_broker_rpc_server,
@@ -65,6 +66,7 @@ use termivex_updater::{
 };
 use theme::HdButtonExt as _;
 use uuid::Uuid;
+use views::agent_drawer::{SETTING_DEFAULT_AGENT_HARNESS, SETTING_DEFAULT_AGENT_PERMISSION};
 
 pub struct TermivexApp {
     pub core: Arc<CoreState>,
@@ -139,8 +141,24 @@ impl TermivexApp {
             cx.new(|cx| InputState::new(window, cx).placeholder("e.g. staging, web"));
         let agent_drawer_composer = cx.new(|cx| {
             TextareaState::new(window, cx)
-                .placeholder("Ask your agent anything… (uses your local CLI + tvx broker)")
+                .placeholder("Ask anything, attach files, or manage SSH hosts…")
         });
+        let agent_model_search =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Search models..."));
+        let saved_default_harness = core
+            .db
+            .get_app_setting(SETTING_DEFAULT_AGENT_HARNESS)
+            .ok()
+            .flatten()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "claude-code".to_string());
+        let saved_default_permission = core
+            .db
+            .get_app_setting(SETTING_DEFAULT_AGENT_PERMISSION)
+            .ok()
+            .flatten()
+            .map(|s| AgentPermissionMode::from_str_lossy(&s))
+            .unwrap_or(AgentPermissionMode::Ask);
         let local_listing =
             sftp_manager::list_local_dir(None).unwrap_or(sftp_manager::DirListResponse {
                 current_path: sftp_manager::get_default_local_dir(),
@@ -160,6 +178,11 @@ impl TermivexApp {
 
             if ks.key.eq_ignore_ascii_case("escape") {
                 let handled = app.update(cx, |this, cx| {
+                    if this.agent_drawer.open_popover.is_some() {
+                        this.agent_drawer.open_popover = None;
+                        cx.notify();
+                        return true;
+                    }
                     if this.modal.is_some() {
                         this.close_modal(cx);
                         return true;
@@ -194,8 +217,7 @@ impl TermivexApp {
                 || (cmd && shift && ks.key.eq_ignore_ascii_case("a"))
             {
                 app.update(cx, |this, cx| {
-                    this.agent_drawer.open = !this.agent_drawer.open;
-                    cx.notify();
+                    this.toggle_agent_drawer(cx);
                 });
                 cx.stop_propagation();
                 return;
@@ -379,10 +401,20 @@ impl TermivexApp {
             tab_agent_sessions: HashMap::new(),
             agent_drawer: AgentDrawerState {
                 open: false,
+                full_screen: false,
                 wide: false,
                 mode: AgentDrawerMode::Chat,
-                active_harness_id: "claude-code".into(),
-                threads: HashMap::new(),
+                default_harness_id: saved_default_harness.clone(),
+                active_harness_id: saved_default_harness,
+                permission_mode: saved_default_permission,
+                effort: AgentEffortLevel::High,
+                selected_models: HashMap::new(),
+                model_catalogs: HashMap::new(),
+                model_search: agent_model_search,
+                attachments: Vec::new(),
+                open_popover: None,
+                threads: Vec::new(),
+                active_thread_id: None,
                 composer: agent_drawer_composer,
                 broker_session_id: None,
                 broker_token: None,
@@ -4758,6 +4790,7 @@ impl Render for TermivexApp {
                             })
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.active_tab_id = None;
+                                this.agent_drawer.full_screen = false;
                                 cx.notify();
                             }))
                             .child(
@@ -4821,6 +4854,7 @@ impl Render for TermivexApp {
                             .hover(|d| d.bg(theme::c(theme::SURFACE)))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.active_tab_id = Some(id_sel.clone());
+                                this.agent_drawer.full_screen = false;
                                 if let Some(t) = this.tabs.iter().find(|x| x.id == id_sel)
                                     && let Some(pane) = t.focused_pane()
                                 {
@@ -4900,10 +4934,68 @@ impl Render for TermivexApp {
                                 )
                             })
                             .child({
-                                let drawer_open = self.agent_drawer.open;
+                                let fs_active = self.agent_drawer.full_screen;
+                                div()
+                                    .id("top-toggle-agents-fullscreen")
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .h(px(28.))
+                                    .px_2p5()
+                                    .rounded_lg()
+                                    .border_1()
+                                    .border_color(if fs_active {
+                                        theme::hsla(theme::ACCENT).opacity(0.6)
+                                    } else {
+                                        theme::hsla(theme::LINE)
+                                    })
+                                    .bg(if fs_active {
+                                        theme::hsla(theme::ACCENT).opacity(0.16)
+                                    } else {
+                                        theme::hsla(theme::SURFACE)
+                                    })
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(if fs_active {
+                                        theme::c(theme::FG)
+                                    } else {
+                                        theme::c(theme::SOFT)
+                                    })
+                                    .hover(|d| {
+                                        d.bg(theme::c(theme::RAISED))
+                                            .text_color(theme::c(theme::FG))
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if this.agent_drawer.full_screen {
+                                            this.agent_drawer.full_screen = false;
+                                            cx.notify();
+                                        } else {
+                                            this.open_agents_fullscreen_mode(cx);
+                                        }
+                                    }))
+                                    .child(theme::icon(
+                                        IconName::Bot,
+                                        13.0,
+                                        if fs_active {
+                                            theme::ACCENT_SOFT
+                                        } else {
+                                            theme::SOFT
+                                        },
+                                    ))
+                                    .child("Agents Mode")
+                            })
+                            .child({
+                                let drawer_open =
+                                    self.agent_drawer.open && !self.agent_drawer.full_screen;
                                 let any_streaming =
-                                    self.agent_drawer.threads.values().any(|t| t.streaming);
-                                let active_hid = self.agent_drawer.active_harness_id.clone();
+                                    self.agent_drawer.threads.iter().any(|t| t.streaming);
+                                let active_hid = if self.agent_drawer.open {
+                                    self.agent_drawer.active_harness_id.clone()
+                                } else {
+                                    self.resolve_default_harness_id()
+                                };
                                 div()
                                     .id("top-toggle-agent-drawer")
                                     .flex()
@@ -4937,11 +5029,10 @@ impl Render for TermivexApp {
                                             .text_color(theme::c(theme::FG))
                                     })
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.agent_drawer.open = !this.agent_drawer.open;
-                                        cx.notify();
+                                        this.toggle_agent_drawer(cx);
                                     }))
                                     .child(theme::harness_logo(&active_hid, 14.0))
-                                    .child("Agent")
+                                    .child("Sidebar")
                                     .when(any_streaming, |d| {
                                         d.child(
                                             div()
@@ -5053,7 +5144,10 @@ impl Render for TermivexApp {
                         ),
                 )
             })
-            .child(
+            .child(if self.agent_drawer.full_screen {
+                self.render_agents_fullscreen_view(window, cx)
+                    .into_any_element()
+            } else {
                 div()
                     .flex_1()
                     .min_h_0()
@@ -5073,8 +5167,9 @@ impl Render for TermivexApp {
                     )
                     .when(self.agent_drawer.open, |d| {
                         d.child(self.render_agent_drawer(window, cx))
-                    }),
-            )
+                    })
+                    .into_any_element()
+            })
             .children(self.render_active_modal(window, cx))
     }
 }

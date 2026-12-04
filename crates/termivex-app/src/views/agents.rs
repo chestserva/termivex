@@ -18,6 +18,7 @@ use gpui_kit::component::input::InputState;
 use gpui_kit::component::{Disableable as _, Icon};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use termivex_core::agent::chat::AgentPermissionMode;
 use termivex_core::agent::{
     AgentAccessLevel, DetectedHarness, HarnessInstallStatus, detect_agent_hub,
     fetch_install_script_preview,
@@ -44,12 +45,20 @@ impl TermivexApp {
                     this.agent_hub_report = rep;
                     this.agent_hub_scanning = false;
                     let avail = this.available_agent_harnesses();
+                    // Keep saved default harness if installed; otherwise fall back to first installed
+                    if !avail
+                        .iter()
+                        .any(|(id, _, _)| id == &this.agent_drawer.default_harness_id)
+                        && let Some((first_id, _, _)) = avail.first()
+                    {
+                        this.agent_drawer.default_harness_id = first_id.clone();
+                    }
                     if !avail
                         .iter()
                         .any(|(id, _, _)| id == &this.agent_drawer.active_harness_id)
-                        && let Some((first_id, _, _)) = avail.first()
                     {
-                        this.agent_drawer.active_harness_id = first_id.clone();
+                        this.agent_drawer.active_harness_id =
+                            this.agent_drawer.default_harness_id.clone();
                     }
                     cx.notify();
                 });
@@ -219,11 +228,21 @@ impl TermivexApp {
                             .items_center()
                             .gap_2()
                             .child(
-                                Button::new("ag-open-test-shell")
+                                Button::new("ag-open-fullscreen-chat")
                                     .primary()
                                     .hd()
+                                    .icon(Icon::new(IconName::Bot))
+                                    .label("Agents Mode")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.open_agents_fullscreen_mode(cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("ag-open-test-shell")
+                                    .hd_surface()
+                                    .hd()
                                     .icon(Icon::new(IconName::Terminal))
-                                    .label("Test Agent Shell")
+                                    .label("Test Shell")
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.open_agent_test_shell_tab(window, cx);
                                     })),
@@ -373,10 +392,137 @@ impl TermivexApp {
     }
 
     fn render_agent_hub_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let default_hid = self.resolve_default_harness_id();
+        let default_name = self.harness_display_name(&default_hid);
+        let default_perm = self.agent_drawer.permission_mode;
+
         div()
             .flex()
             .flex_col()
             .gap_5()
+            // Default Agent Harness & Default Permission Settings Card
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .p_4()
+                    .rounded_xl()
+                    .bg(theme::c(SURFACE))
+                    .border_1()
+                    .border_color(theme::c(LINE))
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap_4()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_3()
+                            .child(theme::harness_logo_badge(&default_hid, 38.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(theme::c(FG))
+                                                    .child(format!("Default Agent: {default_name}")),
+                                            )
+                                            .child(
+                                                div()
+                                                    .px_1p5()
+                                                    .py_0p5()
+                                                    .rounded_sm()
+                                                    .bg(theme::hsla(ACCENT).opacity(0.18))
+                                                    .text_xs()
+                                                    .text_color(theme::c(ACCENT_SOFT))
+                                                    .child("Auto-selected"),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .min_w_0()
+                                            .whitespace_normal()
+                                            .text_xs()
+                                            .text_color(theme::c(MUTED))
+                                            .child("Opening the Right Agent Sidebar (Ctrl+Shift+A) or Full-Screen Agents Mode automatically starts on this default harness."),
+                                    ),
+                            ),
+                    )
+                    // Default Permission Mode Segmented Control
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .flex_shrink_0()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme::c(MUTED))
+                                    .child("Default permission:"),
+                            )
+                            .child(
+                                div()
+                                    .p_0p5()
+                                    .rounded_lg()
+                                    .bg(theme::c(CHROME))
+                                    .border_1()
+                                    .border_color(theme::c(LINE))
+                                    .flex()
+                                    .flex_row()
+                                    .gap_0p5()
+                                    .children(
+                                        [
+                                            AgentPermissionMode::Ask,
+                                            AgentPermissionMode::AcceptEdits,
+                                            AgentPermissionMode::FullAccess,
+                                        ]
+                                        .into_iter()
+                                        .map(|pm| {
+                                            let active = pm == default_perm;
+                                            Button::new(SharedString::from(format!(
+                                                "hub-def-perm-{}",
+                                                pm.as_str()
+                                            )))
+                                            .with_variant(if active {
+                                                if pm == AgentPermissionMode::FullAccess {
+                                                    ButtonVariant::Warning
+                                                } else {
+                                                    ButtonVariant::Primary
+                                                }
+                                            } else {
+                                                ButtonVariant::Ghost
+                                            })
+                                            .hd_compact()
+                                            .label(pm.label())
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.set_agent_permission_mode(pm, cx);
+                                            }))
+                                        }),
+                                    ),
+                            ),
+                    ),
+            )
             // Zero-trust guarantee banner
             .child(
                 div()
@@ -603,6 +749,8 @@ impl TermivexApp {
         let id_uninst = h.spec.id.clone();
         let id_chat = h.spec.id.clone();
         let id_tui = h.spec.id.clone();
+        let id_default = h.spec.id.clone();
+        let is_default = self.resolve_default_harness_id() == h.spec.id;
 
         div()
             .w_full()
@@ -646,11 +794,32 @@ impl TermivexApp {
                                         div()
                                             .flex_1()
                                             .min_w_0()
-                                            .text_sm()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(theme::c(FG))
-                                            .truncate()
-                                            .child(h.spec.name.clone()),
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(theme::c(FG))
+                                                    .truncate()
+                                                    .child(h.spec.name.clone()),
+                                            )
+                                            .when(is_default && is_installed, |d| {
+                                                d.child(
+                                                    div()
+                                                        .px_1p5()
+                                                        .py_0p5()
+                                                        .rounded_sm()
+                                                        .bg(theme::hsla(ACCENT).opacity(0.20))
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(theme::c(ACCENT_SOFT))
+                                                        .flex_shrink_0()
+                                                        .child("Default"),
+                                                )
+                                            }),
                                     ),
                             )
                             .child(
@@ -760,7 +929,18 @@ impl TermivexApp {
                     .justify_end()
                     .gap_1p5()
                     .when(is_installed, |d| {
-                        d.child(
+                        d.when(!is_default, |inner| {
+                            inner.child(
+                                Button::new(SharedString::from(format!("h-def-{}", h.spec.id)))
+                                    .hd_outline()
+                                    .hd_compact()
+                                    .label("Set Default")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.set_default_agent_harness(id_default.clone(), cx);
+                                    })),
+                            )
+                        })
+                        .child(
                             Button::new(SharedString::from(format!("h-launch-{}", h.spec.id)))
                                 .primary()
                                 .hd_compact()

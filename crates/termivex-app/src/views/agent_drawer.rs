@@ -1,17 +1,23 @@
-//! Right-side docked AI Agent Sidebar with Native Chat UI and embedded TUI mode.
+//! Orca-inspired AI Agent Chat UI — available both as a docked **Right Agent Sidebar**
+//! (alongside your SSH/local terminals & Vault) and as a **Full-Screen Agents Mode** workspace.
 //!
-//! Connects directly to whichever installed harness the user selects (Claude Code,
-//! Codex, OpenCode, Pi, Oh My Pi, Antigravity CLI, or custom CLI agents) using the
-//! user's own accounts and Termivex's local zero-trust Agent Broker (`tvx`).
+//! Features:
+//! - Header Harness Dropdown with official HD brand icons (auto-loads saved Default Harness)
+//! - Orca-style rich Composer: `+` attach any file, Shield Permission popover (`Ask for approval`,
+//!   `Accept edits`, `Full access`), Model & Effort popover (live CLI model discovery + search +
+//!   `Low/Med/High/Max`), live Context Token Meter popover, and Send/Stop control
+//! - Seamless `Chat` (Native streaming UI) and `TUI` (embedded interactive terminal) modes
+//! - Multi-thread conversation list in Full-Screen Agents Mode
 
 use crate::TermivexApp;
 use crate::app_models::{
-    AgentChatMessage, AgentChatRole, AgentChatToolCall, AgentDrawerMode, AgentDrawerTui,
+    AgentChatMessage, AgentChatRole, AgentChatThread, AgentChatToolCall, AgentDrawerMode,
+    AgentDrawerPopover, AgentDrawerTui,
 };
 use crate::terminal_view::TerminalView;
 use crate::theme::{
-    self, ACCENT, ACCENT_SOFT, CHROME, DANGER, DANGER_SOFT, FG, HdButtonExt, LINE, LINE_STRONG,
-    MUTED, OK, OK_SOFT, RAISED, SOFT, SURFACE, WARN, WARN_SOFT,
+    self, ACCENT, ACCENT_SOFT, CANVAS, CHROME, DANGER, DANGER_SOFT, FG, HdButtonExt, LINE,
+    LINE_STRONG, MUTED, OK, OK_SOFT, RAISED, SOFT, SURFACE, WARN, WARN_SOFT,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
@@ -20,17 +26,85 @@ use gpui_kit::component::{Disableable as _, Icon};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     AnyElement, AppContext as _, Context, FontWeight, InteractiveElement, IntoElement,
-    ParentElement, SharedString, StatefulInteractiveElement, Styled, Window, div, px,
+    ParentElement, PathPromptOptions, SharedString, StatefulInteractiveElement, Styled, Window,
+    div, px,
 };
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Duration;
-use termivex_core::agent::chat::{AgentChatEvent, AgentChatTurnRequest, spawn_chat_turn};
+use termivex_core::agent::chat::{
+    AgentChatEvent, AgentChatTurnRequest, AgentEffortLevel, AgentPermissionMode,
+    HarnessModelOption, curated_models_for_harness, discover_harness_models, spawn_chat_turn,
+};
 use termivex_core::agent::{ENV_AGENT_TOKEN, ENV_BROKER_ADDR};
 use termivex_core::clipboard_manager::write_clipboard_text;
 use uuid::Uuid;
 
+pub const SETTING_DEFAULT_AGENT_HARNESS: &str = "default_agent_harness";
+pub const SETTING_DEFAULT_AGENT_PERMISSION: &str = "default_agent_permission";
+
 impl TermivexApp {
+    /// Persist the user's Default Agent Harness and switch the active drawer to it.
+    pub fn set_default_agent_harness(&mut self, harness_id: String, cx: &mut Context<Self>) {
+        let _ = self
+            .core
+            .db
+            .set_app_setting(SETTING_DEFAULT_AGENT_HARNESS, &harness_id);
+        self.agent_drawer.default_harness_id = harness_id.clone();
+        self.agent_drawer.active_harness_id = harness_id.clone();
+        self.ensure_harness_models_loaded(&harness_id, cx);
+        self.banner_info = Some(format!(
+            "Default agent harness set to {}.",
+            self.harness_display_name(&harness_id)
+        ));
+        cx.notify();
+    }
+
+    /// Persist default permission mode (used by composer Shield menu & Agents Hub settings).
+    pub fn set_agent_permission_mode(&mut self, mode: AgentPermissionMode, cx: &mut Context<Self>) {
+        self.agent_drawer.permission_mode = mode;
+        self.agent_drawer.open_popover = None;
+        let _ = self
+            .core
+            .db
+            .set_app_setting(SETTING_DEFAULT_AGENT_PERMISSION, mode.as_str());
+        cx.notify();
+    }
+
+    pub fn toggle_agent_drawer(&mut self, cx: &mut Context<Self>) {
+        if self.agent_drawer.full_screen {
+            self.agent_drawer.full_screen = false;
+            self.agent_drawer.open = true;
+            cx.notify();
+            return;
+        }
+        self.agent_drawer.open = !self.agent_drawer.open;
+        self.agent_drawer.open_popover = None;
+        if self.agent_drawer.open {
+            // Auto-select saved default harness if no thread is active yet
+            let default_id = self.resolve_default_harness_id();
+            if self.agent_drawer.active_thread_id.is_none() {
+                self.agent_drawer.active_harness_id = default_id.clone();
+            }
+            let hid = self.resolve_active_drawer_harness_id();
+            self.ensure_harness_models_loaded(&hid, cx);
+        }
+        cx.notify();
+    }
+
+    pub fn open_agents_fullscreen_mode(&mut self, cx: &mut Context<Self>) {
+        let default_id = self.resolve_default_harness_id();
+        if self.agent_drawer.active_thread_id.is_none() {
+            self.agent_drawer.active_harness_id = default_id;
+        }
+        self.agent_drawer.full_screen = true;
+        self.agent_drawer.open = true;
+        self.agent_drawer.open_popover = None;
+        let hid = self.resolve_active_drawer_harness_id();
+        self.ensure_harness_models_loaded(&hid, cx);
+        cx.notify();
+    }
+
     /// Open the right-side Agent Sidebar focused on a specific harness in Chat or TUI mode.
     pub fn open_agent_in_drawer(
         &mut self,
@@ -40,8 +114,22 @@ impl TermivexApp {
         cx: &mut Context<Self>,
     ) {
         self.agent_drawer.open = true;
-        self.agent_drawer.active_harness_id = harness_id;
+        self.agent_drawer.open_popover = None;
+        self.agent_drawer.active_harness_id = harness_id.clone();
         self.agent_drawer.mode = mode;
+        // Focus existing thread for this harness or create/select cleanly
+        if let Some(t) = self
+            .agent_drawer
+            .threads
+            .iter()
+            .rev()
+            .find(|t| t.harness_id == harness_id)
+        {
+            self.agent_drawer.active_thread_id = Some(t.id.clone());
+        } else {
+            self.agent_drawer.active_thread_id = None;
+        }
+        self.ensure_harness_models_loaded(&harness_id, cx);
         if mode == AgentDrawerMode::Tui {
             self.switch_agent_drawer_to_tui(window, cx);
         } else {
@@ -55,7 +143,20 @@ impl TermivexApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.agent_drawer.active_harness_id = harness_id;
+        self.agent_drawer.active_harness_id = harness_id.clone();
+        self.agent_drawer.open_popover = None;
+        if let Some(t) = self
+            .agent_drawer
+            .threads
+            .iter()
+            .rev()
+            .find(|t| t.harness_id == harness_id)
+        {
+            self.agent_drawer.active_thread_id = Some(t.id.clone());
+        } else {
+            self.agent_drawer.active_thread_id = None;
+        }
+        self.ensure_harness_models_loaded(&harness_id, cx);
         if self.agent_drawer.mode == AgentDrawerMode::Tui {
             self.switch_agent_drawer_to_tui(window, cx);
         } else {
@@ -63,8 +164,71 @@ impl TermivexApp {
         }
     }
 
+    pub fn ensure_harness_models_loaded(&mut self, harness_id: &str, cx: &mut Context<Self>) {
+        if self.agent_drawer.model_catalogs.contains_key(harness_id) {
+            return;
+        }
+        // Seed immediately with curated catalog so UI never waits
+        let curated = curated_models_for_harness(harness_id);
+        self.agent_drawer
+            .model_catalogs
+            .insert(harness_id.to_string(), curated);
+
+        let bin_opt = self
+            .available_agent_harnesses()
+            .into_iter()
+            .find(|(id, _, _)| id == harness_id)
+            .map(|(_, _, b)| PathBuf::from(b));
+
+        if let Some(bin) = bin_opt
+            && matches!(harness_id, "antigravity-cli" | "opencode" | "pi")
+        {
+            let hid = harness_id.to_string();
+            let rt = self.rt.clone();
+            cx.spawn(async move |this, cx| {
+                let hid_bg = hid.clone();
+                let res = rt
+                    .spawn_blocking(move || discover_harness_models(&hid_bg, &bin))
+                    .await;
+                if let Ok(models) = res
+                    && !models.is_empty()
+                {
+                    let _ = this.update(cx, |this, cx| {
+                        this.agent_drawer.model_catalogs.insert(hid, models);
+                        cx.notify();
+                    });
+                }
+            })
+            .detach();
+        }
+    }
+
+    pub fn prompt_attach_agent_files(&mut self, cx: &mut Context<Self>) {
+        self.agent_drawer.open_popover = None;
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("Attach file(s) to agent message".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await {
+                let _ = this.update(cx, |this, cx| {
+                    for p in paths {
+                        if !this.agent_drawer.attachments.iter().any(|x| x == &p) {
+                            this.agent_drawer.attachments.push(p);
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
     pub fn switch_agent_drawer_to_tui(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.agent_drawer.mode = AgentDrawerMode::Tui;
+        self.agent_drawer.open_popover = None;
         let active_id = self.resolve_active_drawer_harness_id();
         let needs_spawn = self
             .agent_drawer
@@ -81,6 +245,21 @@ impl TermivexApp {
         }
     }
 
+    pub fn resolve_default_harness_id(&self) -> String {
+        let available = self.available_agent_harnesses();
+        if available
+            .iter()
+            .any(|(id, _, _)| id == &self.agent_drawer.default_harness_id)
+        {
+            self.agent_drawer.default_harness_id.clone()
+        } else {
+            available
+                .first()
+                .map(|(id, _, _)| id.clone())
+                .unwrap_or_else(|| self.agent_drawer.default_harness_id.clone())
+        }
+    }
+
     fn resolve_active_drawer_harness_id(&self) -> String {
         let available = self.available_agent_harnesses();
         if available
@@ -89,15 +268,27 @@ impl TermivexApp {
         {
             self.agent_drawer.active_harness_id.clone()
         } else {
-            available
-                .first()
-                .map(|(id, _, _)| id.clone())
-                .unwrap_or_else(|| self.agent_drawer.active_harness_id.clone())
+            self.resolve_default_harness_id()
         }
     }
 
+    pub fn harness_display_name(&self, harness_id: &str) -> String {
+        self.available_agent_harnesses()
+            .into_iter()
+            .find(|(id, _, _)| id == harness_id)
+            .map(|(_, name, _)| name)
+            .unwrap_or_else(|| match harness_id {
+                "claude-code" => "Claude Code".into(),
+                "codex" => "OpenAI Codex CLI".into(),
+                "opencode" => "OpenCode".into(),
+                "pi" => "Pi Coding Agent".into(),
+                "omp" => "omp (Oh My Pi)".into(),
+                "antigravity-cli" => "Antigravity CLI".into(),
+                other => other.to_string(),
+            })
+    }
+
     pub fn restart_agent_drawer_tui(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // Tear down previous drawer TUI session if any
         if let Some(old) = self.agent_drawer.tui.take() {
             let _ = self.core.pty.close(&old.pty_session_id);
             self.core.broker.revoke_session(&old.broker_session_id);
@@ -153,7 +344,7 @@ impl TermivexApp {
                     t.set_session_id(pty_sid.clone(), cx);
                     t.feed_status_line(
                         &format!(
-                            "\x1b[38;5;209m● {hname} Sidebar TUI (tvx broker active)\x1b[0m\r\n"
+                            "\x1b[38;5;209m● {hname} Interactive TUI (tvx broker active)\x1b[0m\r\n"
                         ),
                         cx,
                     );
@@ -190,10 +381,16 @@ impl TermivexApp {
         }
     }
 
-    pub fn reset_active_agent_conversation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn start_new_agent_thread(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.cancel_active_agent_chat_turn(cx);
+        self.agent_drawer.open_popover = None;
+        self.agent_drawer.attachments.clear();
         let hid = self.resolve_active_drawer_harness_id();
-        self.agent_drawer.threads.remove(&hid);
+        let new_id = Uuid::new_v4().to_string();
+        self.agent_drawer
+            .threads
+            .push(AgentChatThread::new(new_id.clone(), hid));
+        self.agent_drawer.active_thread_id = Some(new_id);
         if self.agent_drawer.mode == AgentDrawerMode::Tui {
             self.restart_agent_drawer_tui(window, cx);
         } else {
@@ -201,27 +398,58 @@ impl TermivexApp {
         }
     }
 
+    pub fn select_agent_thread(&mut self, thread_id: String, cx: &mut Context<Self>) {
+        if let Some(t) = self.agent_drawer.threads.iter().find(|t| t.id == thread_id) {
+            let hid = t.harness_id.clone();
+            self.agent_drawer.active_thread_id = Some(thread_id);
+            self.agent_drawer.active_harness_id = hid.clone();
+            self.agent_drawer.mode = AgentDrawerMode::Chat;
+            self.agent_drawer.open_popover = None;
+            self.ensure_harness_models_loaded(&hid, cx);
+            cx.notify();
+        }
+    }
+
+    pub fn delete_agent_thread(&mut self, thread_id: String, cx: &mut Context<Self>) {
+        let was_active = self.agent_drawer.active_thread_id.as_deref() == Some(&thread_id);
+        if was_active {
+            self.cancel_active_agent_chat_turn(cx);
+        }
+        self.agent_drawer.threads.retain(|t| t.id != thread_id);
+        if was_active {
+            self.agent_drawer.active_thread_id =
+                self.agent_drawer.threads.last().map(|t| t.id.clone());
+        }
+        cx.notify();
+    }
+
     pub fn submit_agent_drawer_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let raw = self.agent_drawer.composer.read(cx).value().to_string();
         let prompt = raw.trim().to_string();
-        if prompt.is_empty() {
+        if prompt.is_empty() && self.agent_drawer.attachments.is_empty() {
             return;
         }
         self.agent_drawer.composer.update(cx, |ta, cx| {
             ta.set_value("", window, cx);
         });
-        self.send_agent_chat_prompt(prompt, cx);
+        let final_prompt = if prompt.is_empty() {
+            "Analyze the attached file(s).".to_string()
+        } else {
+            prompt
+        };
+        self.send_agent_chat_prompt(final_prompt, cx);
     }
 
     pub fn cancel_active_agent_chat_turn(&mut self, cx: &mut Context<Self>) {
         if let Some(tx) = self.agent_drawer.active_cancel_tx.take() {
             let _ = tx.send(());
         }
-        let hid = self.resolve_active_drawer_harness_id();
-        if let Some(thread) = self.agent_drawer.threads.get_mut(&hid) {
-            thread.streaming = false;
-            if let Some(last) = thread.messages.last_mut() {
-                last.streaming = false;
+        for thread in &mut self.agent_drawer.threads {
+            if thread.streaming {
+                thread.streaming = false;
+                if let Some(last) = thread.messages.last_mut() {
+                    last.streaming = false;
+                }
             }
         }
         cx.notify();
@@ -250,13 +478,14 @@ impl TermivexApp {
         {
             return (sid, tok);
         }
-        let (sid, tok) = self.core.broker.create_session("Agent Sidebar Chat");
+        let (sid, tok) = self.core.broker.create_session("Agent Chat");
         self.agent_drawer.broker_session_id = Some(sid.clone());
         self.agent_drawer.broker_token = Some(tok.clone());
         (sid, tok)
     }
 
     pub fn send_agent_chat_prompt(&mut self, prompt: String, cx: &mut Context<Self>) {
+        self.agent_drawer.open_popover = None;
         let available = self.available_agent_harnesses();
         let active_id = self.resolve_active_drawer_harness_id();
         let Some((hid, _hname, bin_path)) =
@@ -267,7 +496,6 @@ impl TermivexApp {
             return;
         };
 
-        // Cancel any previous in-flight turn before starting a new one
         if let Some(tx) = self.agent_drawer.active_cancel_tx.take() {
             let _ = tx.send(());
         }
@@ -275,10 +503,65 @@ impl TermivexApp {
         let (_sid, broker_token) = self.ensure_drawer_broker_token();
         let (_, system_context) = self.active_agent_context_summary();
         let cwd = self.active_local_cwd().map(PathBuf::from);
+        let attachments = std::mem::take(&mut self.agent_drawer.attachments);
+        let attachment_names: Vec<String> = attachments
+            .iter()
+            .map(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("file")
+                    .to_string()
+            })
+            .collect();
 
-        let thread = self.agent_drawer.threads.entry(hid.clone()).or_default();
+        let selected_model = self
+            .agent_drawer
+            .selected_models
+            .get(&hid)
+            .cloned()
+            .filter(|m| !m.trim().is_empty());
+        let effort = self.agent_drawer.effort;
+        let permission_mode = self.agent_drawer.permission_mode;
+
+        // Ensure an active thread matching this harness exists
+        let thread_id = match self.agent_drawer.active_thread_id.clone() {
+            Some(tid)
+                if self
+                    .agent_drawer
+                    .threads
+                    .iter()
+                    .any(|t| t.id == tid && t.harness_id == hid) =>
+            {
+                tid
+            }
+            _ => {
+                let tid = Uuid::new_v4().to_string();
+                self.agent_drawer
+                    .threads
+                    .push(AgentChatThread::new(tid.clone(), hid.clone()));
+                self.agent_drawer.active_thread_id = Some(tid.clone());
+                tid
+            }
+        };
+
+        let thread = self
+            .agent_drawer
+            .threads
+            .iter_mut()
+            .find(|t| t.id == thread_id)
+            .expect("thread just ensured");
+
+        if thread.messages.is_empty() {
+            let short_title: String = prompt.chars().take(42).collect();
+            thread.title = if prompt.chars().count() > 42 {
+                format!("{short_title}…")
+            } else {
+                short_title
+            };
+        }
+
         let resume_session_id = thread.resume_session_id.clone();
-        let model_snapshot = thread.model.clone();
+        let model_snapshot = selected_model.clone().or_else(|| thread.model.clone());
 
         thread.messages.push(AgentChatMessage {
             id: Uuid::new_v4().to_string(),
@@ -288,6 +571,7 @@ impl TermivexApp {
             text: prompt.clone(),
             thinking: String::new(),
             tools: Vec::new(),
+            attachments: attachment_names,
             streaming: false,
         });
 
@@ -300,6 +584,7 @@ impl TermivexApp {
             text: String::new(),
             thinking: String::new(),
             tools: Vec::new(),
+            attachments: Vec::new(),
             streaming: true,
         });
         thread.streaming = true;
@@ -317,6 +602,10 @@ impl TermivexApp {
             binary_path: PathBuf::from(bin_path),
             prompt,
             resume_session_id,
+            model: selected_model,
+            effort,
+            permission_mode,
+            attachments,
             cwd,
             extra_env,
             system_context: Some(system_context),
@@ -328,12 +617,12 @@ impl TermivexApp {
         self.agent_drawer.active_cancel_tx = cancel_tx;
         self.refresh_agent_broker_state(cx);
 
-        let hid_async = hid.clone();
+        let tid_async = thread_id.clone();
         let mid_async = assistant_msg_id.clone();
         cx.spawn(async move |this, cx| {
             while let Some(ev) = ev_rx.recv().await {
                 let res = this.update(cx, |this, cx| {
-                    this.apply_agent_chat_event(&hid_async, &mid_async, ev);
+                    this.apply_agent_chat_event(&tid_async, &mid_async, ev);
                     cx.notify();
                 });
                 if res.is_err() {
@@ -346,18 +635,18 @@ impl TermivexApp {
 
     fn apply_agent_chat_event(
         &mut self,
-        harness_id: &str,
+        thread_id: &str,
         assistant_msg_id: &str,
         event: AgentChatEvent,
     ) {
-        let Some(thread) = self.agent_drawer.threads.get_mut(harness_id) else {
+        let Some(thread) = self
+            .agent_drawer
+            .threads
+            .iter_mut()
+            .find(|t| t.id == thread_id)
+        else {
             return;
         };
-        let msg = thread
-            .messages
-            .iter_mut()
-            .rev()
-            .find(|m| m.id == assistant_msg_id);
 
         match event {
             AgentChatEvent::SessionId(sid) => {
@@ -365,27 +654,63 @@ impl TermivexApp {
             }
             AgentChatEvent::Model(m) => {
                 thread.model = Some(m.clone());
-                if let Some(am) = msg {
+                if let Some(am) = thread
+                    .messages
+                    .iter_mut()
+                    .rev()
+                    .find(|m| m.id == assistant_msg_id)
+                {
                     am.model = Some(m);
                 }
             }
+            AgentChatEvent::Usage {
+                input_tokens,
+                output_tokens,
+                context_window,
+            } => {
+                thread.input_tokens = input_tokens;
+                thread.output_tokens = output_tokens;
+                if context_window > 0 {
+                    thread.context_window = context_window;
+                }
+            }
             AgentChatEvent::TextDelta(delta) => {
-                if let Some(am) = msg {
+                if let Some(am) = thread
+                    .messages
+                    .iter_mut()
+                    .rev()
+                    .find(|m| m.id == assistant_msg_id)
+                {
                     am.text.push_str(&delta);
                 }
             }
             AgentChatEvent::ReplaceText(full) => {
-                if let Some(am) = msg {
+                if let Some(am) = thread
+                    .messages
+                    .iter_mut()
+                    .rev()
+                    .find(|m| m.id == assistant_msg_id)
+                {
                     am.text = full;
                 }
             }
             AgentChatEvent::ThinkingDelta(th) => {
-                if let Some(am) = msg {
+                if let Some(am) = thread
+                    .messages
+                    .iter_mut()
+                    .rev()
+                    .find(|m| m.id == assistant_msg_id)
+                {
                     am.thinking.push_str(&th);
                 }
             }
             AgentChatEvent::ToolStart { id, name, summary } => {
-                if let Some(am) = msg {
+                if let Some(am) = thread
+                    .messages
+                    .iter_mut()
+                    .rev()
+                    .find(|m| m.id == assistant_msg_id)
+                {
                     if let Some(existing) = am.tools.iter_mut().find(|t| t.id == id) {
                         if !summary.is_empty() {
                             existing.summary = summary;
@@ -409,7 +734,12 @@ impl TermivexApp {
                 output_preview,
                 is_error,
             } => {
-                if let Some(am) = msg {
+                if let Some(am) = thread
+                    .messages
+                    .iter_mut()
+                    .rev()
+                    .find(|m| m.id == assistant_msg_id)
+                {
                     if let Some(existing) = am.tools.iter_mut().find(|t| t.id == id) {
                         existing.running = false;
                         existing.is_error = is_error;
@@ -429,14 +759,16 @@ impl TermivexApp {
                 }
             }
             AgentChatEvent::Error(err_text) => {
+                let hid = thread.harness_id.clone();
                 thread.messages.push(AgentChatMessage {
                     id: Uuid::new_v4().to_string(),
                     role: AgentChatRole::Error,
-                    harness_id: harness_id.to_string(),
+                    harness_id: hid,
                     model: None,
                     text: err_text,
                     thinking: String::new(),
                     tools: Vec::new(),
+                    attachments: Vec::new(),
                     streaming: false,
                 });
             }
@@ -495,7 +827,7 @@ impl TermivexApp {
         out
     }
 
-    /// Short human-readable context label for the currently active workspace/SSH tab.
+    /// Short human-readable context label + system prompt preamble for the active SSH/Vault tab.
     pub fn active_agent_context_summary(&self) -> (String, String) {
         if let Some(tab_id) = &self.active_tab_id
             && let Some(tab) = self.tabs.iter().find(|t| &t.id == tab_id)
@@ -508,17 +840,17 @@ impl TermivexApp {
                 .map(|c| format!(" · cwd: {c}"))
                 .unwrap_or_default();
             let system = format!(
-                "You are running inside Termivex's right-side AI Agent Sidebar.\n\
+                "You are running inside Termivex's AI Agent workspace.\n\
                  Active terminal context: {label}{cwd_note}.\n\
                  Termivex's local Agent Broker is active (`TERMIVEX_AGENT_TOKEN` & `TERMIVEX_BROKER_ADDR` are set in your environment).\n\
                  Use the `tvx` CLI to interact safely with allowed SSH hosts (never ask the user for SSH passwords or keys):\n\
-                 - `tvx hosts` — list Vault hosts the user granted you access to\n\
+                 - `tvx hosts` — list Vault hosts granted agent access\n\
                  - `tvx status <host>` — check CPU/RAM/disk/load metrics\n\
-                 - `tvx run <host> <cmd>` — execute a command (Risk Guard & user approval apply)\n\
+                 - `tvx run <host> <cmd>` — execute a remote command (Termivex Risk Guard & approval apply)\n\
                  - `tvx read <host> <path>` — read a remote file\n\
                  - `tvx docker <host>` — list Docker/Podman containers\n\
                  - `tvx propose-edit <host> <path> --content <text>` — propose a diff-reviewed file edit\n\
-                 Keep answers concise, practical, and formatted cleanly."
+                 Keep answers concise, practical, and clearly formatted."
             );
             return (label, system);
         }
@@ -530,7 +862,7 @@ impl TermivexApp {
             .count();
         let label = format!("Termivex Vault · {allowed_count} host(s) allowed");
         let system = format!(
-            "You are running inside Termivex's right-side AI Agent Sidebar.\n\
+            "You are running inside Termivex's AI Agent workspace.\n\
              {allowed_count} Vault host(s) currently have agent access enabled.\n\
              Termivex's local Agent Broker is active (`TERMIVEX_AGENT_TOKEN` & `TERMIVEX_BROKER_ADDR` are set in your environment).\n\
              Use the `tvx` CLI (`tvx hosts`, `tvx status <host>`, `tvx run <host> <cmd>`, `tvx read <host> <path>`, `tvx docker <host>`, `tvx propose-edit <host> <path>`) to inspect and manage allowed hosts.\n\
@@ -539,46 +871,289 @@ impl TermivexApp {
         (label, system)
     }
 
+    fn active_thread(&self, resolved_harness_id: &str) -> Option<&AgentChatThread> {
+        if let Some(tid) = &self.agent_drawer.active_thread_id
+            && let Some(t) = self.agent_drawer.threads.iter().find(|t| &t.id == tid)
+        {
+            return Some(t);
+        }
+        self.agent_drawer
+            .threads
+            .iter()
+            .rev()
+            .find(|t| t.harness_id == resolved_harness_id)
+    }
+
+    /// Docked Right-Side Agent Sidebar.
     pub fn render_agent_drawer(
         &self,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let width = if self.agent_drawer.wide { 580.0 } else { 440.0 };
-        let available = self.available_agent_harnesses();
-        let active_id = self.agent_drawer.active_harness_id.clone();
+        div()
+            .relative()
+            .w(px(width))
+            .h_full()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .bg(theme::c(CHROME))
+            .border_l_1()
+            .border_color(theme::c(LINE))
+            .overflow_hidden()
+            .child(self.render_agent_chat_pane(false, window, cx))
+    }
 
+    /// Full-Screen **Agents Mode** (Orca-style left threads sidebar + centered spacious Chat canvas).
+    pub fn render_agents_fullscreen_view(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let default_hid = self.resolve_default_harness_id();
+        let default_name = self.harness_display_name(&default_hid);
+        let active_tid = self.agent_drawer.active_thread_id.clone();
+
+        let left_rail = div()
+            .w(px(268.))
+            .h_full()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .bg(theme::c(CHROME))
+            .border_r_1()
+            .border_color(theme::c(LINE))
+            .overflow_hidden()
+            // Top bar
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .px_3p5()
+                    .py_3()
+                    .border_b_1()
+                    .border_color(theme::c(LINE))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .child(theme::icon(IconName::Bot, 16.0, ACCENT_SOFT))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme::c(FG))
+                                    .child("Agents Mode"),
+                            ),
+                    )
+                    .child(
+                        Button::new("fs-new-thread")
+                            .primary()
+                            .hd_compact()
+                            .icon(Icon::new(IconName::Plus))
+                            .label("New")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.start_new_agent_thread(window, cx);
+                            })),
+                    ),
+            )
+            // Thread list
+            .child(
+                div()
+                    .id("fs-threads-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .p_2p5()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .when(self.agent_drawer.threads.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .px_2()
+                                .py_4()
+                                .text_xs()
+                                .text_color(theme::c(MUTED))
+                                .whitespace_normal()
+                                .child("Start a conversation on the right — threads across all harnesses appear here."),
+                        )
+                    })
+                    .children(self.agent_drawer.threads.iter().rev().map(|t| {
+                        let is_active = active_tid.as_deref() == Some(&t.id);
+                        let tid_sel = t.id.clone();
+                        let tid_del = t.id.clone();
+                        let msg_count = t.messages.len();
+                        div()
+                            .id(SharedString::from(format!("fs-thr-{}", t.id)))
+                            .w_full()
+                            .px_2p5()
+                            .py_2()
+                            .rounded_lg()
+                            .border_1()
+                            .border_color(if is_active {
+                                theme::hsla(ACCENT).opacity(0.55)
+                            } else {
+                                theme::hsla(CHROME)
+                            })
+                            .bg(if is_active {
+                                theme::hsla(SURFACE)
+                            } else {
+                                theme::hsla(CHROME)
+                            })
+                            .cursor_pointer()
+                            .hover(|d| d.bg(theme::c(SURFACE)))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.select_agent_thread(tid_sel.clone(), cx);
+                            }))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .child(theme::harness_logo(&t.harness_id, 16.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(theme::c(FG))
+                                            .truncate()
+                                            .child(t.title.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme::c(MUTED))
+                                            .truncate()
+                                            .child(if t.streaming {
+                                                "Working…".to_string()
+                                            } else {
+                                                format!("{msg_count} msg(s)")
+                                            }),
+                                    ),
+                            )
+                            .child(
+                                Button::new(SharedString::from(format!("fs-thr-del-{}", t.id)))
+                                    .ghost()
+                                    .hd_icon()
+                                    .icon(Icon::new(IconName::X))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.delete_agent_thread(tid_del.clone(), cx);
+                                        cx.stop_propagation();
+                                    })),
+                            )
+                    })),
+            )
+            // Bottom footer: Default harness info + Dock to sidebar
+            .child(
+                div()
+                    .p_3()
+                    .border_t_1()
+                    .border_color(theme::c(LINE))
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .child(theme::harness_logo(&default_hid, 14.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .text_color(theme::c(MUTED))
+                                    .truncate()
+                                    .child(format!("Default: {default_name}")),
+                            ),
+                    )
+                    .child(
+                        Button::new("fs-back-workspace")
+                            .hd_outline()
+                            .hd_compact()
+                            .w_full()
+                            .icon(Icon::new(IconName::Columns2))
+                            .label("Dock as Right Sidebar")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.agent_drawer.full_screen = false;
+                                this.agent_drawer.open = true;
+                                cx.notify();
+                            })),
+                    ),
+            );
+
+        div()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .flex()
+            .flex_row()
+            .bg(theme::c(CANVAS))
+            .overflow_hidden()
+            .child(left_rail)
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .child(self.render_agent_chat_pane(true, window, cx)),
+            )
+    }
+
+    fn render_agent_chat_pane(
+        &self,
+        is_fullscreen: bool,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let available = self.available_agent_harnesses();
+        let resolved_id = self.resolve_active_drawer_harness_id();
         let active_meta = available
             .iter()
-            .find(|(id, _, _)| id == &active_id)
+            .find(|(id, _, _)| id == &resolved_id)
             .cloned()
             .or_else(|| available.first().cloned());
 
         let (resolved_id, resolved_name, resolved_bin) = active_meta.clone().unwrap_or_else(|| {
             (
-                active_id.clone(),
+                resolved_id.clone(),
                 "No Agent Installed".into(),
                 String::new(),
             )
         });
 
-        let thread = self.agent_drawer.threads.get(&resolved_id);
+        let thread = self.active_thread(&resolved_id);
         let is_streaming = thread.is_some_and(|t| t.streaming);
-        let model_label = thread.and_then(|t| t.model.clone());
-        let session_short = thread
-            .and_then(|t| t.resume_session_id.as_deref())
-            .map(|s| {
-                let short: String = s.chars().take(10).collect();
-                short
-            });
+        let thread_model = thread.and_then(|t| t.model.clone());
+        let input_tokens = thread.map(|t| t.input_tokens).unwrap_or(0);
+        let output_tokens = thread.map(|t| t.output_tokens).unwrap_or(0);
+        let context_window = thread.map(|t| t.context_window).unwrap_or(200_000);
         let messages: Vec<AgentChatMessage> =
             thread.map(|t| t.messages.clone()).unwrap_or_default();
 
         let mode = self.agent_drawer.mode;
         let (context_label, _) = self.active_agent_context_summary();
-        let brand_hex = theme::harness_brand_color(&resolved_id);
+        let open_popover = self.agent_drawer.open_popover;
 
-        // Header
+        // Header with sleek Harness Dropdown (replaces old badge row!)
         let header = div()
             .flex()
             .flex_row()
@@ -590,15 +1165,44 @@ impl TermivexApp {
             .border_b_1()
             .border_color(theme::c(LINE))
             .bg(theme::c(CHROME))
+            // Harness Dropdown Trigger
             .child(
                 div()
+                    .id("drawer-harness-dropdown-trigger")
                     .flex_1()
                     .min_w_0()
+                    .max_w(px(280.))
+                    .px_2()
+                    .py_1()
+                    .rounded_lg()
+                    .bg(if open_popover == Some(AgentDrawerPopover::Harness) {
+                        theme::c(RAISED)
+                    } else {
+                        theme::c(SURFACE)
+                    })
+                    .border_1()
+                    .border_color(if open_popover == Some(AgentDrawerPopover::Harness) {
+                        theme::hsla(ACCENT).opacity(0.65)
+                    } else {
+                        theme::hsla(LINE)
+                    })
+                    .cursor_pointer()
+                    .hover(|d| d.bg(theme::c(RAISED)))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.agent_drawer.open_popover = if this.agent_drawer.open_popover
+                            == Some(AgentDrawerPopover::Harness)
+                        {
+                            None
+                        } else {
+                            Some(AgentDrawerPopover::Harness)
+                        };
+                        cx.notify();
+                    }))
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap_2p5()
-                    .child(theme::harness_logo_badge(&resolved_id, 30.0))
+                    .gap_2()
+                    .child(theme::harness_logo(&resolved_id, 18.0))
                     .child(
                         div()
                             .flex_1()
@@ -613,7 +1217,7 @@ impl TermivexApp {
                                     .gap_1p5()
                                     .child(
                                         div()
-                                            .text_sm()
+                                            .text_xs()
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(theme::c(FG))
                                             .truncate()
@@ -640,19 +1244,23 @@ impl TermivexApp {
                                     .text_color(theme::c(MUTED))
                                     .truncate()
                                     .child(if is_streaming {
-                                        "Streaming response…".to_string()
-                                    } else if let Some(ref m) = model_label {
+                                        "Working…".to_string()
+                                    } else if let Some(ref m) = thread_model {
                                         m.clone()
-                                    } else if let Some(ref sid) = session_short {
-                                        format!("Session {sid}…")
-                                    } else if active_meta.is_some() {
-                                        "Ready · Local harness".to_string()
+                                    } else if resolved_id == self.agent_drawer.default_harness_id {
+                                        "Default harness".to_string()
                                     } else {
-                                        "Install a harness in Agents Hub".to_string()
+                                        "Switch harness".to_string()
                                     }),
                             ),
-                    ),
+                    )
+                    .child(div().flex_shrink_0().child(theme::icon(
+                        IconName::ChevronDown,
+                        13.0,
+                        MUTED,
+                    ))),
             )
+            // Right header controls: Chat/TUI + New + Full-Screen/Dock + Close
             .child(
                 div()
                     .flex()
@@ -661,7 +1269,6 @@ impl TermivexApp {
                     .gap_1()
                     .flex_shrink_0()
                     .child(
-                        // Segmented Chat / TUI switcher
                         div()
                             .p_0p5()
                             .rounded_lg()
@@ -682,6 +1289,7 @@ impl TermivexApp {
                                     .label("Chat")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.agent_drawer.mode = AgentDrawerMode::Chat;
+                                        this.agent_drawer.open_popover = None;
                                         cx.notify();
                                     })),
                             )
@@ -699,28 +1307,31 @@ impl TermivexApp {
                                     })),
                             ),
                     )
+                    .when(!is_fullscreen, |d| {
+                        d.child(
+                            Button::new("drawer-new-chat")
+                                .ghost()
+                                .hd_icon()
+                                .icon(Icon::new(IconName::Plus))
+                                .tooltip("New conversation")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.start_new_agent_thread(window, cx);
+                                })),
+                        )
+                    })
                     .child(
-                        Button::new("drawer-new-chat")
-                            .ghost()
-                            .hd_icon()
-                            .icon(Icon::new(IconName::Plus))
-                            .tooltip("New conversation")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.reset_active_agent_conversation(window, cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("drawer-width")
-                            .ghost()
-                            .hd_icon()
-                            .icon(Icon::new(IconName::ArrowLeftRight))
-                            .tooltip(if self.agent_drawer.wide {
-                                "Compact width"
-                            } else {
-                                "Wide view"
-                            })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.agent_drawer.wide = !this.agent_drawer.wide;
+                        Button::new("drawer-toggle-fullscreen")
+                            .hd_outline()
+                            .hd_compact()
+                            .icon(Icon::new(IconName::Columns2))
+                            .label(if is_fullscreen { "Dock" } else { "Full" })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if is_fullscreen {
+                                    this.agent_drawer.full_screen = false;
+                                    this.agent_drawer.open = true;
+                                } else {
+                                    this.open_agents_fullscreen_mode(cx);
+                                }
                                 cx.notify();
                             })),
                     )
@@ -729,156 +1340,14 @@ impl TermivexApp {
                             .ghost()
                             .hd_icon()
                             .icon(Icon::new(IconName::X))
-                            .tooltip("Close Agent Sidebar")
+                            .tooltip("Close Agent panel")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.agent_drawer.open = false;
+                                this.agent_drawer.full_screen = false;
+                                this.agent_drawer.open_popover = None;
                                 cx.notify();
                             })),
                     ),
-            );
-
-        // Harness Switcher Strip (with vector brand logos)
-        let switcher = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .flex_wrap()
-            .gap_1p5()
-            .px_3p5()
-            .py_2()
-            .border_b_1()
-            .border_color(theme::c(LINE))
-            .bg(theme::c(SURFACE))
-            .when(available.is_empty(), |d| {
-                d.child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(theme::c(MUTED))
-                                .child("No CLI agent detected yet."),
-                        )
-                        .child(
-                            Button::new("drawer-open-hub")
-                                .primary()
-                                .hd_compact()
-                                .label("Open Agent Hub")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.active_tab_id = None;
-                                    this.active_section = crate::app_models::NavSection::Agents;
-                                    this.agents_sub_tab = crate::app_models::AgentsSubTab::Hub;
-                                    cx.notify();
-                                })),
-                        ),
-                )
-            })
-            .children(available.iter().map(|(hid, hname, _)| {
-                let selected = hid == &resolved_id;
-                let id_for_click = hid.clone();
-                let short_name = match hid.as_str() {
-                    "claude-code" => "Claude",
-                    "codex" => "Codex",
-                    "opencode" => "OpenCode",
-                    "pi" => "Pi",
-                    "omp" => "omp",
-                    "antigravity-cli" => "Antigravity",
-                    _ => hname.as_str(),
-                };
-                let bcolor = theme::harness_brand_color(hid);
-                div()
-                    .id(SharedString::from(format!("drawer-sw-{hid}")))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_1p5()
-                    .h(px(26.))
-                    .px_2()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(if selected {
-                        theme::hsla(bcolor).opacity(0.65)
-                    } else {
-                        theme::hsla(LINE)
-                    })
-                    .bg(if selected {
-                        theme::hsla(bcolor).opacity(0.16)
-                    } else {
-                        theme::hsla(CHROME)
-                    })
-                    .text_xs()
-                    .font_weight(if selected {
-                        FontWeight::SEMIBOLD
-                    } else {
-                        FontWeight::NORMAL
-                    })
-                    .text_color(if selected {
-                        theme::c(FG)
-                    } else {
-                        theme::c(SOFT)
-                    })
-                    .cursor_pointer()
-                    .hover(|d| d.bg(theme::c(RAISED)).text_color(theme::c(FG)))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.select_agent_drawer_harness(id_for_click.clone(), window, cx);
-                    }))
-                    .child(theme::harness_logo(hid, 13.0))
-                    .child(short_name.to_string())
-            }));
-
-        // Context + Broker Bar
-        let context_bar = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .gap_2()
-            .px_3p5()
-            .py_1p5()
-            .border_b_1()
-            .border_color(theme::c(LINE))
-            .bg(theme::c(CHROME))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_1p5()
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .child(theme::icon(IconName::Server, 12.0, MUTED)),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_xs()
-                            .text_color(theme::c(MUTED))
-                            .truncate()
-                            .child(context_label),
-                    ),
-            )
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .px_1p5()
-                    .py_0p5()
-                    .rounded_sm()
-                    .bg(theme::hsla(OK).opacity(0.12))
-                    .border_1()
-                    .border_color(theme::hsla(OK).opacity(0.28))
-                    .text_xs()
-                    .text_color(theme::c(OK_SOFT))
-                    .child("tvx broker"),
             );
 
         // Main Body: Chat UI or Embedded TUI
@@ -888,41 +1357,200 @@ impl TermivexApp {
                 .into_any_element(),
             AgentDrawerMode::Chat => self
                 .render_agent_drawer_chat_body(
+                    is_fullscreen,
                     &resolved_id,
                     &resolved_name,
                     active_meta.is_some(),
                     is_streaming,
-                    brand_hex,
+                    &context_label,
+                    input_tokens,
+                    output_tokens,
+                    context_window,
                     messages,
                     cx,
                 )
                 .into_any_element(),
         };
 
+        // Floating Harness Dropdown Overlay (when triggered from header)
+        let harness_dropdown = if open_popover == Some(AgentDrawerPopover::Harness) {
+            Some(self.render_harness_dropdown_popover(&resolved_id, &available, cx))
+        } else {
+            None
+        };
+
         div()
-            .w(px(width))
-            .h_full()
-            .flex_shrink_0()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .w_full()
             .flex()
             .flex_col()
-            .bg(theme::c(CHROME))
-            .border_l_1()
-            .border_color(theme::c(LINE))
             .overflow_hidden()
             .child(header)
-            .child(switcher)
-            .child(context_bar)
             .child(body)
+            .children(harness_dropdown)
+    }
+
+    fn render_harness_dropdown_popover(
+        &self,
+        resolved_id: &str,
+        available: &[(String, String, String)],
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let default_id = self.resolve_default_harness_id();
+        div()
+            .id("popover-harness-menu")
+            .absolute()
+            .top(px(54.))
+            .left(px(14.))
+            .w(px(300.))
+            .rounded_xl()
+            .bg(theme::c(SURFACE))
+            .border_1()
+            .border_color(theme::c(LINE_STRONG))
+            .shadow_lg()
+            .p_1p5()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                div()
+                    .px_2p5()
+                    .py_1()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme::c(MUTED))
+                    .child("Select Agent Harness"),
+            )
+            .when(available.is_empty(), |d| {
+                d.child(
+                    div()
+                        .px_2p5()
+                        .py_2()
+                        .text_xs()
+                        .text_color(theme::c(MUTED))
+                        .child("No installed harnesses detected. Install one in Agents Hub."),
+                )
+            })
+            .children(available.iter().map(|(hid, hname, _)| {
+                let is_sel = hid == resolved_id;
+                let is_def = hid == &default_id;
+                let id_click = hid.clone();
+                let ver = self
+                    .agent_hub_report
+                    .harnesses
+                    .iter()
+                    .find(|h| &h.spec.id == hid)
+                    .and_then(|h| h.version.as_deref())
+                    .map(|v| format!("v{v}"))
+                    .unwrap_or_default();
+
+                div()
+                    .id(SharedString::from(format!("dd-h-{hid}")))
+                    .w_full()
+                    .px_2p5()
+                    .py_2()
+                    .rounded_lg()
+                    .bg(if is_sel {
+                        theme::c(RAISED)
+                    } else {
+                        theme::c(SURFACE)
+                    })
+                    .cursor_pointer()
+                    .hover(|d| d.bg(theme::c(RAISED)))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.select_agent_drawer_harness(id_click.clone(), window, cx);
+                    }))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2p5()
+                    .child(theme::harness_logo(hid, 18.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(theme::c(FG))
+                                            .truncate()
+                                            .child(hname.clone()),
+                                    )
+                                    .when(is_def, |d| {
+                                        d.child(
+                                            div()
+                                                .px_1p5()
+                                                .py_0p5()
+                                                .rounded_sm()
+                                                .bg(theme::hsla(ACCENT).opacity(0.18))
+                                                .text_xs()
+                                                .text_color(theme::c(ACCENT_SOFT))
+                                                .child("Default"),
+                                        )
+                                    }),
+                            )
+                            .when(!ver.is_empty(), |d| {
+                                d.child(
+                                    div()
+                                        .font_family(theme::mono_font())
+                                        .text_xs()
+                                        .text_color(theme::c(MUTED))
+                                        .child(ver),
+                                )
+                            }),
+                    )
+                    .when(is_sel, |d| {
+                        d.child(theme::icon(IconName::Check, 14.0, ACCENT_SOFT))
+                    })
+            }))
+            .child(
+                div()
+                    .mt_1()
+                    .pt_1p5()
+                    .border_t_1()
+                    .border_color(theme::c(LINE))
+                    .child(
+                        Button::new("dd-open-agents-settings")
+                            .ghost()
+                            .hd_compact()
+                            .w_full()
+                            .label("Manage Default & Harnesses in Agents Hub")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.agent_drawer.open_popover = None;
+                                this.agent_drawer.full_screen = false;
+                                this.active_tab_id = None;
+                                this.active_section = crate::app_models::NavSection::Agents;
+                                this.agents_sub_tab = crate::app_models::AgentsSubTab::Hub;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .into_any_element()
     }
 
     #[allow(clippy::too_many_arguments)]
     fn render_agent_drawer_chat_body(
         &self,
+        is_fullscreen: bool,
         harness_id: &str,
         harness_name: &str,
         has_binary: bool,
         is_streaming: bool,
-        brand_hex: u32,
+        context_label: &str,
+        input_tokens: u64,
+        output_tokens: u64,
+        context_window: u64,
         messages: Vec<AgentChatMessage>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -931,22 +1559,29 @@ impl TermivexApp {
             message_cards.push(self.render_chat_message_card(msg, cx).into_any_element());
         }
 
-        let timeline = div()
-            .id("agent-drawer-chat-scroll")
-            .flex_1()
-            .min_h_0()
+        let content_max_w = if is_fullscreen { 840.0 } else { 560.0 };
+
+        let timeline_inner = div()
             .w_full()
-            .overflow_y_scroll()
-            .px_3p5()
-            .py_3p5()
+            .max_w(px(content_max_w))
+            .mx_auto()
             .flex()
             .flex_col()
-            .gap_3()
+            .gap_3p5()
             .when(messages.is_empty(), |d| {
                 let quick_prompts = [
-                    ("List allowed SSH hosts", "Run `tvx hosts` and summarize which SSH servers I granted you access to."),
-                    ("Check server health", "Check CPU, RAM, disk, and load on my allowed hosts using `tvx hosts` and `tvx status`."),
-                    ("Inspect Docker containers", "List running Docker/Podman containers on my active or allowed host using `tvx docker`."),
+                    (
+                        "List my allowed SSH hosts",
+                        "Run `tvx hosts` and summarize which SSH servers I granted you access to.",
+                    ),
+                    (
+                        "Check server CPU, RAM & disk health",
+                        "Check CPU, RAM, disk, and load on my allowed hosts using `tvx hosts` and `tvx status`.",
+                    ),
+                    (
+                        "Inspect running Docker containers",
+                        "List running Docker/Podman containers on my active or allowed host using `tvx docker`.",
+                    ),
                 ];
                 d.child(
                     div()
@@ -954,9 +1589,9 @@ impl TermivexApp {
                         .flex_col()
                         .items_center()
                         .gap_3()
-                        .py_6()
-                        .px_2()
-                        .child(theme::harness_logo_badge(harness_id, 46.0))
+                        .py_8()
+                        .px_3()
+                        .child(theme::harness_logo_badge(harness_id, 48.0))
                         .child(
                             div()
                                 .flex()
@@ -965,7 +1600,7 @@ impl TermivexApp {
                                 .gap_1()
                                 .child(
                                     div()
-                                        .text_sm()
+                                        .text_base()
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(theme::c(FG))
                                         .child(format!("Chat with {harness_name}")),
@@ -977,13 +1612,14 @@ impl TermivexApp {
                                         .whitespace_normal()
                                         .text_xs()
                                         .text_color(theme::c(MUTED))
-                                        .child("Connected via your local CLI account & Termivex Agent Broker. Risky SSH commands still require your explicit approval."),
+                                        .child("Connected to your local CLI & Termivex Agent Broker (`tvx`). Pick model, effort, permission mode, or attach files below."),
                                 ),
                         )
                         .when(has_binary, |box_d| {
                             box_d.child(
                                 div()
                                     .w_full()
+                                    .max_w(px(460.))
                                     .flex()
                                     .flex_col()
                                     .gap_1p5()
@@ -992,9 +1628,7 @@ impl TermivexApp {
                                         |(idx, (label, prompt))| {
                                             let p_owned = prompt.to_string();
                                             div()
-                                                .id(SharedString::from(format!(
-                                                    "drawer-qp-{idx}"
-                                                )))
+                                                .id(SharedString::from(format!("drawer-qp-{idx}")))
                                                 .w_full()
                                                 .min_w_0()
                                                 .px_3()
@@ -1006,7 +1640,7 @@ impl TermivexApp {
                                                 .cursor_pointer()
                                                 .hover(|h| {
                                                     h.bg(theme::c(RAISED))
-                                                        .border_color(theme::hsla(brand_hex).opacity(0.5))
+                                                        .border_color(theme::c(LINE_STRONG))
                                                 })
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     this.send_agent_chat_prompt(
@@ -1039,75 +1673,404 @@ impl TermivexApp {
                         }),
                 )
             })
-            .children(message_cards);
+            .children(message_cards)
+            .when(is_streaming, |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .px_1()
+                        .py_1()
+                        .child(
+                            div()
+                                .w(px(8.))
+                                .h(px(8.))
+                                .rounded_full()
+                                .bg(theme::c(WARN)),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme::c(MUTED))
+                                .child("Working…"),
+                        ),
+                )
+            });
 
-        // Composer Box (bottom)
-        let composer = div()
-            .p_3()
-            .border_t_1()
-            .border_color(theme::c(LINE))
+        let timeline = div()
+            .id("agent-drawer-chat-scroll")
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .overflow_y_scroll()
+            .px_4()
+            .py_4()
+            .child(timeline_inner);
+
+        // Compute display labels for composer controls
+        let selected_model_id = self
+            .agent_drawer
+            .selected_models
+            .get(harness_id)
+            .cloned()
+            .unwrap_or_default();
+        let catalog = self
+            .agent_drawer
+            .model_catalogs
+            .get(harness_id)
+            .cloned()
+            .unwrap_or_else(|| curated_models_for_harness(harness_id));
+        let model_display = if selected_model_id.is_empty() {
+            "Default".to_string()
+        } else {
+            catalog
+                .iter()
+                .find(|m| m.id == selected_model_id)
+                .map(|m| m.label.clone())
+                .unwrap_or_else(|| selected_model_id.clone())
+        };
+        let effort = self.agent_drawer.effort;
+        let perm = self.agent_drawer.permission_mode;
+        let ctx_pct = if context_window > 0 {
+            ((input_tokens as f64 / context_window as f64) * 100.0).min(100.0) as u64
+        } else {
+            0
+        };
+
+        let open_popover = self.agent_drawer.open_popover;
+        let composer_popover: Option<AnyElement> = match open_popover {
+            Some(AgentDrawerPopover::Permission) => Some(self.render_permission_popover(perm, cx)),
+            Some(AgentDrawerPopover::ModelEffort) => Some(self.render_model_effort_popover(
+                harness_id,
+                &selected_model_id,
+                &catalog,
+                effort,
+                cx,
+            )),
+            Some(AgentDrawerPopover::ContextInfo) => Some(self.render_context_info_popover(
+                context_label,
+                input_tokens,
+                output_tokens,
+                context_window,
+                ctx_pct,
+                cx,
+            )),
+            _ => None,
+        };
+
+        // Orca-Style Rich Composer Card
+        let composer_card = div()
+            .w_full()
+            .max_w(px(content_max_w))
+            .mx_auto()
+            .rounded_xl()
             .bg(theme::c(SURFACE))
+            .border_1()
+            .border_color(theme::c(LINE_STRONG))
             .flex()
             .flex_col()
-            .gap_2()
+            // Attachment pills strip (when files attached)
+            .when(!self.agent_drawer.attachments.is_empty(), |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .gap_1p5()
+                        .px_3()
+                        .pt_2p5()
+                        .children(self.agent_drawer.attachments.iter().enumerate().map(
+                            |(idx, path)| {
+                                let fname = path
+                                    .file_name()
+                                    .and_then(|n| n.to_str())
+                                    .unwrap_or("file")
+                                    .to_string();
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .px_2()
+                                    .py_0p5()
+                                    .rounded_md()
+                                    .bg(theme::c(CHROME))
+                                    .border_1()
+                                    .border_color(theme::c(LINE))
+                                    .text_xs()
+                                    .text_color(theme::c(SOFT))
+                                    .child(theme::icon(IconName::File, 11.0, ACCENT_SOFT))
+                                    .child(fname)
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!("att-rm-{idx}")))
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if idx < this.agent_drawer.attachments.len() {
+                                                    this.agent_drawer.attachments.remove(idx);
+                                                    cx.notify();
+                                                }
+                                            }))
+                                            .child(theme::icon(IconName::X, 11.0, MUTED)),
+                                    )
+                            },
+                        )),
+                )
+            })
+            // Textarea input
             .child(
-                div()
-                    .w_full()
-                    .p_2()
-                    .rounded_lg()
-                    .bg(theme::c(CHROME))
-                    .border_1()
-                    .border_color(theme::c(LINE_STRONG))
-                    .child(
-                        Textarea::new(&self.agent_drawer.composer)
-                            .appearance(false)
-                            .w_full()
-                            .h(px(64.)),
-                    ),
+                div().w_full().px_3().pt_2p5().pb_1().child(
+                    Textarea::new(&self.agent_drawer.composer)
+                        .appearance(false)
+                        .w_full()
+                        .h(px(if is_fullscreen { 76. } else { 60. })),
+                ),
             )
+            // Orca-Style Bottom Toolbar inside the Composer Card
             .child(
                 div()
                     .flex()
                     .flex_row()
                     .items_center()
                     .justify_between()
-                    .gap_2()
+                    .gap_1p5()
+                    .px_2p5()
+                    .pb_2p5()
+                    .pt_1()
+                    // Left group: `+` attach file + Shield Permission menu
                     .child(
                         div()
-                            .flex_1()
-                            .min_w_0()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                Button::new("composer-attach-file")
+                                    .ghost()
+                                    .hd_icon()
+                                    .icon(Icon::new(IconName::Plus))
+                                    .tooltip("Attach any file")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.prompt_attach_agent_files(cx);
+                                    })),
+                            )
+                            .child({
+                                let (shield_icon, shield_color) = match perm {
+                                    AgentPermissionMode::Ask => (IconName::Shield, MUTED),
+                                    AgentPermissionMode::AcceptEdits => {
+                                        (IconName::ShieldCheck, OK_SOFT)
+                                    }
+                                    AgentPermissionMode::FullAccess => {
+                                        (IconName::ShieldAlert, WARN_SOFT)
+                                    }
+                                };
+                                div()
+                                    .id("composer-permission-btn")
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_1()
+                                    .h(px(28.))
+                                    .px_2()
+                                    .rounded_md()
+                                    .bg(if open_popover == Some(AgentDrawerPopover::Permission) {
+                                        theme::hsla(RAISED)
+                                    } else if perm == AgentPermissionMode::FullAccess {
+                                        theme::hsla(WARN).opacity(0.14)
+                                    } else {
+                                        theme::hsla(SURFACE)
+                                    })
+                                    .cursor_pointer()
+                                    .hover(|d| d.bg(theme::c(RAISED)))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.agent_drawer.open_popover =
+                                            if this.agent_drawer.open_popover
+                                                == Some(AgentDrawerPopover::Permission)
+                                            {
+                                                None
+                                            } else {
+                                                Some(AgentDrawerPopover::Permission)
+                                            };
+                                        cx.notify();
+                                    }))
+                                    .child(theme::icon(shield_icon, 14.0, shield_color))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme::c(shield_color))
+                                            .child(perm.short_label()),
+                                    )
+                            }),
+                    )
+                    // Right group: Model + Effort pill, Context % pill, Send/Stop round button
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .id("composer-model-effort-btn")
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_1()
+                                    .h(px(28.))
+                                    .px_2p5()
+                                    .rounded_md()
+                                    .bg(if open_popover == Some(AgentDrawerPopover::ModelEffort) {
+                                        theme::c(RAISED)
+                                    } else {
+                                        theme::c(CHROME)
+                                    })
+                                    .border_1()
+                                    .border_color(theme::c(LINE))
+                                    .cursor_pointer()
+                                    .hover(|d| d.bg(theme::c(RAISED)))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        let hid = this.resolve_active_drawer_harness_id();
+                                        this.ensure_harness_models_loaded(&hid, cx);
+                                        this.agent_drawer.open_popover =
+                                            if this.agent_drawer.open_popover
+                                                == Some(AgentDrawerPopover::ModelEffort)
+                                            {
+                                                None
+                                            } else {
+                                                Some(AgentDrawerPopover::ModelEffort)
+                                            };
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        div()
+                                            .max_w(px(120.))
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(theme::c(FG))
+                                            .truncate()
+                                            .child(model_display),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme::c(MUTED))
+                                            .child(effort.short_label()),
+                                    )
+                                    .child(theme::icon(IconName::ChevronDown, 12.0, MUTED)),
+                            )
+                            // Context Meter Pill
+                            .child(
+                                div()
+                                    .id("composer-context-btn")
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_1()
+                                    .h(px(28.))
+                                    .px_2()
+                                    .rounded_md()
+                                    .bg(if open_popover == Some(AgentDrawerPopover::ContextInfo) {
+                                        theme::c(RAISED)
+                                    } else {
+                                        theme::c(CHROME)
+                                    })
+                                    .border_1()
+                                    .border_color(theme::c(LINE))
+                                    .cursor_pointer()
+                                    .hover(|d| d.bg(theme::c(RAISED)))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.agent_drawer.open_popover =
+                                            if this.agent_drawer.open_popover
+                                                == Some(AgentDrawerPopover::ContextInfo)
+                                            {
+                                                None
+                                            } else {
+                                                Some(AgentDrawerPopover::ContextInfo)
+                                            };
+                                        cx.notify();
+                                    }))
+                                    .child(div().w(px(7.)).h(px(7.)).rounded_full().bg(theme::c(
+                                        if ctx_pct >= 80 {
+                                            DANGER
+                                        } else if ctx_pct >= 50 {
+                                            WARN
+                                        } else {
+                                            OK
+                                        },
+                                    )))
+                                    .child(
+                                        div()
+                                            .font_family(theme::mono_font())
+                                            .text_xs()
+                                            .text_color(theme::c(SOFT))
+                                            .child(format!("{ctx_pct}%")),
+                                    ),
+                            )
+                            // Primary Send / Stop Button
+                            .child(if is_streaming {
+                                Button::new("drawer-stop-turn")
+                                    .danger()
+                                    .hd_icon()
+                                    .icon(Icon::new(IconName::Square))
+                                    .tooltip("Stop generation")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.cancel_active_agent_chat_turn(cx);
+                                    }))
+                            } else {
+                                Button::new("drawer-send-turn")
+                                    .primary()
+                                    .hd_icon()
+                                    .disabled(!has_binary)
+                                    .icon(Icon::new(IconName::ArrowUp))
+                                    .tooltip("Send message")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.submit_agent_drawer_composer(window, cx);
+                                    }))
+                            }),
+                    ),
+            );
+
+        // Context footer strip underneath composer (exactly like Orca's bottom workspace line)
+        let footer_strip = div()
+            .w_full()
+            .max_w(px(content_max_w))
+            .mx_auto()
+            .pt_1p5()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1p5()
+                    .child(theme::icon(IconName::Server, 11.0, MUTED))
+                    .child(
+                        div()
                             .text_xs()
                             .text_color(theme::c(MUTED))
                             .truncate()
-                            .child(if is_streaming {
-                                "Agent is running… Ctrl+Shift+K kills all"
-                            } else {
-                                "Uses your local harness · Switch to TUI for /login"
-                            }),
-                    )
-                    .child(if is_streaming {
-                        Button::new("drawer-stop-turn")
-                            .danger()
-                            .hd_compact()
-                            .icon(Icon::new(IconName::Square))
-                            .label("Stop")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.cancel_active_agent_chat_turn(cx);
-                            }))
-                    } else {
-                        Button::new("drawer-send-turn")
-                            .primary()
-                            .hd_compact()
-                            .disabled(!has_binary)
-                            .icon(Icon::new(IconName::ArrowUp))
-                            .label("Send")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.submit_agent_drawer_composer(window, cx);
-                            }))
-                    }),
+                            .child(context_label.to_string()),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .font_family(theme::mono_font())
+                    .text_xs()
+                    .text_color(theme::c(OK_SOFT))
+                    .child("tvx broker"),
             );
 
         div()
+            .relative()
             .flex_1()
             .min_h_0()
             .w_full()
@@ -1115,7 +2078,404 @@ impl TermivexApp {
             .flex_col()
             .overflow_hidden()
             .child(timeline)
-            .child(composer)
+            .child(
+                div()
+                    .relative()
+                    .w_full()
+                    .px_3p5()
+                    .pb_3()
+                    .pt_1()
+                    .child(composer_card)
+                    .child(footer_strip)
+                    .children(composer_popover),
+            )
+    }
+
+    /// Orca-style Permission Mode Popover (Image #2: Ask for approval / Accept edits / Full access).
+    fn render_permission_popover(
+        &self,
+        current: AgentPermissionMode,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let items = [
+            (
+                AgentPermissionMode::Ask,
+                IconName::Shield,
+                "Ask for approval",
+                "Safe default (`tvx` broker commands allowed & gated by Termivex)",
+                FG,
+            ),
+            (
+                AgentPermissionMode::AcceptEdits,
+                IconName::FileCode,
+                "Accept edits",
+                "Auto-approve workspace edits while keeping shell checks",
+                OK_SOFT,
+            ),
+            (
+                AgentPermissionMode::FullAccess,
+                IconName::ShieldAlert,
+                "Full access",
+                "Bypass harness permission prompts (Termivex SSH Risk Guard still applies)",
+                WARN_SOFT,
+            ),
+        ];
+
+        div()
+            .id("popover-permission")
+            .absolute()
+            .bottom(px(126.))
+            .left(px(14.))
+            .w(px(290.))
+            .rounded_xl()
+            .bg(theme::c(SURFACE))
+            .border_1()
+            .border_color(theme::c(LINE_STRONG))
+            .shadow_lg()
+            .p_1p5()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .children(items.into_iter().map(|(mode, ico, label, desc, tint)| {
+                let selected = mode == current;
+                div()
+                    .id(SharedString::from(format!("perm-opt-{}", mode.as_str())))
+                    .w_full()
+                    .px_2p5()
+                    .py_2()
+                    .rounded_lg()
+                    .bg(if selected {
+                        theme::c(RAISED)
+                    } else {
+                        theme::c(SURFACE)
+                    })
+                    .cursor_pointer()
+                    .hover(|d| d.bg(theme::c(RAISED)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.set_agent_permission_mode(mode, cx);
+                    }))
+                    .flex()
+                    .flex_row()
+                    .items_start()
+                    .gap_2()
+                    .child(
+                        div()
+                            .w(px(12.))
+                            .pt_1()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .when(selected, |d| {
+                                d.child(div().w(px(6.)).h(px(6.)).rounded_full().bg(theme::c(FG)))
+                            }),
+                    )
+                    .child(div().pt_0p5().child(theme::icon(ico, 14.0, tint)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme::c(tint))
+                                    .child(label),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .whitespace_normal()
+                                    .text_xs()
+                                    .text_color(theme::c(MUTED))
+                                    .child(desc),
+                            ),
+                    )
+            }))
+            .into_any_element()
+    }
+
+    /// Orca-style Model & Effort Popover (Image #1: Search models + scrollable list + Effort bar).
+    fn render_model_effort_popover(
+        &self,
+        harness_id: &str,
+        selected_model_id: &str,
+        catalog: &[HarnessModelOption],
+        current_effort: AgentEffortLevel,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let query = self
+            .agent_drawer
+            .model_search
+            .read(cx)
+            .value()
+            .trim()
+            .to_ascii_lowercase();
+        let filtered: Vec<HarnessModelOption> = catalog
+            .iter()
+            .filter(|m| {
+                query.is_empty()
+                    || m.label.to_ascii_lowercase().contains(&query)
+                    || m.id.to_ascii_lowercase().contains(&query)
+                    || m.description.to_ascii_lowercase().contains(&query)
+            })
+            .cloned()
+            .collect();
+
+        let hid_owned = harness_id.to_string();
+
+        div()
+            .id("popover-model-effort")
+            .absolute()
+            .bottom(px(126.))
+            .right(px(14.))
+            .w(px(330.))
+            .rounded_xl()
+            .bg(theme::c(SURFACE))
+            .border_1()
+            .border_color(theme::c(LINE_STRONG))
+            .shadow_lg()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            // Search input
+            .child(
+                div()
+                    .p_2()
+                    .border_b_1()
+                    .border_color(theme::c(LINE))
+                    .child(theme::search_input(&self.agent_drawer.model_search)),
+            )
+            // Scrollable model list
+            .child(
+                div()
+                    .id("popover-models-scroll")
+                    .max_h(px(240.))
+                    .overflow_y_scroll()
+                    .p_1p5()
+                    .flex()
+                    .flex_col()
+                    .gap_0p5()
+                    .children(filtered.into_iter().enumerate().map(|(idx, opt)| {
+                        let is_sel = opt.id == selected_model_id;
+                        let mid = opt.id.clone();
+                        let hid_click = hid_owned.clone();
+                        div()
+                            .id(SharedString::from(format!("model-opt-{idx}")))
+                            .w_full()
+                            .px_2p5()
+                            .py_2()
+                            .rounded_lg()
+                            .bg(if is_sel {
+                                theme::c(RAISED)
+                            } else {
+                                theme::c(SURFACE)
+                            })
+                            .cursor_pointer()
+                            .hover(|d| d.bg(theme::c(RAISED)))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.agent_drawer
+                                    .selected_models
+                                    .insert(hid_click.clone(), mid.clone());
+                                this.agent_drawer.open_popover = None;
+                                cx.notify();
+                            }))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme::c(FG))
+                                            .truncate()
+                                            .child(opt.label),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme::c(MUTED))
+                                            .truncate()
+                                            .child(opt.description),
+                                    ),
+                            )
+                            .when(is_sel, |d| {
+                                d.child(theme::icon(IconName::Check, 14.0, ACCENT_SOFT))
+                            })
+                    })),
+            )
+            // Effort row (Low | Med | High | Max)
+            .child(
+                div()
+                    .px_3()
+                    .py_2p5()
+                    .border_t_1()
+                    .border_color(theme::c(LINE))
+                    .bg(theme::c(CHROME))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme::c(MUTED))
+                            .child("Effort"),
+                    )
+                    .child(
+                        div().flex().flex_row().items_center().gap_1().children(
+                            [
+                                AgentEffortLevel::Low,
+                                AgentEffortLevel::Medium,
+                                AgentEffortLevel::High,
+                                AgentEffortLevel::Max,
+                            ]
+                            .into_iter()
+                            .map(|lvl| {
+                                let active = lvl == current_effort;
+                                div()
+                                    .id(SharedString::from(format!("effort-opt-{}", lvl.as_str())))
+                                    .px_2()
+                                    .py_1()
+                                    .rounded_md()
+                                    .bg(if active {
+                                        theme::c(RAISED)
+                                    } else {
+                                        theme::c(CHROME)
+                                    })
+                                    .border_1()
+                                    .border_color(if active {
+                                        theme::c(LINE_STRONG)
+                                    } else {
+                                        theme::c(CHROME)
+                                    })
+                                    .text_xs()
+                                    .font_weight(if active {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .text_color(if active {
+                                        theme::c(FG)
+                                    } else {
+                                        theme::c(MUTED)
+                                    })
+                                    .cursor_pointer()
+                                    .hover(|d| d.bg(theme::c(RAISED)).text_color(theme::c(FG)))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.agent_drawer.effort = lvl;
+                                        cx.notify();
+                                    }))
+                                    .child(lvl.short_label())
+                            }),
+                        ),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    /// Context Window & Token Usage Popover.
+    fn render_context_info_popover(
+        &self,
+        context_label: &str,
+        input_tokens: u64,
+        output_tokens: u64,
+        context_window: u64,
+        ctx_pct: u64,
+        _cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let bar_fill_w = ((ctx_pct as f32 / 100.0) * 244.0).clamp(2.0, 244.0);
+        div()
+            .id("popover-context-info")
+            .absolute()
+            .bottom(px(126.))
+            .right(px(14.))
+            .w(px(280.))
+            .rounded_xl()
+            .bg(theme::c(SURFACE))
+            .border_1()
+            .border_color(theme::c(LINE_STRONG))
+            .shadow_lg()
+            .p_3()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::c(FG))
+                            .child("Context Window"),
+                    )
+                    .child(
+                        div()
+                            .font_family(theme::mono_font())
+                            .text_xs()
+                            .text_color(theme::c(ACCENT_SOFT))
+                            .child(format!("{ctx_pct}%")),
+                    ),
+            )
+            // Usage bar
+            .child(
+                div()
+                    .w(px(244.))
+                    .h(px(6.))
+                    .rounded_full()
+                    .bg(theme::c(CHROME))
+                    .overflow_hidden()
+                    .child(div().w(px(bar_fill_w)).h_full().rounded_full().bg(theme::c(
+                        if ctx_pct >= 80 {
+                            DANGER
+                        } else if ctx_pct >= 50 {
+                            WARN
+                        } else {
+                            OK
+                        },
+                    ))),
+            )
+            .child(
+                div()
+                    .font_family(theme::mono_font())
+                    .text_xs()
+                    .text_color(theme::c(SOFT))
+                    .child(format!(
+                        "In: {} · Out: {} · Max: {}",
+                        format_compact_tokens(input_tokens),
+                        format_compact_tokens(output_tokens),
+                        format_compact_tokens(context_window)
+                    )),
+            )
+            .child(
+                div()
+                    .pt_1p5()
+                    .border_t_1()
+                    .border_color(theme::c(LINE))
+                    .text_xs()
+                    .text_color(theme::c(MUTED))
+                    .whitespace_normal()
+                    .child(format!("Target: {context_label}")),
+            )
+            .into_any_element()
     }
 
     fn render_chat_message_card(
@@ -1132,18 +2492,38 @@ impl TermivexApp {
                 .justify_end()
                 .child(
                     div()
-                        .max_w(px(360.))
+                        .max_w(px(520.))
                         .min_w_0()
-                        .px_3()
-                        .py_2()
+                        .px_3p5()
+                        .py_2p5()
                         .rounded_xl()
                         .bg(theme::hsla(ACCENT).opacity(0.16))
                         .border_1()
-                        .border_color(theme::hsla(ACCENT).opacity(0.38))
-                        .text_xs()
-                        .text_color(theme::c(FG))
-                        .whitespace_normal()
-                        .child(msg.text.clone()),
+                        .border_color(theme::hsla(ACCENT).opacity(0.36))
+                        .flex()
+                        .flex_col()
+                        .gap_1p5()
+                        .when(!msg.attachments.is_empty(), |d| {
+                            d.child(div().flex().flex_row().flex_wrap().gap_1().children(
+                                msg.attachments.iter().map(|a| {
+                                    div()
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded_sm()
+                                        .bg(theme::c(CHROME))
+                                        .text_xs()
+                                        .text_color(theme::c(SOFT))
+                                        .child(format!("📎 {a}"))
+                                }),
+                            ))
+                        })
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme::c(FG))
+                                .whitespace_normal()
+                                .child(msg.text.clone()),
+                        ),
                 ),
             AgentChatRole::Error => div()
                 .w_full()
@@ -1192,7 +2572,9 @@ impl TermivexApp {
                         .whitespace_normal()
                         .text_xs()
                         .text_color(theme::c(MUTED))
-                        .child("Tip: If you need to sign in first, switch to TUI mode above to complete login."),
+                        .child(
+                            "Tip: Switch to TUI mode in the header if you need to run `/login`.",
+                        ),
                 ),
             AgentChatRole::Assistant => {
                 let copy_text = msg.text.clone();
@@ -1200,15 +2582,10 @@ impl TermivexApp {
                 div()
                     .w_full()
                     .min_w_0()
-                    .p_3()
-                    .rounded_xl()
-                    .bg(theme::c(SURFACE))
-                    .border_1()
-                    .border_color(theme::c(LINE))
                     .flex()
                     .flex_col()
                     .gap_2()
-                    // Assistant Header
+                    // Minimal Orca-style assistant header row
                     .child(
                         div()
                             .flex()
@@ -1224,31 +2601,19 @@ impl TermivexApp {
                                     .flex_row()
                                     .items_center()
                                     .gap_1p5()
-                                    .child(theme::harness_logo(&msg.harness_id, 14.0))
+                                    .child(theme::harness_logo(&msg.harness_id, 15.0))
                                     .child(
                                         div()
                                             .text_xs()
                                             .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(theme::c(FG))
+                                            .text_color(theme::c(SOFT))
                                             .truncate()
                                             .child(
                                                 msg.model
                                                     .clone()
                                                     .unwrap_or_else(|| msg.harness_id.clone()),
                                             ),
-                                    )
-                                    .when(msg.streaming, |d| {
-                                        d.child(
-                                            div()
-                                                .px_1p5()
-                                                .py_0p5()
-                                                .rounded_sm()
-                                                .bg(theme::hsla(WARN).opacity(0.16))
-                                                .text_xs()
-                                                .text_color(theme::c(WARN_SOFT))
-                                                .child("streaming…"),
-                                        )
-                                    }),
+                                    ),
                             )
                             .when(!msg.text.is_empty(), |d| {
                                 d.child(
@@ -1266,7 +2631,7 @@ impl TermivexApp {
                                 )
                             }),
                     )
-                    // Compact Thinking note (if any)
+                    // Compact Thinking block
                     .when(!msg.thinking.trim().is_empty(), |d| {
                         let preview: String = msg.thinking.trim().chars().take(240).collect();
                         d.child(
@@ -1276,7 +2641,7 @@ impl TermivexApp {
                                 .px_2p5()
                                 .py_1p5()
                                 .rounded_md()
-                                .bg(theme::c(CHROME))
+                                .bg(theme::c(SURFACE))
                                 .border_1()
                                 .border_color(theme::c(LINE))
                                 .text_xs()
@@ -1285,115 +2650,104 @@ impl TermivexApp {
                                 .child(format!("Reasoning: {preview}")),
                         )
                     })
-                    // Structured Tool Calls
+                    // Orca-style sleek tool execution rows
                     .when(!msg.tools.is_empty(), |d| {
+                        d.child(div().w_full().min_w_0().flex().flex_col().gap_1().children(
+                            msg.tools.iter().map(|tc| {
+                                let (status_lbl, status_col) = if tc.running {
+                                    ("Running…", WARN_SOFT)
+                                } else if tc.is_error {
+                                    ("Failed", DANGER_SOFT)
+                                } else {
+                                    ("✓", OK_SOFT)
+                                };
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .px_2p5()
+                                    .py_1p5()
+                                    .rounded_lg()
+                                    .bg(theme::c(SURFACE))
+                                    .border_1()
+                                    .border_color(theme::c(LINE))
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .flex()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap_1p5()
+                                                    .child(div().flex_shrink_0().child(
+                                                        theme::icon(
+                                                            IconName::Terminal,
+                                                            12.0,
+                                                            MUTED,
+                                                        ),
+                                                    ))
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(theme::c(SOFT))
+                                                            .truncate()
+                                                            .child(if tc.summary.is_empty() {
+                                                                tc.name.clone()
+                                                            } else {
+                                                                format!(
+                                                                    "{} · {}",
+                                                                    tc.name, tc.summary
+                                                                )
+                                                            }),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(theme::c(status_col))
+                                                    .child(status_lbl),
+                                            ),
+                                    )
+                                    .when(!tc.output_preview.is_empty(), |td| {
+                                        td.child(
+                                            div()
+                                                .w_full()
+                                                .min_w_0()
+                                                .whitespace_normal()
+                                                .font_family(theme::mono_font())
+                                                .text_xs()
+                                                .text_color(theme::c(MUTED))
+                                                .child(tc.output_preview.clone()),
+                                        )
+                                    })
+                            }),
+                        ))
+                    })
+                    // Clean assistant prose
+                    .when(!msg.text.is_empty(), |d| {
                         d.child(
                             div()
                                 .w_full()
                                 .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .gap_1p5()
-                                .children(msg.tools.iter().map(|tc| {
-                                    let (status_lbl, status_col) = if tc.running {
-                                        ("Running", WARN_SOFT)
-                                    } else if tc.is_error {
-                                        ("Error", DANGER_SOFT)
-                                    } else {
-                                        ("Done", OK_SOFT)
-                                    };
-                                    div()
-                                        .w_full()
-                                        .min_w_0()
-                                        .px_2p5()
-                                        .py_1p5()
-                                        .rounded_md()
-                                        .bg(theme::c(CHROME))
-                                        .border_1()
-                                        .border_color(theme::c(LINE))
-                                        .flex()
-                                        .flex_col()
-                                        .gap_1()
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .flex_row()
-                                                .items_center()
-                                                .justify_between()
-                                                .gap_2()
-                                                .child(
-                                                    div()
-                                                        .flex_1()
-                                                        .min_w_0()
-                                                        .flex()
-                                                        .flex_row()
-                                                        .items_center()
-                                                        .gap_1p5()
-                                                        .child(div().flex_shrink_0().child(
-                                                            theme::icon(
-                                                                IconName::Terminal,
-                                                                12.0,
-                                                                ACCENT_SOFT,
-                                                            ),
-                                                        ))
-                                                        .child(
-                                                            div()
-                                                                .text_xs()
-                                                                .font_weight(FontWeight::SEMIBOLD)
-                                                                .text_color(theme::c(FG))
-                                                                .truncate()
-                                                                .child(tc.name.clone()),
-                                                        ),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .flex_shrink_0()
-                                                        .text_xs()
-                                                        .text_color(theme::c(status_col))
-                                                        .child(status_lbl),
-                                                ),
-                                        )
-                                        .when(!tc.summary.is_empty(), |td| {
-                                            td.child(
-                                                div()
-                                                    .w_full()
-                                                    .min_w_0()
-                                                    .whitespace_normal()
-                                                    .font_family(theme::mono_font())
-                                                    .text_xs()
-                                                    .text_color(theme::c(SOFT))
-                                                    .child(tc.summary.clone()),
-                                            )
-                                        })
-                                        .when(!tc.output_preview.is_empty(), |td| {
-                                            td.child(
-                                                div()
-                                                    .w_full()
-                                                    .min_w_0()
-                                                    .whitespace_normal()
-                                                    .font_family(theme::mono_font())
-                                                    .text_xs()
-                                                    .text_color(theme::c(MUTED))
-                                                    .child(tc.output_preview.clone()),
-                                            )
-                                        })
-                                })),
+                                .px_0p5()
+                                .whitespace_normal()
+                                .text_xs()
+                                .text_color(theme::c(FG))
+                                .child(msg.text.clone()),
                         )
                     })
-                    // Main Assistant Response Text
-                    .child(
-                        div()
-                            .w_full()
-                            .min_w_0()
-                            .whitespace_normal()
-                            .text_xs()
-                            .text_color(theme::c(FG))
-                            .child(if msg.text.is_empty() && msg.streaming {
-                                "Thinking…".to_string()
-                            } else {
-                                msg.text.clone()
-                            }),
-                    )
             }
         }
     }
@@ -1488,7 +2842,7 @@ impl TermivexApp {
                         .whitespace_normal()
                         .text_xs()
                         .text_color(theme::c(MUTED))
-                        .child("Runs the harness CLI directly inside this right sidebar with TERMIVEX_AGENT_TOKEN & tvx injected — great for /login or interactive slash commands."),
+                        .child("Runs the harness CLI directly inside this panel with TERMIVEX_AGENT_TOKEN & tvx injected — great for /login or interactive slash commands."),
                 )
                 .child(
                     Button::new("drawer-start-tui")
@@ -1503,5 +2857,15 @@ impl TermivexApp {
                 )
                 .into_any_element()
         }
+    }
+}
+
+fn format_compact_tokens(n: u64) -> String {
+    if n >= 1_000_000 {
+        format!("{:.1}M", n as f64 / 1_000_000.0)
+    } else if n >= 1_000 {
+        format!("{:.1}k", n as f64 / 1_000.0)
+    } else {
+        n.to_string()
     }
 }
