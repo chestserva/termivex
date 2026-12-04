@@ -524,12 +524,6 @@ pub struct SftpUiState {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AgentDrawerMode {
-    Chat,
-    Tui,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AgentDrawerPopover {
     Harness,
     Permission,
@@ -568,6 +562,10 @@ pub struct AgentChatMessage {
     #[serde(default)]
     pub created_at: String,
     #[serde(default)]
+    pub started_at_ms: i64,
+    #[serde(default)]
+    pub worked_seconds: Option<u64>,
+    #[serde(default)]
     pub streaming: bool,
 }
 
@@ -602,20 +600,10 @@ impl AgentChatThread {
     }
 }
 
-pub struct AgentDrawerTui {
-    pub harness_id: String,
-    pub harness_name: String,
-    pub binary_path: String,
-    pub pty_session_id: String,
-    pub broker_session_id: String,
-    pub terminal: Entity<TerminalView>,
-}
-
 pub struct AgentDrawerState {
     pub open: bool,
     pub full_screen: bool,
     pub wide: bool,
-    pub mode: AgentDrawerMode,
     pub default_harness_id: String,
     pub active_harness_id: String,
     pub permission_mode: AgentPermissionMode,
@@ -630,9 +618,11 @@ pub struct AgentDrawerState {
     pub active_thread_id: Option<String>,
     pub chat_scroll_handle: ScrollHandle,
     pub copied_message_id: Option<String>,
+    pub hovered_rail_msg_id: Option<String>,
+    pub active_rail_msg_id: Option<String>,
+    pub expanded_activity_msgs: HashSet<String>,
     pub composer: Entity<TextareaState>,
     pub broker_session_id: Option<String>,
     pub broker_token: Option<String>,
     pub active_cancel_tx: Option<tokio::sync::oneshot::Sender<()>>,
-    pub tui: Option<AgentDrawerTui>,
 }

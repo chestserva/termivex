@@ -5,8 +5,7 @@
 
 use crate::TermivexApp;
 use crate::app_models::{
-    ActiveModal, AgentDrawerMode, AgentInstallGuideModal, AgentsSubTab, CustomAgentFormModal,
-    InstallGuideMode,
+    ActiveModal, AgentInstallGuideModal, AgentsSubTab, CustomAgentFormModal, InstallGuideMode,
 };
 use crate::theme::{
     self, ACCENT, ACCENT_SOFT, CANVAS, CHROME, DANGER, DANGER_SOFT, FAINT, FG, HdButtonExt as _,
@@ -159,9 +158,6 @@ impl TermivexApp {
         self.cancel_active_agent_chat_turn(cx);
         self.agent_drawer.broker_session_id = None;
         self.agent_drawer.broker_token = None;
-        if let Some(tui) = self.agent_drawer.tui.take() {
-            let _ = self.core.pty.close(&tui.pty_session_id);
-        }
         if matches!(self.modal, Some(ActiveModal::AgentApproval(_))) {
             self.modal = None;
         }
@@ -691,14 +687,9 @@ impl TermivexApp {
                                         .label("Open Chat")
                                         .on_click({
                                             let cid = format!("custom:{}", ca.id);
-                                            cx.listener(move |this, _, window, cx| {
+                                            cx.listener(move |this, _, _, cx| {
                                                 let _ = (&name_launch, &bin_launch);
-                                                this.open_agent_in_drawer(
-                                                    cid.clone(),
-                                                    AgentDrawerMode::Chat,
-                                                    window,
-                                                    cx,
-                                                );
+                                                this.open_agent_in_drawer(cid.clone(), cx);
                                             })
                                         }),
                                     )
@@ -750,7 +741,6 @@ impl TermivexApp {
         let id_update = h.spec.id.clone();
         let id_uninst = h.spec.id.clone();
         let id_chat = h.spec.id.clone();
-        let id_tui = h.spec.id.clone();
         let id_default = h.spec.id.clone();
         let is_default = self.resolve_default_harness_id() == h.spec.id;
 
@@ -948,28 +938,8 @@ impl TermivexApp {
                                 .hd_compact()
                                 .icon(Icon::new(IconName::Bot))
                                 .label("Open Chat")
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.open_agent_in_drawer(
-                                        id_chat.clone(),
-                                        AgentDrawerMode::Chat,
-                                        window,
-                                        cx,
-                                    );
-                                })),
-                        )
-                        .child(
-                            Button::new(SharedString::from(format!("h-tui-{}", h.spec.id)))
-                                .hd_surface()
-                                .hd_compact()
-                                .icon(Icon::new(IconName::Terminal))
-                                .label("TUI")
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.open_agent_in_drawer(
-                                        id_tui.clone(),
-                                        AgentDrawerMode::Tui,
-                                        window,
-                                        cx,
-                                    );
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.open_agent_in_drawer(id_chat.clone(), cx);
                                 })),
                         )
                         .child(

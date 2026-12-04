@@ -9,10 +9,10 @@ mod theme;
 mod views;
 
 use app_models::{
-    ActiveModal, AgentChatMessage, AgentChatThread, AgentDrawerMode, AgentDrawerState,
-    AgentsSubTab, AuthPromptModal, ConfirmBroadcastModal, ConfirmRecordingModal, HostFormModal,
-    NavSection, PaneServerStatus, ReconnectSignal, SftpUiState, SplitHostPickerModal, TabKind,
-    TabStatus, TerminalPane, UnsavedCloseModal, UpdaterUiState, VaultTransferMode, WorkspaceTab,
+    ActiveModal, AgentChatMessage, AgentChatThread, AgentDrawerState, AgentsSubTab,
+    AuthPromptModal, ConfirmBroadcastModal, ConfirmRecordingModal, HostFormModal, NavSection,
+    PaneServerStatus, ReconnectSignal, SftpUiState, SplitHostPickerModal, TabKind, TabStatus,
+    TerminalPane, UnsavedCloseModal, UpdaterUiState, VaultTransferMode, WorkspaceTab,
 };
 use assets::TermivexAssets;
 use docker_panel::{DockerExecRequest, DockerPanelView};
@@ -479,7 +479,6 @@ impl TermivexApp {
                 open: false,
                 full_screen: false,
                 wide: false,
-                mode: AgentDrawerMode::Chat,
                 default_harness_id: saved_default_harness.clone(),
                 active_harness_id: saved_default_harness,
                 permission_mode: saved_default_permission,
@@ -494,11 +493,13 @@ impl TermivexApp {
                 active_thread_id: initial_thread_id,
                 chat_scroll_handle: ScrollHandle::new(),
                 copied_message_id: None,
+                hovered_rail_msg_id: None,
+                active_rail_msg_id: None,
+                expanded_activity_msgs: HashSet::new(),
                 composer: agent_drawer_composer,
                 broker_session_id: None,
                 broker_token: None,
                 active_cancel_tx: None,
-                tui: None,
             },
             updater_state: UpdaterUiState::Idle,
             agent_status: AgentStatus::default(),
@@ -1688,14 +1689,6 @@ impl TermivexApp {
     fn handle_core_event(&mut self, event: CoreEvent, cx: &mut Context<Self>) {
         match event {
             CoreEvent::TerminalOutput(payload) => {
-                if let Some(tui) = &self.agent_drawer.tui
-                    && tui.pty_session_id == payload.session_id
-                {
-                    let _ = tui
-                        .terminal
-                        .update(cx, |term, cx| term.feed_bytes(&payload.raw_bytes, cx));
-                    return;
-                }
                 for tab in &mut self.tabs {
                     let focused_id = tab.focused_pane_id.clone();
                     let files_open = tab.files_open;
@@ -1719,15 +1712,6 @@ impl TermivexApp {
                 }
             }
             CoreEvent::TerminalExit(payload) => {
-                if let Some(tui) = &self.agent_drawer.tui
-                    && tui.pty_session_id == payload.session_id
-                {
-                    if let Some(old) = self.agent_drawer.tui.take() {
-                        self.core.broker.revoke_session(&old.broker_session_id);
-                    }
-                    self.refresh_agent_broker_state(cx);
-                    return;
-                }
                 let matching = self.tabs.iter().find_map(|t| {
                     t.panes
                         .iter()
@@ -5012,7 +4996,6 @@ impl Render for TermivexApp {
                             .flex_shrink_0()
                             .when(
                                 self.agent_drawer.threads.iter().any(|t| t.streaming)
-                                    || self.agent_drawer.tui.is_some()
                                     || !self.tab_agent_sessions.is_empty(),
                                 |d| {
                                     d.child(
