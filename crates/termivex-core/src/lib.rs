@@ -1,5 +1,6 @@
 //! `termivex-core` — UI-agnostic engine for Termivex.
 
+pub mod cli_ipc;
 pub mod clipboard_manager;
 pub mod crypto;
 pub mod db;
@@ -8,13 +9,16 @@ pub mod error;
 pub mod events;
 pub mod files;
 pub mod forward_manager;
+pub mod fuzzy;
 pub mod importer;
 pub mod key_export;
 pub mod pane_tree;
 pub mod pty_manager;
 pub mod reconnect;
+pub mod recording;
 pub mod server_status;
 pub mod sftp_manager;
+pub mod snippet_vars;
 pub mod ssh_agent;
 pub mod ssh_manager;
 pub mod sync;

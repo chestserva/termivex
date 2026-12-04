@@ -617,6 +617,67 @@ impl SshManager {
         Ok(exec_res)
     }
 
+    /// Connect to a Vault or `~/.ssh/config` host, run a single non-interactive command with
+    /// timeout, collect stdout/stderr/exit_code, and disconnect cleanly (used by Multi-Host Snippets).
+    pub async fn run_oneshot_exec(
+        db: Arc<VaultDb>,
+        verifier: Arc<dyn HostKeyVerifier>,
+        prompter: Arc<dyn AuthPrompter>,
+        host_id: &str,
+        command: &str,
+        timeout: Duration,
+    ) -> AppResult<ExecOutput> {
+        let handle = if let Some(alias) = host_id.strip_prefix("sshcfg:") {
+            connect_and_authenticate_ssh_config_with_prompter(db, verifier, prompter, alias).await?
+        } else {
+            connect_and_authenticate_with_prompter(db, verifier, prompter, host_id).await?
+        };
+
+        let mut ch = tokio::time::timeout(timeout, handle.channel_open_session())
+            .await
+            .map_err(|_| AppError::Ssh("Timed out opening SSH exec channel".into()))?
+            .map_err(|e| AppError::Ssh(format!("Failed to open SSH exec channel: {e}")))?;
+
+        let exec_res = tokio::time::timeout(timeout, async {
+            ch.exec(true, command)
+                .await
+                .map_err(|e| AppError::Ssh(format!("SSH exec failed: {e}")))?;
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            let mut exit_code: Option<u32> = None;
+            while let Some(msg) = ch.wait().await {
+                match msg {
+                    ChannelMsg::Data { data } => {
+                        if stdout.len() < 1024 * 1024 {
+                            stdout.extend_from_slice(&data);
+                        }
+                    }
+                    ChannelMsg::ExtendedData { data, ext } => {
+                        if ext == 1 && stderr.len() < 256 * 1024 {
+                            stderr.extend_from_slice(&data);
+                        }
+                    }
+                    ChannelMsg::ExitStatus { exit_status } => exit_code = Some(exit_status),
+                    ChannelMsg::Close => break,
+                    _ => {}
+                }
+            }
+            let _ = ch.close().await;
+            Ok::<ExecOutput, AppError>(ExecOutput {
+                stdout: String::from_utf8_lossy(&stdout).to_string(),
+                stderr: String::from_utf8_lossy(&stderr).to_string(),
+                exit_code,
+            })
+        })
+        .await
+        .map_err(|_| AppError::Ssh("Remote command timed out".into()))??;
+
+        let _ = handle
+            .disconnect(Disconnect::ByApplication, "Done", "en")
+            .await;
+        Ok(exec_res)
+    }
+
     /// Open an independent streaming exec channel on an existing live SSH session
     /// (e.g. `docker logs -f --tail 200 <id>`). Dropping or sending on the returned
     /// `oneshot::Sender<()>` immediately terminates the channel cleanly.
