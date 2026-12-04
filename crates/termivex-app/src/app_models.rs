@@ -346,6 +346,36 @@ pub struct AuthPromptModal {
     pub input: Entity<InputState>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentsSubTab {
+    Hub,
+    Permissions,
+    Audit,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InstallGuideMode {
+    Install,
+    Update,
+    Uninstall,
+}
+
+pub struct AgentInstallGuideModal {
+    pub harness_id: String,
+    pub mode: InstallGuideMode,
+    pub selected_method_id: String,
+    pub script_preview: Option<String>,
+    pub script_loading: bool,
+    pub script_error: Option<String>,
+}
+
+pub struct CustomAgentFormModal {
+    pub name: Entity<InputState>,
+    pub binary_path: Entity<InputState>,
+    pub adapter: String,
+    pub context_file: Entity<InputState>,
+}
+
 pub struct ConfirmBroadcastModal {
     pub tab_id: String,
     pub target_pane_ids: Vec<String>,
@@ -441,6 +471,8 @@ pub enum ActiveModal {
     HostKeyVerify(HostKeyPrompt),
     AuthPrompt(AuthPromptModal),
     AgentApproval(AgentApprovalPrompt),
+    AgentInstallGuide(Box<AgentInstallGuideModal>),
+    CustomAgentForm(CustomAgentFormModal),
     ConfirmBroadcast(ConfirmBroadcastModal),
     ConfirmRecording(ConfirmRecordingModal),
     CommandPalette(CommandPaletteModal),

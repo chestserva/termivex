@@ -278,8 +278,8 @@ impl TermivexApp {
                 PaletteAction::Navigate(NavSection::Recordings),
             ),
             (
-                "Go to AI Agent Broker",
-                "Manage per-host agent permissions, tokens, and encrypted audit log",
+                "Go to Agents",
+                "Agent Hub, host permissions, session tokens & encrypted audit log",
                 IconName::Bot,
                 PaletteAction::Navigate(NavSection::Agents),
             ),

@@ -9,9 +9,10 @@ mod theme;
 mod views;
 
 use app_models::{
-    ActiveModal, AuthPromptModal, ConfirmBroadcastModal, ConfirmRecordingModal, HostFormModal,
-    NavSection, PaneServerStatus, ReconnectSignal, SftpUiState, SplitHostPickerModal, TabKind,
-    TabStatus, TerminalPane, UnsavedCloseModal, UpdaterUiState, VaultTransferMode, WorkspaceTab,
+    ActiveModal, AgentsSubTab, AuthPromptModal, ConfirmBroadcastModal, ConfirmRecordingModal,
+    HostFormModal, NavSection, PaneServerStatus, ReconnectSignal, SftpUiState,
+    SplitHostPickerModal, TabKind, TabStatus, TerminalPane, UnsavedCloseModal, UpdaterUiState,
+    VaultTransferMode, WorkspaceTab,
 };
 use assets::TermivexAssets;
 use docker_panel::{DockerExecRequest, DockerPanelView};
@@ -23,22 +24,22 @@ use gpui_kit::component::resizable::{h_resizable, resizable_panel, v_resizable};
 use gpui_kit::component::{Icon, Sizable as _, TitleBar};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use terminal_view::TerminalView;
 use termivex_core::agent::{
     AgentAccessLevel, AgentApprovalDecision, AgentApprovalPrompt, AgentSessionInfo,
-    ENV_AGENT_TOKEN, ENV_BROKER_ADDR, start_broker_rpc_server,
+    ENV_AGENT_TOKEN, ENV_BROKER_ADDR, HubDetectionReport, start_broker_rpc_server,
 };
 use termivex_core::cli_ipc::{
     CLI_USAGE, CliCommand, IpcAction, SshUriTarget, parse_cli_args, register_ssh_url_handler,
     start_ipc_server, try_send_ipc_to_running_instance,
 };
 use termivex_core::db::{
-    AgentAuditRecord, HostGroup, HostSummary, KnownHostRecord, PortForwardRule, ProjectRecord,
-    SnippetRecord, SshKeyRecord,
+    AgentAuditRecord, CustomAgentRecord, HostGroup, HostSummary, KnownHostRecord, PortForwardRule,
+    ProjectRecord, SnippetRecord, SshKeyRecord,
 };
 use termivex_core::events::{AuthInputPrompt, CoreEvent};
 use termivex_core::forward_manager::PortForwardStatus;
@@ -99,6 +100,11 @@ pub struct TermivexApp {
     pub broker_endpoint: Option<PathBuf>,
     pub agent_sessions: Vec<AgentSessionInfo>,
     pub agent_audit_entries: Vec<AgentAuditRecord>,
+    pub custom_agents: Vec<CustomAgentRecord>,
+    pub agents_sub_tab: AgentsSubTab,
+    pub agent_hub_report: HubDetectionReport,
+    pub agent_hub_scanning: bool,
+    pub install_watch_tabs: HashSet<String>,
     pub agent_bulk_tag_input: Entity<InputState>,
     pub agent_bulk_level: AgentAccessLevel,
     pub tab_agent_sessions: HashMap<String, String>,
@@ -346,6 +352,11 @@ impl TermivexApp {
             broker_endpoint: None,
             agent_sessions: Vec::new(),
             agent_audit_entries: Vec::new(),
+            custom_agents: Vec::new(),
+            agents_sub_tab: AgentsSubTab::Hub,
+            agent_hub_report: HubDetectionReport::default(),
+            agent_hub_scanning: false,
+            install_watch_tabs: HashSet::new(),
             agent_bulk_tag_input,
             agent_bulk_level: AgentAccessLevel::ReadOnly,
             tab_agent_sessions: HashMap::new(),
@@ -365,6 +376,7 @@ impl TermivexApp {
         app.refresh_agent_status(cx);
         app.broker_endpoint = start_broker_rpc_server(&app.rt, app.core.broker.clone(), None).ok();
         app.refresh_agent_broker_state(cx);
+        app.refresh_agent_hub(cx);
         app.start_event_loop(cx);
         app.start_ipc_listener(cx);
         app.start_wake_monitor();
@@ -872,6 +884,166 @@ impl TermivexApp {
                 .map(ActiveModal::AgentApproval);
         }
         self.refresh_agent_broker_state(cx);
+    }
+
+    /// Opens a local terminal tab and types `command` WITHOUT pressing Enter so the user can
+    /// review it first. Auto-rechecks Agent Hub when the tab closes.
+    pub fn open_guided_install_terminal(
+        &mut self,
+        title: String,
+        command: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_local_shell_tab(None, None, Some(title), window, cx);
+        if let Some(tab) = self.tabs.last() {
+            let tid = tab.id.clone();
+            self.install_watch_tabs.insert(tid);
+            if let Some(pane) = tab.focused_pane() {
+                pane.terminal.update(cx, |t, cx| {
+                    t.feed_status_line(
+                        "\x1b[38;5;214m⚠ Review the command below, then press Enter to run. Termivex never runs installs silently.\x1b[0m\r\n\r\n",
+                        cx,
+                    );
+                });
+                // Type the exact command WITHOUT '\n' (user must review and press Enter!)
+                let term = pane.terminal.clone();
+                let cmd_bytes = command.into_bytes();
+                cx.spawn(async move |_this, cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(350))
+                        .await;
+                    term.update(cx, |t, _| {
+                        t.send_bytes(cmd_bytes);
+                    });
+                })
+                .detach();
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn open_agent_harness_shell_tab(
+        &mut self,
+        harness_name: String,
+        binary: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (agent_sid, token) = self.core.broker.create_session(harness_name.clone());
+        let mut extra_env = HashMap::new();
+        extra_env.insert(ENV_AGENT_TOKEN.to_string(), token);
+        if let Some(ep) = &self.broker_endpoint {
+            extra_env.insert(
+                ENV_BROKER_ADDR.to_string(),
+                ep.to_string_lossy().to_string(),
+            );
+        }
+        if let Ok(exe) = std::env::current_exe()
+            && let Some(dir) = exe.parent()
+        {
+            let sep = if cfg!(windows) { ";" } else { ":" };
+            let existing = std::env::var("PATH").unwrap_or_default();
+            let new_path = if existing.is_empty() {
+                dir.to_string_lossy().to_string()
+            } else {
+                format!("{}{sep}{existing}", dir.display())
+            };
+            extra_env.insert("PATH".to_string(), new_path);
+        }
+
+        let tab_id = Uuid::new_v4().to_string();
+        let pane_id = Uuid::new_v4().to_string();
+        let terminal =
+            cx.new(|cx| TerminalView::new(self.core.clone(), self.rt.clone(), window, cx));
+        let files_panel = cx.new(|cx| {
+            FilesPanelView::new(
+                self.core.clone(),
+                self.rt.clone(),
+                String::new(),
+                None,
+                window,
+                cx,
+            )
+        });
+
+        match self.core.pty.spawn_local_shell_with_env(
+            self.core.events.clone(),
+            None,
+            None,
+            100,
+            30,
+            extra_env,
+        ) {
+            Ok(session_id) => {
+                terminal.update(cx, |t, cx| {
+                    t.set_session_id(session_id.clone(), cx);
+                    t.feed_status_line(
+                        &format!(
+                            "\x1b[38;5;209m● Agent Tab: {harness_name} (TERMIVEX_AGENT_TOKEN injected · tvx ready)\x1b[0m\r\n\
+                             \x1b[38;5;245m  Press Enter to launch `{binary}` or run `tvx hosts`. Closing this tab or Ctrl+Shift+K revokes the token.\x1b[0m\r\n\r\n"
+                        ),
+                        cx,
+                    );
+                    t.focus(window, cx);
+                });
+                files_panel.update(cx, |fp, _| fp.set_session(session_id.clone(), None));
+                let title = harness_name;
+                let subtitle = format!("Broker token · {agent_sid}");
+                let pane = TerminalPane {
+                    id: pane_id.clone(),
+                    session_id: Some(session_id),
+                    title: title.clone(),
+                    subtitle: subtitle.clone(),
+                    kind: TabKind::Local {
+                        shell: "agent-shell".into(),
+                    },
+                    status: TabStatus::Connected,
+                    cwd: None,
+                    is_production: false,
+                    mux_notice_shown: false,
+                    server_status: PaneServerStatus::disabled(),
+                    reconnect_tx: None,
+                    recorder: None,
+                    terminal: terminal.clone(),
+                };
+                let (docker_panel, docker_sub) =
+                    self.make_docker_panel(String::new(), title.clone(), window, cx);
+                self.tabs.push(WorkspaceTab {
+                    id: tab_id.clone(),
+                    title,
+                    subtitle,
+                    layout: PaneNode::leaf(pane_id.clone()),
+                    panes: vec![pane],
+                    focused_pane_id: pane_id,
+                    broadcast: BroadcastState::default(),
+                    files_open: false,
+                    files_panel,
+                    docker_open: false,
+                    docker_panel,
+                    _docker_sub: docker_sub,
+                });
+                self.tab_agent_sessions.insert(tab_id.clone(), agent_sid);
+                self.active_tab_id = Some(tab_id);
+                // Pre-fill binary command without forcing Enter
+                let bin_bytes = binary.into_bytes();
+                cx.spawn(async move |_this, cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(350))
+                        .await;
+                    terminal.update(cx, |t, _| {
+                        t.send_bytes(bin_bytes);
+                    });
+                })
+                .detach();
+                self.refresh_agent_broker_state(cx);
+            }
+            Err(e) => {
+                self.core.broker.revoke_session(&agent_sid);
+                self.banner_error = Some(e.to_string());
+                cx.notify();
+            }
+        }
     }
 
     pub fn open_agent_test_shell_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2750,6 +2922,9 @@ impl TermivexApp {
     pub fn force_close_tab(&mut self, tab_id: String, cx: &mut Context<Self>) {
         if let Some(pos) = self.tabs.iter().position(|t| t.id == tab_id) {
             let removed = self.tabs.remove(pos);
+            if self.install_watch_tabs.remove(&tab_id) {
+                self.refresh_agent_hub(cx);
+            }
             if let Some(agent_sid) = self.tab_agent_sessions.remove(&tab_id) {
                 self.core.broker.revoke_session(&agent_sid);
                 self.refresh_agent_broker_state(cx);
@@ -2861,7 +3036,7 @@ impl TermivexApp {
             ),
             (
                 NavSection::Agents,
-                "Agent Broker",
+                "Agents",
                 IconName::Bot,
                 Some(active_agent_sessions),
             ),
@@ -3012,6 +3187,7 @@ impl TermivexApp {
                                     this.refresh_recordings(cx);
                                 } else if sec == NavSection::Agents {
                                     this.refresh_agent_broker_state(cx);
+                                    this.refresh_agent_hub(cx);
                                 }
                                 cx.notify();
                             }))

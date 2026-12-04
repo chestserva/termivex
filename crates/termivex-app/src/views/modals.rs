@@ -1,5 +1,7 @@
 use crate::TermivexApp;
-use crate::app_models::{ActiveModal, UpdaterUiState, VaultTransferModal, VaultTransferMode};
+use crate::app_models::{
+    ActiveModal, InstallGuideMode, UpdaterUiState, VaultTransferModal, VaultTransferMode,
+};
 use crate::theme::{
     self, ACCENT, ACCENT_SOFT, CANVAS, CHROME, DANGER, DANGER_SOFT, FG, HdButtonExt as _,
     INFO_SOFT, LINE, MUTED, OK_SOFT, SOFT, SURFACE, WARN, WARN_SOFT,
@@ -11,7 +13,8 @@ use gpui_kit::component::{Disableable as _, Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use termivex_core::agent::{AgentAccessLevel, AgentApprovalDecision};
-use termivex_core::db::{HostInput, PortForwardInput, ProjectInput};
+use termivex_core::clipboard_manager::write_clipboard_text;
+use termivex_core::db::{CustomAgentInput, HostInput, PortForwardInput, ProjectInput};
 use termivex_core::events::HostKeyDecision;
 use termivex_core::pane_tree::{SplitAxis, has_production_tag};
 use termivex_core::{key_export, vault_transfer};
@@ -4520,6 +4523,755 @@ impl TermivexApp {
                                                 );
                                             })),
                                     ),
+                            ),
+                    )
+                    .into_any_element()
+            }
+
+            ActiveModal::AgentInstallGuide(g) => {
+                let harness_opt = self
+                    .agent_hub_report
+                    .harnesses
+                    .iter()
+                    .find(|h| h.spec.id == g.harness_id)
+                    .cloned();
+                let h = harness_opt?;
+                let mode = g.mode;
+                let selected_id = g.selected_method_id.clone();
+                let current_method = h
+                    .supported_methods
+                    .iter()
+                    .find(|m| m.id == selected_id)
+                    .or_else(|| h.supported_methods.first())
+                    .or_else(|| h.spec.install_methods.first())
+                    .cloned();
+                let active_cmd = current_method.as_ref().and_then(|m| match mode {
+                    InstallGuideMode::Install => Some(m.command.clone()),
+                    InstallGuideMode::Update => {
+                        m.update_command.clone().or_else(|| Some(m.command.clone()))
+                    }
+                    InstallGuideMode::Uninstall => m.uninstall_command.clone(),
+                });
+                let is_installed = matches!(
+                    h.status,
+                    termivex_core::agent::HarnessInstallStatus::Installed
+                        | termivex_core::agent::HarnessInstallStatus::Conflict
+                );
+                let title_prefix = match mode {
+                    InstallGuideMode::Install => "Install Guide",
+                    InstallGuideMode::Update => "Update Guide",
+                    InstallGuideMode::Uninstall => "Uninstall Guide",
+                };
+
+                div()
+                    .w(px(680.))
+                    .max_h(px(780.))
+                    .rounded_xl()
+                    .bg(theme::c(SURFACE))
+                    .border_1()
+                    .border_color(theme::c(LINE))
+                    .shadow_lg()
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    // Header
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .px_6()
+                            .py_4()
+                            .border_b_1()
+                            .border_color(theme::c(LINE))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .text_base()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme::c(FG))
+                                            .child(format!("{title_prefix} · {}", h.spec.name)),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme::c(MUTED))
+                                            .truncate()
+                                            .child(format!(
+                                                "OS: {} · Verified {} · Source: {}",
+                                                self.agent_hub_report.os,
+                                                h.spec.verified_at,
+                                                h.spec.docs
+                                            )),
+                                    ),
+                            )
+                            .child(
+                                Button::new("ag-guide-x")
+                                    .ghost()
+                                    .hd_icon()
+                                    .icon(Icon::new(IconName::X))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.modal = None;
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    // Scrollable Body
+                    .child(
+                        div()
+                            .id("ag-guide-scroll")
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .on_scroll(|_, _, cx| cx.stop_propagation())
+                            .px_6()
+                            .py_4()
+                            .flex()
+                            .flex_col()
+                            .gap_4()
+                            // Mode switcher (Install / Update / Uninstall)
+                            .when(is_installed, |d| {
+                                d.child(
+                                    div()
+                                        .p_1()
+                                        .rounded_lg()
+                                        .bg(theme::c(CHROME))
+                                        .border_1()
+                                        .border_color(theme::c(LINE))
+                                        .flex()
+                                        .flex_row()
+                                        .gap_1()
+                                        .children(
+                                            [
+                                                (InstallGuideMode::Install, "Install"),
+                                                (InstallGuideMode::Update, "Update"),
+                                                (InstallGuideMode::Uninstall, "Uninstall"),
+                                            ]
+                                            .into_iter()
+                                            .map(|(m_val, lbl)| {
+                                                let active = mode == m_val;
+                                                div().flex_1().child(
+                                                    Button::new(SharedString::from(format!(
+                                                        "guide-mode-{lbl}"
+                                                    )))
+                                                    .with_variant(if active {
+                                                        ButtonVariant::Primary
+                                                    } else {
+                                                        ButtonVariant::Ghost
+                                                    })
+                                                    .hd_compact()
+                                                    .w_full()
+                                                    .label(lbl)
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        if let Some(
+                                                            ActiveModal::AgentInstallGuide(
+                                                                ref mut gm,
+                                                            ),
+                                                        ) = this.modal
+                                                        {
+                                                            gm.mode = m_val;
+                                                            gm.script_preview = None;
+                                                            gm.script_error = None;
+                                                        }
+                                                        cx.notify();
+                                                    })),
+                                                )
+                                            }),
+                                        ),
+                                )
+                            })
+                            // Step 1: Prerequisites checklist
+                            .when(!h.prerequisites.is_empty(), |d| {
+                                d.child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1p5()
+                                        .child(field_label("1. Prerequisites"))
+                                        .children(h.prerequisites.iter().map(|pr| {
+                                            let col = if pr.satisfied {
+                                                OK_SOFT
+                                            } else if pr.optional {
+                                                MUTED
+                                            } else {
+                                                WARN_SOFT
+                                            };
+                                            let detail = match &pr.found_version {
+                                                Some(v) => format!("found v{v}"),
+                                                None if pr.satisfied => "installed".into(),
+                                                None => format!("missing · {}", pr.install_url),
+                                            };
+                                            div()
+                                                .px_3()
+                                                .py_2()
+                                                .rounded_lg()
+                                                .bg(theme::c(CHROME))
+                                                .border_1()
+                                                .border_color(theme::c(LINE))
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap_2()
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .flex_row()
+                                                        .items_center()
+                                                        .gap_2()
+                                                        .child(theme::icon(
+                                                            if pr.satisfied {
+                                                                IconName::Check
+                                                            } else {
+                                                                IconName::TriangleAlert
+                                                            },
+                                                            13.0,
+                                                            col,
+                                                        ))
+                                                        .child(
+                                                            div()
+                                                                .text_xs()
+                                                                .font_weight(FontWeight::MEDIUM)
+                                                                .text_color(theme::c(FG))
+                                                                .child(pr.label.clone()),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_family(theme::mono_font())
+                                                        .text_color(theme::c(col))
+                                                        .child(detail),
+                                                )
+                                        })),
+                                )
+                            })
+                            // Step 2: Method picker (OS-filtered)
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1p5()
+                                    .child(field_label("2. Method for Your Machine"))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .flex_wrap()
+                                            .gap_1p5()
+                                            .children(h.supported_methods.iter().map(|m| {
+                                                let active = current_method
+                                                    .as_ref()
+                                                    .is_some_and(|cm| cm.id == m.id);
+                                                let mid = m.id.clone();
+                                                Button::new(SharedString::from(format!(
+                                                    "guide-meth-{}",
+                                                    m.id
+                                                )))
+                                                .with_variant(if active {
+                                                    ButtonVariant::Primary
+                                                } else {
+                                                    ButtonVariant::Secondary
+                                                })
+                                                .when(!active, |b| {
+                                                    b.border_1()
+                                                        .border_color(theme::c(theme::LINE_STRONG))
+                                                })
+                                                .hd_compact()
+                                                .label(m.label.clone())
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    if let Some(ActiveModal::AgentInstallGuide(
+                                                        ref mut gm,
+                                                    )) = this.modal
+                                                    {
+                                                        gm.selected_method_id = mid.clone();
+                                                        gm.script_preview = None;
+                                                        gm.script_error = None;
+                                                    }
+                                                    cx.notify();
+                                                }))
+                                            })),
+                                    )
+                                    .when(!h.missing_dep_methods.is_empty(), |d| {
+                                        d.child(
+                                            div()
+                                                .w_full()
+                                                .min_w_0()
+                                                .whitespace_normal()
+                                                .text_xs()
+                                                .text_color(theme::c(MUTED))
+                                                .child(format!(
+                                                    "Other methods unavailable (missing tools): {}",
+                                                    h.missing_dep_methods
+                                                        .iter()
+                                                        .map(|(m, miss)| format!(
+                                                            "{} (install {} first)",
+                                                            m.label,
+                                                            miss.join(", ")
+                                                        ))
+                                                        .collect::<Vec<_>>()
+                                                        .join(" · ")
+                                                )),
+                                        )
+                                    }),
+                            )
+                            // Step 3: Exact command + View Script + Safety notes
+                            .when_some(current_method.clone(), |d, m| {
+                                let cmd_str = active_cmd.clone().unwrap_or_else(|| {
+                                    "No uninstall command listed for this method.".into()
+                                });
+                                let has_cmd = active_cmd.is_some();
+                                let cmd_copy = cmd_str.clone();
+                                let cmd_term = cmd_str.clone();
+                                let term_title = format!("{title_prefix}: {}", h.spec.name);
+                                let req_admin = m.requires_admin;
+                                let script_url = m.script_url.clone();
+
+                                d.child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_2()
+                                        .child(field_label(
+                                            "3. Exact Command (Review before pressing Enter)",
+                                        ))
+                                        .when(req_admin, |d| {
+                                            d.child(
+                                                div()
+                                                    .w_full()
+                                                    .min_w_0()
+                                                    .px_3()
+                                                    .py_2()
+                                                    .rounded_lg()
+                                                    .bg(theme::hsla(WARN).opacity(0.16))
+                                                    .border_1()
+                                                    .border_color(theme::c(WARN))
+                                                    .whitespace_normal()
+                                                    .text_xs()
+                                                    .text_color(theme::c(WARN_SOFT))
+                                                    .child("Requires administrator rights. Termivex never adds `sudo` automatically."),
+                                            )
+                                        })
+                                        .when(m.pipes_remote_script && mode != InstallGuideMode::Uninstall, |d| {
+                                            d.child(
+                                                div()
+                                                    .w_full()
+                                                    .min_w_0()
+                                                    .px_3()
+                                                    .py_2()
+                                                    .rounded_lg()
+                                                    .bg(theme::hsla(WARN).opacity(0.14))
+                                                    .border_1()
+                                                    .border_color(theme::c(WARN))
+                                                    .flex()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .gap_2()
+                                                    .child(
+                                                        div()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .whitespace_normal()
+                                                            .text_xs()
+                                                            .text_color(theme::c(WARN_SOFT))
+                                                            .child("This method pipes a remote installer script into your shell. Inspect the script first or pick a package manager method above."),
+                                                    )
+                                                    .when_some(script_url.clone(), |d, u| {
+                                                        d.child(
+                                                            Button::new("guide-view-script")
+                                                                .hd_surface()
+                                                                .hd_compact()
+                                                                .label(if g.script_loading {
+                                                                    "Fetching…"
+                                                                } else {
+                                                                    "View Script"
+                                                                })
+                                                                .disabled(g.script_loading)
+                                                                .on_click(cx.listener(
+                                                                    move |this, _, _, cx| {
+                                                                        this.fetch_guide_script_preview(
+                                                                            u.clone(),
+                                                                            cx,
+                                                                        );
+                                                                    },
+                                                                )),
+                                                        )
+                                                    }),
+                                            )
+                                        })
+                                        .child(
+                                            div()
+                                                .w_full()
+                                                .min_w_0()
+                                                .whitespace_normal()
+                                                .p_3()
+                                                .rounded_lg()
+                                                .bg(theme::c(CANVAS))
+                                                .border_1()
+                                                .border_color(theme::c(LINE))
+                                                .font_family(theme::mono_font())
+                                                .text_xs()
+                                                .text_color(theme::c(FG))
+                                                .child(cmd_str),
+                                        )
+                                        .when_some(g.script_error.clone(), |d, err| {
+                                            d.child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(theme::c(DANGER_SOFT))
+                                                    .child(err),
+                                            )
+                                        })
+                                        .when_some(g.script_preview.clone(), |d, body| {
+                                            d.child(
+                                                div()
+                                                    .id("guide-script-preview")
+                                                    .w_full()
+                                                    .min_w_0()
+                                                    .max_h(px(180.))
+                                                    .overflow_y_scroll()
+                                                    .on_scroll(|_, _, cx| cx.stop_propagation())
+                                                    .p_2p5()
+                                                    .rounded_lg()
+                                                    .bg(theme::c(CHROME))
+                                                    .border_1()
+                                                    .border_color(theme::c(LINE))
+                                                    .whitespace_normal()
+                                                    .font_family(theme::mono_font())
+                                                    .text_xs()
+                                                    .text_color(theme::c(SOFT))
+                                                    .child(body),
+                                            )
+                                        })
+                                        .when_some(m.post_install.clone(), |d, note| {
+                                            d.child(
+                                                div()
+                                                    .w_full()
+                                                    .min_w_0()
+                                                    .whitespace_normal()
+                                                    .text_xs()
+                                                    .text_color(theme::c(MUTED))
+                                                    .child(note),
+                                            )
+                                        })
+                                        .when(has_cmd, |d| {
+                                            d.child(
+                                                div()
+                                                    .flex()
+                                                    .flex_row()
+                                                    .flex_wrap()
+                                                    .items_center()
+                                                    .gap_2()
+                                                    .child(
+                                                        Button::new("guide-copy-cmd")
+                                                            .hd_surface()
+                                                            .hd()
+                                                            .icon(Icon::new(IconName::Copy))
+                                                            .label("Copy Command")
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    let txt = cmd_copy.clone();
+                                                                    std::thread::spawn(move || {
+                                                                        let _ =
+                                                                            write_clipboard_text(
+                                                                                txt,
+                                                                            );
+                                                                    });
+                                                                    this.banner_info = Some(
+                                                                        "Command copied to clipboard."
+                                                                            .into(),
+                                                                    );
+                                                                    cx.notify();
+                                                                },
+                                                            )),
+                                                    )
+                                                    .child(
+                                                        Button::new("guide-open-term")
+                                                            .primary()
+                                                            .hd()
+                                                            .icon(Icon::new(IconName::Terminal))
+                                                            .label("Open in Terminal (No Auto-Enter)")
+                                                            .on_click(cx.listener(
+                                                                move |this, _, window, cx| {
+                                                                    this.modal = None;
+                                                                    this.open_guided_install_terminal(
+                                                                        term_title.clone(),
+                                                                        cmd_term.clone(),
+                                                                        window,
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            )),
+                                                    ),
+                                            )
+                                        }),
+                                )
+                            })
+                            // Step 4: Login & Troubleshooting
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1p5()
+                                    .child(field_label("4. Next Step: Login"))
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .min_w_0()
+                                            .whitespace_normal()
+                                            .px_3()
+                                            .py_2p5()
+                                            .rounded_lg()
+                                            .bg(theme::c(CHROME))
+                                            .border_1()
+                                            .border_color(theme::c(LINE))
+                                            .text_xs()
+                                            .text_color(theme::c(SOFT))
+                                            .child(h.spec.login_steps.clone()),
+                                    ),
+                            )
+                            .when(!h.spec.troubleshooting.is_empty(), |d| {
+                                d.child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1p5()
+                                        .child(field_label("Troubleshooting"))
+                                        .children(h.spec.troubleshooting.iter().map(|ts| {
+                                            div()
+                                                .w_full()
+                                                .min_w_0()
+                                                .px_3()
+                                                .py_2()
+                                                .rounded_lg()
+                                                .bg(theme::c(CHROME))
+                                                .border_1()
+                                                .border_color(theme::c(LINE))
+                                                .flex()
+                                                .flex_col()
+                                                .gap_0p5()
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(theme::c(WARN_SOFT))
+                                                        .child(ts.symptom.clone()),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .w_full()
+                                                        .min_w_0()
+                                                        .whitespace_normal()
+                                                        .text_xs()
+                                                        .text_color(theme::c(MUTED))
+                                                        .child(ts.fix.clone()),
+                                                )
+                                        })),
+                                )
+                            }),
+                    )
+                    // Footer
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .justify_end()
+                            .gap_2()
+                            .px_6()
+                            .py_3p5()
+                            .border_t_1()
+                            .border_color(theme::c(LINE))
+                            .bg(theme::c(CHROME))
+                            .child(
+                                Button::new("ag-guide-close")
+                                    .hd_outline()
+                                    .hd()
+                                    .label("Close")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.modal = None;
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .into_any_element()
+            }
+
+            ActiveModal::CustomAgentForm(ca) => {
+                let name_e = ca.name.clone();
+                let bin_e = ca.binary_path.clone();
+                let ctx_e = ca.context_file.clone();
+                let adapter = ca.adapter.clone();
+                div()
+                    .w(px(500.))
+                    .rounded_xl()
+                    .bg(theme::c(SURFACE))
+                    .border_1()
+                    .border_color(theme::c(LINE))
+                    .shadow_lg()
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .px_6()
+                            .py_4()
+                            .border_b_1()
+                            .border_color(theme::c(LINE))
+                            .child(
+                                div()
+                                    .text_base()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme::c(FG))
+                                    .child("Register Custom CLI Agent"),
+                            )
+                            .child(
+                                Button::new("ca-x")
+                                    .ghost()
+                                    .hd_icon()
+                                    .icon(Icon::new(IconName::X))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.modal = None;
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .px_6()
+                            .py_5()
+                            .flex()
+                            .flex_col()
+                            .gap_4()
+                            .child(field_group("Agent Name", theme::clean_input(&ca.name)))
+                            .child(field_group(
+                                "Binary Path or Command",
+                                theme::clean_input(&ca.binary_path),
+                            ))
+                            .child(field_group(
+                                "Broker Adapter",
+                                div()
+                                    .p_1()
+                                    .rounded_lg()
+                                    .bg(theme::c(CHROME))
+                                    .border_1()
+                                    .border_color(theme::c(LINE))
+                                    .flex()
+                                    .flex_row()
+                                    .gap_1()
+                                    .child(
+                                        div().flex_1().child(
+                                            Button::new("ca-ad-cli")
+                                                .with_variant(if adapter == "cli" {
+                                                    ButtonVariant::Primary
+                                                } else {
+                                                    ButtonVariant::Ghost
+                                                })
+                                                .hd_compact()
+                                                .w_full()
+                                                .label("CLI (tvx)")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    if let Some(ActiveModal::CustomAgentForm(
+                                                        ref mut m,
+                                                    )) = this.modal
+                                                    {
+                                                        m.adapter = "cli".into();
+                                                    }
+                                                    cx.notify();
+                                                })),
+                                        ),
+                                    )
+                                    .child(
+                                        div().flex_1().child(
+                                            Button::new("ca-ad-mcp")
+                                                .with_variant(if adapter == "mcp" {
+                                                    ButtonVariant::Primary
+                                                } else {
+                                                    ButtonVariant::Ghost
+                                                })
+                                                .hd_compact()
+                                                .w_full()
+                                                .label("MCP (tvx mcp)")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    if let Some(ActiveModal::CustomAgentForm(
+                                                        ref mut m,
+                                                    )) = this.modal
+                                                    {
+                                                        m.adapter = "mcp".into();
+                                                    }
+                                                    cx.notify();
+                                                })),
+                                        ),
+                                    ),
+                            ))
+                            .child(field_group(
+                                "Context File Name",
+                                theme::clean_input(&ca.context_file),
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .justify_end()
+                            .gap_2()
+                            .px_6()
+                            .py_3p5()
+                            .border_t_1()
+                            .border_color(theme::c(LINE))
+                            .bg(theme::c(CHROME))
+                            .child(
+                                Button::new("ca-cancel")
+                                    .hd_outline()
+                                    .hd()
+                                    .label("Cancel")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.modal = None;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("ca-save")
+                                    .primary()
+                                    .hd()
+                                    .label("Save Custom Agent")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let ad = match &this.modal {
+                                            Some(ActiveModal::CustomAgentForm(m)) => {
+                                                m.adapter.clone()
+                                            }
+                                            _ => "cli".into(),
+                                        };
+                                        let res =
+                                            this.core.db.save_custom_agent(CustomAgentInput {
+                                                name: name_e.read(cx).value().to_string(),
+                                                binary_path: bin_e.read(cx).value().to_string(),
+                                                adapter: ad,
+                                                context_file: ctx_e.read(cx).value().to_string(),
+                                            });
+                                        match res {
+                                            Ok(_) => {
+                                                this.modal = None;
+                                                this.refresh_agent_broker_state(cx);
+                                            }
+                                            Err(e) => {
+                                                this.banner_error = Some(e.to_string());
+                                                cx.notify();
+                                            }
+                                        }
+                                    })),
                             ),
                     )
                     .into_any_element()
