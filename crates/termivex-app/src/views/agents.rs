@@ -625,7 +625,7 @@ impl TermivexApp {
                     .flex()
                     .flex_col()
                     .gap_2()
-                    // Title row + Vector Brand Logo + Status pill
+                    // Title row + Official Brand Logo + Status pill (full title without truncation)
                     .child(
                         div()
                             .flex()
@@ -635,53 +635,22 @@ impl TermivexApp {
                             .gap_2()
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w_0()
                                     .flex()
                                     .flex_row()
                                     .items_center()
                                     .gap_2p5()
-                                    .min_w_0()
                                     .child(theme::harness_logo_badge(&h.spec.id, 34.0))
                                     .child(
                                         div()
-                                            .flex()
-                                            .flex_row()
-                                            .items_center()
-                                            .gap_1p5()
+                                            .flex_1()
                                             .min_w_0()
-                                            .child(
-                                                div()
-                                                    .text_sm()
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(theme::c(FG))
-                                                    .truncate()
-                                                    .child(h.spec.name.clone()),
-                                            )
-                                            .when(h.spec.open_source, |d| {
-                                                d.child(
-                                                    div()
-                                                        .px_1p5()
-                                                        .py_0p5()
-                                                        .rounded_sm()
-                                                        .bg(theme::hsla(OK).opacity(0.14))
-                                                        .text_xs()
-                                                        .text_color(theme::c(OK_SOFT))
-                                                        .flex_shrink_0()
-                                                        .child(h.spec.license.clone()),
-                                                )
-                                            })
-                                            .when(!h.spec.open_source, |d| {
-                                                d.child(
-                                                    div()
-                                                        .px_1p5()
-                                                        .py_0p5()
-                                                        .rounded_sm()
-                                                        .bg(theme::c(CHROME))
-                                                        .text_xs()
-                                                        .text_color(theme::c(MUTED))
-                                                        .flex_shrink_0()
-                                                        .child(h.spec.license.clone()),
-                                                )
-                                            }),
+                                            .text_sm()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme::c(FG))
+                                            .truncate()
+                                            .child(h.spec.name.clone()),
                                     ),
                             )
                             .child(
@@ -698,7 +667,7 @@ impl TermivexApp {
                                     .child(status_label),
                             ),
                     )
-                    // Account + Integration metadata
+                    // Account + License & Integration metadata
                     .child(
                         div()
                             .w_full()
@@ -718,10 +687,26 @@ impl TermivexApp {
                             .text_xs()
                             .font_family(theme::mono_font())
                             .text_color(theme::c(MUTED))
-                            .child(format!(
-                                "adapter: {}",
-                                h.spec.adapter_preference.to_uppercase()
-                            ))
+                            .child(
+                                div()
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded_sm()
+                                    .bg(if h.spec.open_source {
+                                        theme::hsla(OK).opacity(0.14)
+                                    } else {
+                                        theme::hsla(CHROME)
+                                    })
+                                    .text_xs()
+                                    .text_color(theme::c(if h.spec.open_source {
+                                        OK_SOFT
+                                    } else {
+                                        MUTED
+                                    }))
+                                    .flex_shrink_0()
+                                    .child(h.spec.license.clone()),
+                            )
+                            .child(format!("· {}", h.spec.adapter_preference.to_uppercase()))
                             .when_some(h.detected_method.clone(), |d, dm| {
                                 d.child(format!("· via {dm}"))
                             })

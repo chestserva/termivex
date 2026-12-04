@@ -7,7 +7,7 @@ use gpui_kit::component::theme::{Theme, ThemeMode};
 use gpui_kit::component::{Icon, Sizable as _};
 use gpui_kit::{
     AnyElement, App, Entity, FontWeight, Hsla, IntoElement, ParentElement, Rgba, SharedString,
-    Styled, Window, div, px, rgb, svg,
+    Styled, Window, div, img, px, rgb,
 };
 use std::sync::OnceLock;
 
@@ -244,55 +244,52 @@ pub fn clean_textarea(state: &Entity<TextareaState>, height_px: f32) -> impl Int
 pub fn harness_brand_color(harness_id: &str) -> u32 {
     match harness_id {
         "claude-code" => 0xd97757,     // Warm Anthropic terracotta
-        "codex" => 0x10a37f,           // OpenAI emerald
-        "opencode" => 0xe4e4e7,        // OpenCode crisp silver
-        "pi" => 0xa78bfa,              // Pi violet
-        "omp" => 0xf59e0b,             // Oh My Pi amber gold
-        "antigravity-cli" => 0x60a5fa, // Google Antigravity sky blue
+        "codex" => 0xe4e4e7,           // OpenAI crisp monochrome
+        "opencode" => 0xf1ecec,        // OpenCode crisp ivory
+        "pi" => 0xf4f4f5,              // Pi crisp monochrome
+        "omp" => 0x9b4dff,             // Oh My Pi violet-cyan gradient
+        "antigravity-cli" => 0x4285f4, // Google Antigravity blue
         _ => ACCENT_SOFT,
     }
 }
 
-/// Asset path for a harness SVG logo served by `TermivexAssets`.
+/// Asset path for an official full-color harness brand PNG served by `TermivexAssets`.
 pub fn harness_logo_path(harness_id: &str) -> Option<&'static str> {
     match harness_id {
-        "claude-code" => Some("agents/claude-code.svg"),
-        "codex" => Some("agents/codex.svg"),
-        "opencode" => Some("agents/opencode.svg"),
-        "pi" => Some("agents/pi.svg"),
-        "omp" => Some("agents/omp.svg"),
-        "antigravity-cli" => Some("agents/antigravity-cli.svg"),
+        "claude-code" => Some("agents/claude-code.png"),
+        "codex" => Some("agents/codex.png"),
+        "opencode" => Some("agents/opencode.png"),
+        "pi" => Some("agents/pi.png"),
+        "omp" => Some("agents/omp.png"),
+        "antigravity-cli" => Some("agents/antigravity-cli.png"),
         _ => None,
     }
 }
 
-/// Crisp vector brand icon for an AI harness (falls back to Lucide Bot for custom CLI agents).
+/// Official full-color brand icon for an AI harness (falls back to Lucide Bot for custom CLI agents).
 pub fn harness_logo(harness_id: &str, size_px: f32) -> AnyElement {
-    let color = harness_brand_color(harness_id);
     if let Some(asset_path) = harness_logo_path(harness_id) {
-        svg()
-            .path(asset_path)
-            .size(px(size_px))
-            .text_color(c(color))
+        img(asset_path)
+            .w(px(size_px))
+            .h(px(size_px))
             .flex_shrink_0()
             .into_any_element()
     } else {
-        icon(IconName::Bot, size_px, color).into_any_element()
+        icon(IconName::Bot, size_px, harness_brand_color(harness_id)).into_any_element()
     }
 }
 
-/// Rounded brand-tinted square icon badge for harness cards, switcher pills, and chat headers.
+/// Crisp dark rounded icon container showcasing the official harness brand icon with clean contrast.
 pub fn harness_logo_badge(harness_id: &str, box_px: f32) -> AnyElement {
-    let color = harness_brand_color(harness_id);
-    let icon_px = (box_px * 0.58).round();
+    let icon_px = (box_px * 0.60).round();
     div()
         .w(px(box_px))
         .h(px(box_px))
         .flex_shrink_0()
         .rounded_lg()
-        .bg(hsla(color).opacity(0.14))
+        .bg(c(CHROME))
         .border_1()
-        .border_color(hsla(color).opacity(0.32))
+        .border_color(c(LINE))
         .flex()
         .items_center()
         .justify_center()
