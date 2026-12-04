@@ -6,8 +6,8 @@
 pub mod install;
 
 pub use install::{
-    InstallCapability, InstallOutcome, cleanup_stale_update_files, detect_install_capability,
-    install_and_relaunch,
+    InstallCapability, InstallOutcome, can_one_click_install, cleanup_stale_update_files,
+    detect_install_capability, install_and_relaunch,
 };
 
 use futures::StreamExt;

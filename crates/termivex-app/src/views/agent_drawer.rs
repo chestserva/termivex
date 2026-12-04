@@ -285,7 +285,7 @@ impl TermivexApp {
         }
     }
 
-    fn resolve_active_drawer_harness_id(&self) -> String {
+    pub fn resolve_active_drawer_harness_id(&self) -> String {
         let available = self.available_agent_harnesses();
         if available
             .iter()
@@ -579,6 +579,185 @@ impl TermivexApp {
         } else {
             false
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // `@` File & Allowed Vault Host Mention Picker
+    // -----------------------------------------------------------------------
+
+    fn active_at_mention(&self, cx: &App) -> Option<(usize, String)> {
+        let val = self.agent_drawer.composer.read(cx).value();
+        if self.agent_drawer.mention_picker_dismissed_for.as_deref() == Some(val.as_str()) {
+            return None;
+        }
+        parse_active_at_mention(val.as_str())
+    }
+
+    pub fn is_mention_picker_open(&self, cx: &App) -> bool {
+        self.active_at_mention(cx).is_some()
+    }
+
+    pub fn dismiss_mention_picker_if_open(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.active_at_mention(cx).is_some() {
+            let val = self.agent_drawer.composer.read(cx).value().to_string();
+            self.agent_drawer.mention_picker_dismissed_for = Some(val);
+            cx.notify();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn ensure_mention_files_cached(&mut self) {
+        let cwd = self.active_local_cwd().map(PathBuf::from);
+        if cwd.is_none() || self.agent_drawer.mention_files_cache_cwd == cwd {
+            return;
+        }
+        if let Some(root) = cwd {
+            self.agent_drawer.mention_files_cache = scan_workspace_mention_files(&root, 400);
+            self.agent_drawer.mention_files_cache_cwd = Some(root);
+        }
+    }
+
+    fn filtered_at_mentions(&self, cx: &App) -> Vec<AtMentionCandidate> {
+        let Some((_, query)) = self.active_at_mention(cx) else {
+            return Vec::new();
+        };
+        let q_lc = query.to_ascii_lowercase();
+        let mut hits: Vec<(i64, AtMentionCandidate)> = Vec::new();
+
+        // 1. Allowed SSH Vault hosts
+        for h in &self.hosts {
+            if h.agent_access.eq_ignore_ascii_case("none") {
+                continue;
+            }
+            let score = if q_lc.is_empty() {
+                Some(500)
+            } else if h.label.to_ascii_lowercase().starts_with(&q_lc) {
+                Some(1000)
+            } else {
+                termivex_core::fuzzy::fuzzy_score(&q_lc, &h.label)
+                    .or_else(|| termivex_core::fuzzy::fuzzy_score(&q_lc, &h.address))
+            };
+            if let Some(s) = score {
+                hits.push((
+                    s + 50,
+                    AtMentionCandidate::Host {
+                        alias: h.label.clone(),
+                        subtitle: format!("{} · {}", h.address, h.agent_access),
+                    },
+                ));
+            }
+        }
+
+        // 2. Workspace files (from cached scan, or quick on-the-fly scan if uncached yet)
+        let cwd = self
+            .agent_drawer
+            .mention_files_cache_cwd
+            .clone()
+            .or_else(|| self.active_local_cwd().map(PathBuf::from));
+        let files_ref: Vec<PathBuf> = if !self.agent_drawer.mention_files_cache.is_empty() {
+            self.agent_drawer.mention_files_cache.clone()
+        } else if let Some(ref root) = cwd {
+            scan_workspace_mention_files(root, 200)
+        } else {
+            Vec::new()
+        };
+
+        for full in files_ref {
+            let rel = cwd
+                .as_ref()
+                .and_then(|r| full.strip_prefix(r).ok())
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_else(|| full.to_string_lossy().to_string());
+            let score = if q_lc.is_empty() {
+                Some(200)
+            } else if rel.to_ascii_lowercase().starts_with(&q_lc) {
+                Some(900)
+            } else {
+                termivex_core::fuzzy::fuzzy_score(&q_lc, &rel)
+            };
+            if let Some(s) = score {
+                hits.push((
+                    s,
+                    AtMentionCandidate::File {
+                        rel_path: rel,
+                        full_path: full,
+                    },
+                ));
+            }
+        }
+
+        hits.sort_by_key(|h| std::cmp::Reverse(h.0));
+        hits.into_iter().take(24).map(|(_, c)| c).collect()
+    }
+
+    pub fn move_mention_picker_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
+        self.ensure_mention_files_cached();
+        let items = self.filtered_at_mentions(cx);
+        if items.is_empty() {
+            self.agent_drawer.mention_picker_selected = 0;
+            return;
+        }
+        let len = items.len() as isize;
+        let cur = (self.agent_drawer.mention_picker_selected as isize).clamp(0, len - 1);
+        let next = (cur + delta).rem_euclid(len) as usize;
+        self.agent_drawer.mention_picker_selected = next;
+        self.agent_drawer.mention_picker_scroll.scroll_to_item(next);
+        cx.notify();
+    }
+
+    pub fn accept_mention_picker_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.ensure_mention_files_cached();
+        let items = self.filtered_at_mentions(cx);
+        if items.is_empty() {
+            return;
+        }
+        let idx = self
+            .agent_drawer
+            .mention_picker_selected
+            .min(items.len() - 1);
+        let picked = items[idx].clone();
+        self.pick_at_mention(picked, window, cx);
+    }
+
+    fn pick_at_mention(
+        &mut self,
+        picked: AtMentionCandidate,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((at_idx, _)) = self.active_at_mention(cx) else {
+            return;
+        };
+        let current = self.agent_drawer.composer.read(cx).value().to_string();
+        let prefix = &current[..at_idx.min(current.len())];
+
+        let replacement = match picked {
+            AtMentionCandidate::Host { alias, .. } => format!("{alias} "),
+            AtMentionCandidate::File {
+                rel_path,
+                full_path,
+            } => {
+                if !self
+                    .agent_drawer
+                    .attachments
+                    .iter()
+                    .any(|p| p == &full_path)
+                {
+                    self.agent_drawer.attachments.push(full_path);
+                }
+                format!("@{rel_path} ")
+            }
+        };
+
+        let next_val = format!("{prefix}{replacement}");
+        self.agent_drawer.mention_picker_dismissed_for = None;
+        self.agent_drawer.mention_picker_selected = 0;
+        self.agent_drawer.composer.update(cx, |ta, cx| {
+            ta.set_value(next_val, window, cx);
+        });
+        cx.notify();
     }
 
     pub fn move_slash_picker_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
@@ -2714,6 +2893,11 @@ impl TermivexApp {
         let _ = context_label;
 
         let slash_picker = self.render_slash_command_picker(harness_name, content_max_w, cx);
+        let mention_picker = if slash_picker.is_none() {
+            self.render_at_mention_picker(content_max_w, cx)
+        } else {
+            None
+        };
         let mcp_panel = self.render_mcp_servers_panel(content_max_w, cx);
 
         div()
@@ -2734,9 +2918,177 @@ impl TermivexApp {
                     .pt_1()
                     .children(mcp_panel)
                     .children(slash_picker)
+                    .children(mention_picker)
                     .child(composer_card)
                     .child(footer_strip),
             )
+    }
+
+    /// Orca-style `@` Mention Picker for Vault SSH hosts & workspace files.
+    fn render_at_mention_picker(
+        &self,
+        content_max_w: f32,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let (_, _q) = self.active_at_mention(cx)?;
+        let items = self.filtered_at_mentions(cx);
+        let selected_idx = if items.is_empty() {
+            0
+        } else {
+            self.agent_drawer
+                .mention_picker_selected
+                .min(items.len() - 1)
+        };
+
+        let rows: Vec<AnyElement> = items
+            .iter()
+            .enumerate()
+            .map(|(idx, item)| {
+                let is_sel = idx == selected_idx;
+                let item_click = item.clone();
+                let (ico, ico_col, title, sub) = match item {
+                    AtMentionCandidate::Host { alias, subtitle } => (
+                        IconName::Server,
+                        ACCENT_SOFT,
+                        alias.clone(),
+                        subtitle.clone(),
+                    ),
+                    AtMentionCandidate::File { rel_path, .. } => (
+                        IconName::File,
+                        MUTED,
+                        rel_path.clone(),
+                        "Attach file".into(),
+                    ),
+                };
+                div()
+                    .id(SharedString::from(format!("mention-item-{idx}")))
+                    .w_full()
+                    .px_2p5()
+                    .py_1p5()
+                    .rounded_lg()
+                    .bg(if is_sel {
+                        theme::c(RAISED)
+                    } else {
+                        theme::c(SURFACE)
+                    })
+                    .cursor_pointer()
+                    .hover(|h| h.bg(theme::c(RAISED)))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.pick_at_mention(item_click.clone(), window, cx);
+                    }))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .child(div().flex_shrink_0().child(theme::icon(ico, 13.0, ico_col)))
+                            .child(
+                                div()
+                                    .font_family(theme::mono_font())
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(if is_sel { theme::c(FG) } else { theme::c(SOFT) })
+                                    .truncate()
+                                    .child(title),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_xs()
+                            .text_color(theme::c(MUTED))
+                            .child(sub),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+
+        Some(
+            div()
+                .id("at-mention-picker")
+                .w_full()
+                .max_w(px(content_max_w))
+                .mx_auto()
+                .mb_1p5()
+                .rounded_xl()
+                .bg(theme::c(SURFACE))
+                .border_1()
+                .border_color(theme::c(LINE_STRONG))
+                .shadow_lg()
+                .flex()
+                .flex_col()
+                .overflow_hidden()
+                .child(
+                    div()
+                        .px_3()
+                        .py_2()
+                        .border_b_1()
+                        .border_color(theme::c(LINE))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme::c(MUTED))
+                                .child("MENTION FILE OR HOST"),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme::c(MUTED))
+                                .child(format!("{} · ↑↓ Tab Enter Esc", items.len())),
+                        ),
+                )
+                .child(
+                    div()
+                        .relative()
+                        .w_full()
+                        .max_h(px(240.))
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .id("mention-picker-scroll")
+                                .track_scroll(&self.agent_drawer.mention_picker_scroll)
+                                .w_full()
+                                .max_h(px(240.))
+                                .overflow_y_scroll()
+                                .p_1p5()
+                                .flex()
+                                .flex_col()
+                                .gap_0p5()
+                                .when(items.is_empty(), |d| {
+                                    d.child(
+                                        div()
+                                            .px_2p5()
+                                            .py_3()
+                                            .text_xs()
+                                            .text_color(theme::c(MUTED))
+                                            .child("No matching files or allowed Vault hosts."),
+                                    )
+                                })
+                                .children(rows),
+                        )
+                        .child(
+                            Scrollbar::vertical(&self.agent_drawer.mention_picker_scroll)
+                                .mode(ScrollbarMode::Scrolling),
+                        ),
+                )
+                .into_any_element(),
+        )
     }
 
     /// Orca-style `/mcp` Live MCP Servers Panel anchored right above the composer card.
@@ -4605,6 +4957,72 @@ fn render_context_ring(ctx_pct: u64, has_usage: bool) -> AnyElement {
     .w(px(18.))
     .h(px(18.))
     .into_any_element()
+}
+
+#[derive(Debug, Clone)]
+enum AtMentionCandidate {
+    Host {
+        alias: String,
+        subtitle: String,
+    },
+    File {
+        rel_path: String,
+        full_path: PathBuf,
+    },
+}
+
+/// Detect an active trailing `@query` token at the end of the composer input.
+fn parse_active_at_mention(input: &str) -> Option<(usize, String)> {
+    if input.is_empty() || input.ends_with(char::is_whitespace) {
+        return None;
+    }
+    let token_start = input
+        .rfind(char::is_whitespace)
+        .map(|i| i + input[i..].chars().next().map_or(1, char::len_utf8))
+        .unwrap_or(0);
+    let token = &input[token_start..];
+    let rest = token.strip_prefix('@')?;
+    Some((token_start, rest.to_string()))
+}
+
+fn scan_workspace_mention_files(root: &std::path::Path, max_files: usize) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut stack = vec![(root.to_path_buf(), 0usize)];
+    while let Some((dir, depth)) = stack.pop() {
+        if depth > 6 || out.len() >= max_files {
+            continue;
+        }
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut children: Vec<PathBuf> =
+            entries.filter_map(|e| e.ok().map(|de| de.path())).collect();
+        children.sort();
+        for p in children {
+            if out.len() >= max_files {
+                break;
+            }
+            let Ok(meta) = std::fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            let fname = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if meta.is_dir() {
+                if matches!(
+                    fname,
+                    ".git" | "target" | "node_modules" | ".venv" | "dist" | "build" | ".next"
+                ) {
+                    continue;
+                }
+                stack.push((p, depth + 1));
+            } else if meta.is_file() {
+                out.push(p);
+            }
+        }
+    }
+    out
 }
 
 fn format_compact_tokens(n: u64) -> String {

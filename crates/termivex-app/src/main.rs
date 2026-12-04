@@ -31,8 +31,9 @@ use std::time::{Duration, Instant};
 use terminal_view::TerminalView;
 use termivex_core::agent::chat::{AgentEffortLevel, AgentPermissionMode};
 use termivex_core::agent::{
-    AgentAccessLevel, AgentApprovalDecision, AgentApprovalPrompt, AgentSessionInfo,
-    ENV_AGENT_TOKEN, ENV_BROKER_ADDR, HubDetectionReport, start_broker_rpc_server,
+    AcpRegistryAgent, AgentAccessLevel, AgentApprovalDecision, AgentApprovalPrompt,
+    AgentSessionInfo, ENV_AGENT_TOKEN, ENV_BROKER_ADDR, HubDetectionReport,
+    start_broker_rpc_server,
 };
 use termivex_core::cli_ipc::{
     CLI_USAGE, CliCommand, IpcAction, SshUriTarget, parse_cli_args, register_ssh_url_handler,
@@ -109,6 +110,10 @@ pub struct TermivexApp {
     pub agents_sub_tab: AgentsSubTab,
     pub agent_hub_report: HubDetectionReport,
     pub agent_hub_scanning: bool,
+    pub acp_registry_agents: Vec<AcpRegistryAgent>,
+    pub acp_registry_loading: bool,
+    pub acp_registry_error: Option<String>,
+    pub acp_registry_search: Entity<InputState>,
     pub install_watch_tabs: HashSet<String>,
     pub agent_bulk_tag_input: Entity<InputState>,
     pub agent_bulk_level: AgentAccessLevel,
@@ -121,6 +126,7 @@ pub struct TermivexApp {
     pub banner_error: Option<String>,
     pub banner_info: Option<String>,
     _keystroke_sub: Subscription,
+    _window_active_sub: Subscription,
 }
 
 impl TermivexApp {
@@ -148,6 +154,8 @@ impl TermivexApp {
         });
         let agent_model_search =
             cx.new(|cx| InputState::new(window, cx).placeholder("Search models..."));
+        let acp_registry_search =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Search ACP Registry agents..."));
         let saved_default_harness = core
             .db
             .get_app_setting(SETTING_DEFAULT_AGENT_HARNESS)
@@ -221,6 +229,9 @@ impl TermivexApp {
                     if this.dismiss_slash_picker_if_open(cx) {
                         return true;
                     }
+                    if this.dismiss_mention_picker_if_open(cx) {
+                        return true;
+                    }
                     if this.agent_drawer.mcp_panel_open {
                         this.agent_drawer.mcp_panel_open = false;
                         cx.notify();
@@ -281,22 +292,41 @@ impl TermivexApp {
                         && st.agent_drawer.composer.focus_handle(cx).is_focused(window)
                 };
                 if drawer_composer_focused && !ctrl && !cmd && !ks.modifiers.alt {
-                    let picker_open = app.read(cx).is_slash_picker_open(cx);
-                    if picker_open && !shift && ks.key.eq_ignore_ascii_case("up") {
+                    let slash_open = app.read(cx).is_slash_picker_open(cx);
+                    let mention_open = !slash_open && app.read(cx).is_mention_picker_open(cx);
+                    if (slash_open || mention_open) && !shift && ks.key.eq_ignore_ascii_case("up") {
                         app.update(cx, |this, cx| {
-                            this.move_slash_picker_selection(-1, cx);
+                            if slash_open {
+                                this.move_slash_picker_selection(-1, cx);
+                            } else {
+                                this.move_mention_picker_selection(-1, cx);
+                            }
                         });
                         cx.stop_propagation();
                         return;
-                    } else if picker_open && !shift && ks.key.eq_ignore_ascii_case("down") {
+                    } else if (slash_open || mention_open)
+                        && !shift
+                        && ks.key.eq_ignore_ascii_case("down")
+                    {
                         app.update(cx, |this, cx| {
-                            this.move_slash_picker_selection(1, cx);
+                            if slash_open {
+                                this.move_slash_picker_selection(1, cx);
+                            } else {
+                                this.move_mention_picker_selection(1, cx);
+                            }
                         });
                         cx.stop_propagation();
                         return;
-                    } else if picker_open && !shift && ks.key.eq_ignore_ascii_case("tab") {
+                    } else if (slash_open || mention_open)
+                        && !shift
+                        && ks.key.eq_ignore_ascii_case("tab")
+                    {
                         app.update(cx, |this, cx| {
-                            this.complete_slash_picker_selection(window, cx);
+                            if slash_open {
+                                this.complete_slash_picker_selection(window, cx);
+                            } else {
+                                this.accept_mention_picker_selection(window, cx);
+                            }
                         });
                         cx.stop_propagation();
                         return;
@@ -304,6 +334,8 @@ impl TermivexApp {
                         app.update(cx, |this, cx| {
                             if this.is_slash_picker_open(cx) {
                                 this.accept_slash_picker_selection(window, cx);
+                            } else if this.is_mention_picker_open(cx) {
+                                this.accept_mention_picker_selection(window, cx);
                             } else {
                                 this.submit_agent_drawer_composer(window, cx);
                             }
@@ -469,6 +501,15 @@ impl TermivexApp {
             }
         });
 
+        let window_active_sub = cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active()
+                && (this.agent_drawer.open || this.agent_drawer.full_screen)
+            {
+                let hid = this.resolve_active_drawer_harness_id();
+                this.ensure_harness_commands_loaded(&hid, cx);
+            }
+        });
+
         let mut app = Self {
             core,
             rt,
@@ -514,6 +555,10 @@ impl TermivexApp {
             agents_sub_tab: AgentsSubTab::Hub,
             agent_hub_report: HubDetectionReport::default(),
             agent_hub_scanning: false,
+            acp_registry_agents: Vec::new(),
+            acp_registry_loading: false,
+            acp_registry_error: None,
+            acp_registry_search,
             install_watch_tabs: HashSet::new(),
             agent_bulk_tag_input,
             agent_bulk_level: AgentAccessLevel::ReadOnly,
@@ -537,6 +582,11 @@ impl TermivexApp {
                 slash_picker_dismissed_for: None,
                 slash_picker_selected: 0,
                 slash_picker_scroll: ScrollHandle::new(),
+                mention_picker_dismissed_for: None,
+                mention_picker_selected: 0,
+                mention_picker_scroll: ScrollHandle::new(),
+                mention_files_cache_cwd: None,
+                mention_files_cache: Vec::new(),
                 mcp_panel_open: false,
                 mcp_servers: Vec::new(),
                 mcp_loading: false,
@@ -560,6 +610,7 @@ impl TermivexApp {
             banner_error: None,
             banner_info: None,
             _keystroke_sub: keystroke_sub,
+            _window_active_sub: window_active_sub,
         };
 
         cleanup_stale_update_files();

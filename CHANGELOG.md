@@ -11,6 +11,12 @@ All notable changes to **Termivex** will be documented in this file.
   - Shared GPUI Slash Command Picker anchored above the chat composer (`COMMANDS` header + harness badge, `Termivex` / `Agent` / `Skills` sections, prefix + fuzzy filtering, `↑`/`↓`/`Tab`/`Enter`/`Esc` + mouse selection) with direct routing for Termivex host commands (`/hosts`, `/access`, `/audit`, `/kill`, `/new`, `/clear`, `/model`, `/effort`, `/plan`, `/stop`). Terminal-mode PTY tabs remain unaffected.
 - **Resizable Right Agent Sidebar**:
   - Added a draggable left-edge resize handle (`340px–960px`, persisted in SQLite `app_settings`) with dynamic chat & table content width scaling.
+- **Built-in `tvx mcp` Stdio Server, Hybrid Transports & ACP Registry**:
+  - Added `tvx mcp` pure-Rust MCP JSON-RPC 2.0 stdio server exposing all 8 Termivex Broker tools natively (`termivex_hosts`, `termivex_check`, `termivex_status`, `termivex_run`, `termivex_run_many`, `termivex_read`, `termivex_propose_edit`, `termivex_docker`), automatically injected per session for Claude Code (`--mcp-config`) and ACP sessions (`mcpServers`) without modifying global user configs.
+  - Upgraded chat turn execution to hybrid structured transports: Claude `stream-json`, Pi `--mode rpc`, and generic ACP JSON-RPC stdio (`omp`, `opencode`, `antigravity-cli`), plus official **ACP Registry** discovery (`cdn.agentclientprotocol.com`) in Agents Hub with SHA-256 verification.
+  - Added Orca-style **`/mcp`** live streaming server drawer, **`@` File & Vault Host Mention Picker**, circular GPU-rendered Context progress ring, and automatic skill re-scanning when the Termivex window regains focus.
+- **True 1-Click Arch Linux / Omarchy Polkit Updater & Auto-Relaunch**:
+  - Replaced manual `sudo pacman -U` copy-command fallback on Arch Linux / Omarchy and read-only Linux installs with native `pkexec` privilege elevation (`pkexec pacman -U --noconfirm <pkg>` / `pkexec install -m 0755`), triggering the desktop Polkit password dialog and automatically relaunching the updated Termivex binary cleanly detached.
 
 ## [0.3.2] - 2026-12-04
 

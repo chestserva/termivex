@@ -3145,10 +3145,7 @@ impl TermivexApp {
             }
 
             ActiveModal::UpdateDetails => {
-                let can_self_replace = matches!(
-                    termivex_updater::detect_install_capability(),
-                    termivex_updater::InstallCapability::SelfReplaceable
-                );
+                let can_self_replace = termivex_updater::can_one_click_install();
 
                 let (title, body, release_opt, progress_opt, downloaded_opt, show_retry) =
                     match &self.updater_state {

@@ -59,6 +59,18 @@ pub fn detect_install_capability() -> InstallCapability {
     InstallCapability::PackageManaged { manager_hint }
 }
 
+/// True when the 1-click "Update & Restart" flow can finish without manual steps:
+/// either the binary is user-writable, or (Linux) a system-managed install can be
+/// elevated through `pkexec`, which shows the desktop Polkit password dialog.
+pub fn can_one_click_install() -> bool {
+    match detect_install_capability() {
+        InstallCapability::SelfReplaceable => true,
+        InstallCapability::PackageManaged { .. } => {
+            cfg!(target_os = "linux") && find_executable_in_path("pkexec").is_some()
+        }
+    }
+}
+
 /// Best-effort cleanup of leftover `.old` / staging files from a previous self-update.
 /// Safe to invoke on every app startup.
 pub fn cleanup_stale_update_files() {
@@ -83,16 +95,11 @@ pub fn cleanup_stale_update_files() {
 
 /// Install a verified update archive over the currently running binary (or `.app` bundle)
 /// and spawn the new version detached.
+///
+/// On Arch Linux / Omarchy (`.pkg.tar.zst`) and read-only Linux paths (`/usr/bin/termivex`),
+/// invokes `pkexec` so the desktop Polkit dialog prompts for the password, installs the update,
+/// and automatically relaunches Termivex without needing manual copy-paste commands.
 pub fn install_and_relaunch(archive_path: &Path) -> Result<InstallOutcome, UpdaterError> {
-    let cap = detect_install_capability();
-    if let InstallCapability::PackageManaged { manager_hint } = cap {
-        let command_hint = build_manual_command_hint(archive_path, manager_hint.as_deref());
-        return Ok(InstallOutcome::ManualInstallRequired {
-            archive_path: archive_path.to_path_buf(),
-            command_hint,
-        });
-    }
-
     let exe = resolved_current_exe()?;
     let lower_name = archive_path
         .file_name()
@@ -100,8 +107,51 @@ pub fn install_and_relaunch(archive_path: &Path) -> Result<InstallOutcome, Updat
         .unwrap_or("")
         .to_lowercase();
 
-    // `.dmg` or `.pkg.tar.zst` cannot be atomically self-replaced without system tooling.
-    if lower_name.ends_with(".dmg") || lower_name.ends_with(".pkg.tar.zst") {
+    // Arch Linux / Omarchy `.pkg.tar.zst`: 1-click privileged install via `pkexec pacman -U --noconfirm` + auto-relaunch
+    if cfg!(target_os = "linux") && lower_name.ends_with(".pkg.tar.zst") {
+        if find_executable_in_path("pkexec").is_some()
+            && find_executable_in_path("pacman").is_some()
+        {
+            install_arch_pkg_via_pkexec(archive_path)?;
+            let relaunch_exe = if Path::new("/usr/bin/termivex").exists() {
+                PathBuf::from("/usr/bin/termivex")
+            } else {
+                exe.clone()
+            };
+            spawn_relaunch_binary(&relaunch_exe)?;
+            return Ok(InstallOutcome::ReplacedAndRelaunched {
+                executable: relaunch_exe,
+            });
+        }
+        let hint = build_manual_command_hint(archive_path, Some("pacman"));
+        return Ok(InstallOutcome::ManualInstallRequired {
+            archive_path: archive_path.to_path_buf(),
+            command_hint: hint,
+        });
+    }
+
+    let cap = detect_install_capability();
+    if let InstallCapability::PackageManaged { manager_hint } = cap {
+        // Read-only Linux binary path (e.g. `/usr/bin/termivex` or `/usr/local/bin/termivex`) with `.tar.gz`:
+        // elevate via `pkexec install -m 0755` so 1-click update still works with native password dialog.
+        if cfg!(target_os = "linux")
+            && (lower_name.ends_with(".tar.gz") || lower_name.ends_with(".tgz"))
+            && find_executable_in_path("pkexec").is_some()
+        {
+            install_linux_tarball_via_pkexec(archive_path, &exe)?;
+            spawn_relaunch_binary(&exe)?;
+            return Ok(InstallOutcome::ReplacedAndRelaunched { executable: exe });
+        }
+
+        let command_hint = build_manual_command_hint(archive_path, manager_hint.as_deref());
+        return Ok(InstallOutcome::ManualInstallRequired {
+            archive_path: archive_path.to_path_buf(),
+            command_hint,
+        });
+    }
+
+    // `.dmg` cannot be atomically self-replaced without mounting.
+    if lower_name.ends_with(".dmg") {
         let hint = build_manual_command_hint(archive_path, None);
         return Ok(InstallOutcome::ManualInstallRequired {
             archive_path: archive_path.to_path_buf(),
@@ -134,6 +184,98 @@ pub fn install_and_relaunch(archive_path: &Path) -> Result<InstallOutcome, Updat
     replace_binary_from_archive(archive_path, &exe)?;
     spawn_relaunch_binary(&exe)?;
     Ok(InstallOutcome::ReplacedAndRelaunched { executable: exe })
+}
+
+/// Build the exact `pkexec pacman -U --noconfirm <archive>` argv for Arch Linux / Omarchy 1-click updates.
+pub fn build_arch_pkexec_args(archive_path: &Path) -> Vec<String> {
+    vec![
+        "pacman".to_string(),
+        "-U".to_string(),
+        "--noconfirm".to_string(),
+        archive_path.to_string_lossy().to_string(),
+    ]
+}
+
+fn find_executable_in_path(name: &str) -> Option<PathBuf> {
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let cand = dir.join(name);
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    let fallback = PathBuf::from("/usr/bin").join(name);
+    if fallback.is_file() {
+        Some(fallback)
+    } else {
+        None
+    }
+}
+
+fn install_arch_pkg_via_pkexec(archive_path: &Path) -> Result<(), UpdaterError> {
+    let pkexec = find_executable_in_path("pkexec")
+        .ok_or_else(|| UpdaterError::Install("pkexec not found on system".into()))?;
+    let args = build_arch_pkexec_args(archive_path);
+    let output = Command::new(&pkexec)
+        .args(&args)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| UpdaterError::Install(format!("Failed to launch pkexec: {e}")))?;
+
+    if output.status.success() {
+        return Ok(());
+    }
+    let code = output.status.code().unwrap_or(-1);
+    if code == 126 || code == 127 {
+        return Err(UpdaterError::Install(
+            "Authentication cancelled in system password dialog.".into(),
+        ));
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let detail = if !stderr.is_empty() { stderr } else { stdout };
+    Err(UpdaterError::Install(format!(
+        "pacman update failed (exit {code}): {detail}"
+    )))
+}
+
+fn install_linux_tarball_via_pkexec(
+    archive_path: &Path,
+    target_exe: &Path,
+) -> Result<(), UpdaterError> {
+    let pkexec = find_executable_in_path("pkexec")
+        .ok_or_else(|| UpdaterError::Install("pkexec not found on system".into()))?;
+    let staged = std::env::temp_dir().join(format!("termivex-update-{}.bin", std::process::id()));
+    let _ = fs::remove_file(&staged);
+    extract_binary_from_tar_gz(archive_path, &staged)?;
+    set_executable_permissions(&staged)?;
+
+    let output = Command::new(&pkexec)
+        .args(["install", "-m", "0755"])
+        .arg(&staged)
+        .arg(target_exe)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| {
+            let _ = fs::remove_file(&staged);
+            UpdaterError::Install(format!("Failed to launch pkexec: {e}"))
+        })?;
+    let _ = fs::remove_file(&staged);
+
+    if output.status.success() {
+        return Ok(());
+    }
+    let code = output.status.code().unwrap_or(-1);
+    if code == 126 || code == 127 {
+        return Err(UpdaterError::Install(
+            "Authentication cancelled in system password dialog.".into(),
+        ));
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    Err(UpdaterError::Install(format!(
+        "Privileged install failed (exit {code}): {stderr}"
+    )))
 }
 
 /// Extract the `termivex` binary from `archive_path` (`.tar.gz` or `.zip`) and atomically
@@ -348,13 +490,32 @@ fn atomic_swap_binary(staged_bin: &Path, target_exe: &Path) -> Result<(), Update
 }
 
 fn spawn_relaunch_binary(executable: &Path) -> Result<(), UpdaterError> {
-    let mut cmd = Command::new(executable);
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    cmd.spawn()
-        .map_err(|e| UpdaterError::Install(format!("Failed to relaunch Termivex: {e}")))?;
-    Ok(())
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // Detach into its own process group and wait 350ms so the old Termivex instance
+        // cleanly exits & releases its single-instance IPC socket before the new version opens.
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "sleep 0.35; exec \"$1\"", "_"])
+            .arg(executable)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0);
+        cmd.spawn()
+            .map_err(|e| UpdaterError::Install(format!("Failed to relaunch Termivex: {e}")))?;
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        let mut cmd = Command::new(executable);
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        cmd.spawn()
+            .map_err(|e| UpdaterError::Install(format!("Failed to relaunch Termivex: {e}")))?;
+        Ok(())
+    }
 }
 
 /// Launch the NSIS installer silently to update the current install directory and relaunch Termivex.
@@ -491,6 +652,20 @@ mod tests {
         assert_eq!(
             enclosing_macos_app_bundle(Path::new("/usr/local/bin/termivex")),
             None
+        );
+    }
+
+    #[test]
+    fn builds_arch_pkexec_pacman_update_args() {
+        let args = build_arch_pkexec_args(Path::new("/tmp/termivex-0.4.0-1-x86_64.pkg.tar.zst"));
+        assert_eq!(
+            args,
+            vec![
+                "pacman",
+                "-U",
+                "--noconfirm",
+                "/tmp/termivex-0.4.0-1-x86_64.pkg.tar.zst"
+            ]
         );
     }
 

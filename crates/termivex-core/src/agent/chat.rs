@@ -837,52 +837,75 @@ pub fn build_turn_command(req: &AgentChatTurnRequest) -> AgentChatCommandSpec {
     }
 }
 
-/// Spawn a streaming headless chat turn on the Tokio runtime.
+/// Resolve the sibling `tvx` CLI binary next to the running `termivex` executable, if present.
+fn find_sibling_tvx_binary() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?;
+    let name = if cfg!(windows) { "tvx.exe" } else { "tvx" };
+    let cand = dir.join(name);
+    if cand.is_file() { Some(cand) } else { None }
+}
+
+/// Spawn a streaming headless chat turn on the Tokio runtime using Termivex's hybrid transport:
+/// - `claude-code`: `claude -p --output-format stream-json` + per-session `--mcp-config` (`tvx mcp`)
+/// - `pi`: `pi --mode rpc` (structured JSON-RPC with `abort` cancellation)
+/// - `omp` / `opencode` / `antigravity-cli`: generic ACP JSON-RPC stdio (`initialize` -> `session/new` -> `session/prompt` + `session/cancel` + Termivex MCP injection)
+/// - `codex` & custom CLIs: structured NDJSON CLI stream (`codex exec --json`, etc.)
 pub fn spawn_chat_turn(req: AgentChatTurnRequest) -> RunningChatTurn {
     let (ev_tx, ev_rx) = mpsc::unbounded_channel();
     let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
 
     tokio::spawn(async move {
-        let spec = build_turn_command(&req);
+        // 1. Generic ACP chat transport (`omp`, `opencode`, `antigravity-cli`)
+        if matches!(
+            req.harness_id.as_str(),
+            "omp" | "opencode" | "antigravity-cli"
+        ) {
+            run_acp_chat_turn(req, ev_tx, cancel_rx).await;
+            return;
+        }
+
+        // 2. Pi RPC chat transport (`pi --mode rpc`)
+        if req.harness_id == "pi" {
+            run_pi_rpc_chat_turn(req, ev_tx, cancel_rx).await;
+            return;
+        }
+
+        // 3. Claude Code (`stream-json` + per-session `--mcp-config` for `tvx mcp`) / Codex / Custom
+        let mut spec = build_turn_command(&req);
+        let mut temp_mcp_cfg: Option<PathBuf> = None;
+        if req.harness_id == "claude-code"
+            && let Some(tvx_bin) = find_sibling_tvx_binary()
+            && let Some(cfg_path) =
+                crate::agent::mcp_server::write_session_mcp_config_file(&tvx_bin, &req.extra_env)
+        {
+            let prompt_arg = spec.args.pop();
+            spec.args.push("--mcp-config".into());
+            spec.args.push(cfg_path.to_string_lossy().to_string());
+            if req.permission_mode != AgentPermissionMode::FullAccess {
+                spec.args.push("--allowedTools".into());
+                spec.args.push("mcp__termivex__*".into());
+            }
+            if let Some(p) = prompt_arg {
+                spec.args.push(p);
+            }
+            temp_mcp_cfg = Some(cfg_path);
+        }
+
         let mut cmd = tokio::process::Command::new(&spec.program);
         cmd.args(&spec.args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-
-        if let Some(cwd) = &req.cwd
-            && cwd.is_dir()
-        {
-            cmd.current_dir(cwd);
-        }
-
-        // Prepend the binary's parent dir AND Termivex's binary dir (for `tvx`) onto PATH
-        let mut path_entries: Vec<PathBuf> = Vec::new();
-        if let Ok(exe) = std::env::current_exe()
-            && let Some(dir) = exe.parent()
-        {
-            path_entries.push(dir.to_path_buf());
-        }
-        if let Some(bin_dir) = spec.program.parent()
-            && !bin_dir.as_os_str().is_empty()
-        {
-            path_entries.push(bin_dir.to_path_buf());
-        }
-        if let Some(existing_path) = std::env::var_os("PATH") {
-            path_entries.extend(std::env::split_paths(&existing_path));
-        }
-        if let Ok(joined) = std::env::join_paths(path_entries) {
-            cmd.env("PATH", joined);
-        }
-
-        for (k, v) in &req.extra_env {
-            cmd.env(k, v);
-        }
+        configure_structured_child_env(&mut cmd, &req);
 
         let mut child = match cmd.spawn() {
             Ok(c) => c,
             Err(e) => {
+                if let Some(p) = temp_mcp_cfg.take() {
+                    let _ = std::fs::remove_file(p);
+                }
                 let _ = ev_tx.send(AgentChatEvent::Error(format!(
                     "Failed to launch `{}`: {e}",
                     spec.program.display()
@@ -950,6 +973,9 @@ pub fn spawn_chat_turn(req: AgentChatTurnRequest) -> RunningChatTurn {
             }
         };
 
+        if let Some(p) = temp_mcp_cfg.take() {
+            let _ = std::fs::remove_file(p);
+        }
         if cancelled {
             let _ = ev_tx.send(AgentChatEvent::Error("Cancelled by user.".into()));
             let _ = ev_tx.send(AgentChatEvent::Done { exit_code: 130 });
@@ -960,6 +986,506 @@ pub fn spawn_chat_turn(req: AgentChatTurnRequest) -> RunningChatTurn {
         events: ev_rx,
         cancel_tx: Some(cancel_tx),
     }
+}
+
+fn configure_structured_child_env(cmd: &mut tokio::process::Command, req: &AgentChatTurnRequest) {
+    if let Some(cwd) = &req.cwd
+        && cwd.is_dir()
+    {
+        cmd.current_dir(cwd);
+    }
+    let mut path_entries: Vec<PathBuf> = Vec::new();
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        path_entries.push(dir.to_path_buf());
+    }
+    if let Some(bin_dir) = req.binary_path.parent()
+        && !bin_dir.as_os_str().is_empty()
+    {
+        path_entries.push(bin_dir.to_path_buf());
+    }
+    if let Some(existing_path) = std::env::var_os("PATH") {
+        path_entries.extend(std::env::split_paths(&existing_path));
+    }
+    if let Ok(joined) = std::env::join_paths(path_entries) {
+        cmd.env("PATH", joined);
+    }
+    for (k, v) in &req.extra_env {
+        cmd.env(k, v);
+    }
+}
+
+fn build_effective_structured_prompt(req: &AgentChatTurnRequest) -> String {
+    let mut prompt = req.prompt.clone();
+    if !req.attachments.is_empty() {
+        prompt.push_str("\n\nAttached files (inspect directly if relevant):\n");
+        for p in &req.attachments {
+            prompt.push_str(&format!("- {}\n", p.display()));
+        }
+    }
+    if req.resume_session_id.is_none()
+        && let Some(ctx) = req.system_context.as_deref()
+        && !ctx.trim().is_empty()
+    {
+        return format!(
+            "[Termivex Context]\n{}\n\n[User Request]\n{}",
+            ctx.trim(),
+            prompt
+        );
+    }
+    prompt
+}
+
+/// Parse a single ACP JSON-RPC notification (`session/update`) into `AgentChatEvent`s.
+pub fn parse_acp_session_update(val: &Value) -> Vec<AgentChatEvent> {
+    let mut out = Vec::new();
+    let Some(update) = val.pointer("/params/update") else {
+        return out;
+    };
+    let kind = update
+        .get("sessionUpdate")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    match kind {
+        "agent_message_chunk" => {
+            if let Some(txt) = update
+                .pointer("/content/text")
+                .or_else(|| update.get("text"))
+                .and_then(Value::as_str)
+                && !txt.is_empty()
+            {
+                out.push(AgentChatEvent::TextDelta(txt.to_string()));
+            }
+        }
+        "agent_thought_chunk" => {
+            if let Some(txt) = update
+                .pointer("/content/text")
+                .or_else(|| update.get("text"))
+                .and_then(Value::as_str)
+                && !txt.is_empty()
+            {
+                out.push(AgentChatEvent::ThinkingDelta(txt.to_string()));
+            }
+        }
+        "tool_call" => {
+            let id = update
+                .get("toolCallId")
+                .and_then(Value::as_str)
+                .unwrap_or("tool")
+                .to_string();
+            let name = update
+                .get("title")
+                .or_else(|| update.get("kind"))
+                .and_then(Value::as_str)
+                .unwrap_or("Tool")
+                .to_string();
+            let summary = summarize_tool_input(update.get("rawInput"));
+            out.push(AgentChatEvent::ToolStart { id, name, summary });
+        }
+        "tool_call_update" => {
+            let id = update
+                .get("toolCallId")
+                .and_then(Value::as_str)
+                .unwrap_or("tool")
+                .to_string();
+            let status = update.get("status").and_then(Value::as_str).unwrap_or("");
+            if matches!(status, "completed" | "failed" | "error") {
+                let preview = extract_content_preview(
+                    update.get("rawOutput").or_else(|| update.get("content")),
+                );
+                out.push(AgentChatEvent::ToolEnd {
+                    id,
+                    name: String::new(),
+                    output_preview: preview,
+                    is_error: status != "completed",
+                });
+            }
+        }
+        "usage_update" => {
+            let used = update.get("used").and_then(Value::as_u64).unwrap_or(0);
+            let size = update.get("size").and_then(Value::as_u64).unwrap_or(0);
+            if used > 0 || size > 0 {
+                out.push(AgentChatEvent::Usage {
+                    input_tokens: used,
+                    output_tokens: 0,
+                    context_window: size,
+                });
+            }
+        }
+        "available_commands_update" => {
+            if let Ok(raw) = serde_json::to_string(val) {
+                let mut src = crate::agent::commands::sources::AcpSource::new("acp");
+                use crate::agent::commands::sources::CommandCatalogSource as _;
+                if let Some(cmds) = src.observe_line(&raw) {
+                    out.push(AgentChatEvent::CommandsUpdate(cmds));
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+/// Generic ACP JSON-RPC stdio chat turn (`omp --mode acp`, `opencode acp`, `agy acp`, etc.).
+async fn run_acp_chat_turn(
+    req: AgentChatTurnRequest,
+    ev_tx: mpsc::UnboundedSender<AgentChatEvent>,
+    mut cancel_rx: oneshot::Receiver<()>,
+) {
+    use tokio::io::AsyncWriteExt as _;
+
+    let acp_args: Vec<&str> = match req.harness_id.as_str() {
+        "omp" => vec!["--mode", "acp"],
+        _ => vec!["acp"],
+    };
+
+    let mut cmd = tokio::process::Command::new(&req.binary_path);
+    cmd.args(&acp_args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    configure_structured_child_env(&mut cmd, &req);
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = ev_tx.send(AgentChatEvent::Error(format!(
+                "Failed to launch ACP harness `{}`: {e}",
+                req.binary_path.display()
+            )));
+            let _ = ev_tx.send(AgentChatEvent::Done { exit_code: -1 });
+            return;
+        }
+    };
+
+    let Some(mut stdin) = child.stdin.take() else {
+        let _ = ev_tx.send(AgentChatEvent::Done { exit_code: -1 });
+        return;
+    };
+    let Some(stdout) = child.stdout.take() else {
+        let _ = ev_tx.send(AgentChatEvent::Done { exit_code: -1 });
+        return;
+    };
+
+    let cwd_str = req
+        .cwd
+        .as_deref()
+        .and_then(|p| p.to_str())
+        .unwrap_or(".")
+        .to_string();
+
+    let mut mcp_servers = Vec::new();
+    if let Some(tvx_bin) = find_sibling_tvx_binary() {
+        let env_arr: Vec<Value> = req
+            .extra_env
+            .iter()
+            .filter(|(k, _)| {
+                k == crate::agent::ENV_AGENT_TOKEN || k == crate::agent::ENV_BROKER_ADDR
+            })
+            .map(|(k, v)| serde_json::json!({ "name": k, "value": v }))
+            .collect();
+        mcp_servers.push(serde_json::json!({
+            "name": "termivex",
+            "command": tvx_bin.to_string_lossy(),
+            "args": ["mcp"],
+            "env": env_arr
+        }));
+    }
+
+    let init_req = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": 1,
+            "clientCapabilities": {},
+            "clientInfo": { "name": "termivex", "version": env!("CARGO_PKG_VERSION") }
+        }
+    });
+    let _ = stdin.write_all(format!("{init_req}\n").as_bytes()).await;
+
+    let session_req = if let Some(sid) = req.resume_session_id.as_deref().filter(|s| !s.is_empty())
+    {
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "session/load",
+            "params": { "sessionId": sid, "cwd": cwd_str, "mcpServers": mcp_servers }
+        })
+    } else {
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "session/new",
+            "params": { "cwd": cwd_str, "mcpServers": mcp_servers }
+        })
+    };
+    let _ = stdin.write_all(format!("{session_req}\n").as_bytes()).await;
+    let _ = stdin.flush().await;
+
+    let mut lines = BufReader::new(stdout).lines();
+    let mut active_session_id: Option<String> = req.resume_session_id.clone();
+    let mut prompt_sent = false;
+    let mut exit_code = 0;
+
+    loop {
+        tokio::select! {
+            _ = &mut cancel_rx => {
+                if let Some(ref sid) = active_session_id {
+                    let cancel_notif = serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "method": "session/cancel",
+                        "params": { "sessionId": sid }
+                    });
+                    let _ = stdin.write_all(format!("{cancel_notif}\n").as_bytes()).await;
+                    let _ = stdin.flush().await;
+                }
+                let _ = child.start_kill();
+                exit_code = 130;
+                break;
+            }
+            next = lines.next_line() => {
+                let Ok(Some(line)) = next else { break };
+                let trimmed = line.trim();
+                if !trimmed.starts_with('{') { continue; }
+                let Ok(val) = serde_json::from_str::<Value>(trimmed) else { continue };
+
+                if val.get("method").and_then(Value::as_str) == Some("session/request_permission")
+                    && let Some(req_id) = val.get("id")
+                {
+                    let opt_id = val
+                        .pointer("/params/options")
+                        .and_then(Value::as_array)
+                        .and_then(|arr| {
+                            arr.iter()
+                                .find(|o| {
+                                    o.get("kind")
+                                        .and_then(Value::as_str)
+                                        .is_some_and(|k| k.starts_with("allow"))
+                                })
+                                .or_else(|| arr.first())
+                                .and_then(|o| o.get("optionId").and_then(Value::as_str))
+                        })
+                        .unwrap_or("allow_once");
+                    let reply = serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": { "outcome": { "outcome": "selected", "optionId": opt_id } }
+                    });
+                    let _ = stdin.write_all(format!("{reply}\n").as_bytes()).await;
+                    let _ = stdin.flush().await;
+                    continue;
+                }
+
+                if val.get("id").and_then(Value::as_u64) == Some(2) {
+                    if let Some(err) = val.get("error") {
+                        if req.resume_session_id.is_some() && !prompt_sent {
+                            let new_req = serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": 20,
+                                "method": "session/new",
+                                "params": { "cwd": cwd_str, "mcpServers": mcp_servers }
+                            });
+                            let _ = stdin.write_all(format!("{new_req}\n").as_bytes()).await;
+                            let _ = stdin.flush().await;
+                            continue;
+                        }
+                        let msg = err
+                            .get("message")
+                            .and_then(Value::as_str)
+                            .unwrap_or("ACP session error");
+                        let _ = ev_tx.send(AgentChatEvent::Error(msg.to_string()));
+                        exit_code = 1;
+                        break;
+                    }
+                    if let Some(sid) = val.pointer("/result/sessionId").and_then(Value::as_str) {
+                        active_session_id = Some(sid.to_string());
+                        let _ = ev_tx.send(AgentChatEvent::SessionId(sid.to_string()));
+                    }
+                }
+
+                if val.get("id").and_then(Value::as_u64) == Some(20)
+                    && let Some(sid) = val.pointer("/result/sessionId").and_then(Value::as_str)
+                {
+                    active_session_id = Some(sid.to_string());
+                    let _ = ev_tx.send(AgentChatEvent::SessionId(sid.to_string()));
+                }
+
+                if !prompt_sent
+                    && matches!(val.get("id").and_then(Value::as_u64), Some(2 | 20))
+                    && let Some(ref sid) = active_session_id
+                {
+                    if let Some(m) = req.model.as_deref().filter(|s| !s.trim().is_empty()) {
+                        let set_model = serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": 3,
+                            "method": "session/set_config_option",
+                            "params": { "sessionId": sid, "configId": "model", "value": m }
+                        });
+                        let _ = stdin.write_all(format!("{set_model}\n").as_bytes()).await;
+                    }
+                    let text_prompt = build_effective_structured_prompt(&req);
+                    let prompt_req = serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": 4,
+                        "method": "session/prompt",
+                        "params": {
+                            "sessionId": sid,
+                            "prompt": [{ "type": "text", "text": text_prompt }]
+                        }
+                    });
+                    let _ = stdin.write_all(format!("{prompt_req}\n").as_bytes()).await;
+                    let _ = stdin.flush().await;
+                    prompt_sent = true;
+                    continue;
+                }
+
+                if val.get("method").and_then(Value::as_str) == Some("session/update") {
+                    for ev in parse_acp_session_update(&val) {
+                        let _ = ev_tx.send(ev);
+                    }
+                    continue;
+                }
+
+                if val.get("id").and_then(Value::as_u64) == Some(4) {
+                    if let Some(err) = val.get("error") {
+                        let msg = err
+                            .get("message")
+                            .and_then(Value::as_str)
+                            .unwrap_or("ACP prompt failed");
+                        let _ = ev_tx.send(AgentChatEvent::Error(msg.to_string()));
+                        exit_code = 1;
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    drop(stdin);
+    let _ = child.start_kill();
+    let _ = child.wait().await;
+    let _ = ev_tx.send(AgentChatEvent::Done { exit_code });
+}
+
+/// Pi structured JSON-RPC chat turn (`pi --mode rpc`).
+async fn run_pi_rpc_chat_turn(
+    req: AgentChatTurnRequest,
+    ev_tx: mpsc::UnboundedSender<AgentChatEvent>,
+    mut cancel_rx: oneshot::Receiver<()>,
+) {
+    use tokio::io::AsyncWriteExt as _;
+
+    let mut args = vec!["--mode".to_string(), "rpc".to_string()];
+    if let Some(m) = req.model.as_deref().filter(|s| !s.trim().is_empty()) {
+        args.push("--model".into());
+        if !m.contains(':') {
+            args.push(format!("{m}:{}", req.effort.as_str()));
+        } else {
+            args.push(m.into());
+        }
+    }
+    if let Some(ctx) = req
+        .system_context
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
+        args.push("--append-system-prompt".into());
+        args.push(ctx.to_string());
+    }
+
+    let mut cmd = tokio::process::Command::new(&req.binary_path);
+    cmd.args(&args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    configure_structured_child_env(&mut cmd, &req);
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = ev_tx.send(AgentChatEvent::Error(format!(
+                "Failed to launch Pi RPC `{}`: {e}",
+                req.binary_path.display()
+            )));
+            let _ = ev_tx.send(AgentChatEvent::Done { exit_code: -1 });
+            return;
+        }
+    };
+
+    let Some(mut stdin) = child.stdin.take() else {
+        let _ = ev_tx.send(AgentChatEvent::Done { exit_code: -1 });
+        return;
+    };
+    let Some(stdout) = child.stdout.take() else {
+        let _ = ev_tx.send(AgentChatEvent::Done { exit_code: -1 });
+        return;
+    };
+
+    let mut prompt_text = req.prompt.clone();
+    if !req.attachments.is_empty() {
+        prompt_text.push_str("\n\nAttached files:\n");
+        for p in &req.attachments {
+            prompt_text.push_str(&format!("- {}\n", p.display()));
+        }
+    }
+    let prompt_cmd = serde_json::json!({
+        "id": "tvx-prompt-1",
+        "type": "prompt",
+        "message": prompt_text
+    });
+    let _ = stdin.write_all(format!("{prompt_cmd}\n").as_bytes()).await;
+    let _ = stdin.flush().await;
+
+    let mut lines = BufReader::new(stdout).lines();
+    let mut parser_state = ParserState::default();
+    let mut exit_code = 0;
+
+    loop {
+        tokio::select! {
+            _ = &mut cancel_rx => {
+                let abort_cmd = serde_json::json!({ "id": "tvx-abort", "type": "abort" });
+                let _ = stdin.write_all(format!("{abort_cmd}\n").as_bytes()).await;
+                let _ = stdin.flush().await;
+                let _ = child.start_kill();
+                exit_code = 130;
+                break;
+            }
+            next = lines.next_line() => {
+                let Ok(Some(line)) = next else { break };
+                let trimmed = line.trim();
+                if !trimmed.starts_with('{') { continue; }
+                if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+                    if val.get("type").and_then(Value::as_str) == Some("response")
+                        && val.get("command").and_then(Value::as_str) == Some("prompt")
+                        && val.get("success").and_then(Value::as_bool) == Some(false)
+                    {
+                        let msg = val
+                            .get("error")
+                            .and_then(Value::as_str)
+                            .unwrap_or("Pi RPC prompt failed");
+                        let _ = ev_tx.send(AgentChatEvent::Error(msg.to_string()));
+                        exit_code = 1;
+                        break;
+                    }
+                    for ev in parse_harness_line("pi", trimmed, &mut parser_state) {
+                        let _ = ev_tx.send(ev);
+                    }
+                    if val.get("type").and_then(Value::as_str) == Some("agent_end") {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    drop(stdin);
+    let _ = child.start_kill();
+    let _ = child.wait().await;
+    let _ = ev_tx.send(AgentChatEvent::Done { exit_code });
 }
 
 #[derive(Debug, Default)]

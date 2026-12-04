@@ -617,6 +617,117 @@ fn parses_claude_mcp_status_and_config_fallback() {
 }
 
 #[test]
+fn tvx_mcp_stdio_server_roundtrips_initialize_list_and_tool_calls() {
+    use std::io::Cursor;
+    use termivex_core::agent::{BrokerResponse, BrokerToolCall, serve_mcp_stdio};
+
+    let input = [
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+        r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"termivex_hosts","arguments":{}}}"#,
+        r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"termivex_run","arguments":{"host":"prod","command":"uptime"}}}"#,
+        r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"nonexistent","arguments":{}}}"#,
+    ]
+    .join("\n")
+        + "\n";
+
+    let mut out_bytes = Vec::new();
+    let mut seen_tools = Vec::new();
+    serve_mcp_stdio(Cursor::new(input.as_bytes()), &mut out_bytes, |tool| {
+        seen_tools.push(tool.clone());
+        match tool {
+            BrokerToolCall::ListHosts => Ok(BrokerResponse {
+                ok: true,
+                data: Some(serde_json::json!([{"alias": "prod", "access": "ReadOnly"}])),
+                error: None,
+                redacted_count: 0,
+            }),
+            BrokerToolCall::Run { host, command, .. } => Ok(BrokerResponse {
+                ok: true,
+                data: Some(serde_json::json!({"host": host, "cmd": command, "exit": 0})),
+                error: None,
+                redacted_count: 0,
+            }),
+            _ => Ok(BrokerResponse {
+                ok: false,
+                data: None,
+                error: Some("denied".into()),
+                redacted_count: 0,
+            }),
+        }
+    })
+    .expect("serve_mcp_stdio ok");
+
+    let out_str = String::from_utf8(out_bytes).unwrap();
+    let lines: Vec<serde_json::Value> = out_str
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    // 5 responses (notifications/initialized produces none)
+    assert_eq!(lines.len(), 5);
+    assert_eq!(lines[0]["result"]["serverInfo"]["name"], "termivex");
+    assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 8);
+    assert_eq!(lines[2]["result"]["isError"], false);
+    assert_eq!(lines[3]["result"]["isError"], false);
+    assert!(lines[4]["error"]["code"].as_i64() == Some(-32602));
+    assert_eq!(seen_tools.len(), 2);
+}
+
+#[test]
+fn parses_acp_session_updates_and_registry_with_sha256_check() {
+    use termivex_core::agent::chat::{AgentChatEvent, parse_acp_session_update};
+    use termivex_core::agent::{parse_acp_registry_json, verify_sha256_bytes};
+
+    let msg_ev = parse_acp_session_update(&serde_json::json!({
+        "params": { "update": { "sessionUpdate": "agent_message_chunk", "content": { "text": "hello" } } }
+    }));
+    assert_eq!(msg_ev, vec![AgentChatEvent::TextDelta("hello".into())]);
+
+    let usage_ev = parse_acp_session_update(&serde_json::json!({
+        "params": { "update": { "sessionUpdate": "usage_update", "used": 4200, "size": 1048576 } }
+    }));
+    assert_eq!(
+        usage_ev,
+        vec![AgentChatEvent::Usage {
+            input_tokens: 4200,
+            output_tokens: 0,
+            context_window: 1_048_576,
+        }]
+    );
+
+    let reg_json = r#"{
+        "version": "1.0.0",
+        "agents": [
+            {
+                "id": "goose",
+                "name": "Goose",
+                "version": "1.2.0",
+                "description": "Open-source ACP agent",
+                "license": "Apache-2.0",
+                "distribution": {
+                    "npx": { "package": "@goose/acp@1.2.0", "args": ["--acp"] }
+                }
+            }
+        ]
+    }"#;
+    let parsed = parse_acp_registry_json(reg_json).expect("valid registry JSON");
+    assert_eq!(parsed.len(), 1);
+    assert_eq!(parsed[0].id, "goose");
+    assert_eq!(
+        parsed[0].install_hint.as_deref(),
+        Some("npx -y @goose/acp@1.2.0 --acp")
+    );
+
+    // SHA-256 of empty bytes
+    assert!(verify_sha256_bytes(
+        b"",
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    ));
+    assert!(!verify_sha256_bytes(b"tampered", "0000"));
+}
+
+#[test]
 #[ignore = "requires real local agent binaries installed on host"]
 fn live_probe_smoke_across_installed_harnesses() {
     let manifest = HarnessManifest::load_bundled().unwrap();

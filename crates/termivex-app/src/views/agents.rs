@@ -13,13 +13,13 @@ use crate::theme::{
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
-use gpui_kit::component::input::InputState;
+use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::{Disableable as _, Icon};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use termivex_core::agent::chat::AgentPermissionMode;
 use termivex_core::agent::{
-    AgentAccessLevel, DetectedHarness, HarnessInstallStatus, detect_agent_hub,
+    AgentAccessLevel, DetectedHarness, HarnessInstallStatus, detect_agent_hub, fetch_acp_registry,
     fetch_install_script_preview,
 };
 use termivex_core::clipboard_manager::write_clipboard_text;
@@ -167,6 +167,36 @@ impl TermivexApp {
             "Kill Switch activated: revoked {revoked} active agent session(s) and cancelled in-flight operations."
         ));
         cx.notify();
+    }
+
+    pub fn refresh_acp_registry(&mut self, cx: &mut Context<Self>) {
+        if self.acp_registry_loading {
+            return;
+        }
+        self.acp_registry_loading = true;
+        self.acp_registry_error = None;
+        let rt = self.rt.clone();
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = rt.spawn(async { fetch_acp_registry().await }).await;
+            let _ = this.update(cx, |this, cx| {
+                this.acp_registry_loading = false;
+                match res {
+                    Ok(Ok(agents)) => {
+                        this.acp_registry_agents = agents;
+                    }
+                    Ok(Err(e)) => {
+                        this.acp_registry_error = Some(e);
+                    }
+                    Err(e) => {
+                        this.acp_registry_error = Some(format!("Task failed: {e}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub fn render_agents_view(
@@ -709,6 +739,207 @@ impl TermivexApp {
                             )
                     })),
             )
+            // Official ACP Registry Discovery Section (`cdn.agentclientprotocol.com`)
+            .child(self.render_acp_registry_section(cx))
+    }
+
+    fn render_acp_registry_section(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let q = self
+            .acp_registry_search
+            .read(cx)
+            .value()
+            .trim()
+            .to_ascii_lowercase();
+        let filtered: Vec<_> = self
+            .acp_registry_agents
+            .iter()
+            .filter(|a| {
+                q.is_empty()
+                    || a.name.to_ascii_lowercase().contains(&q)
+                    || a.id.to_ascii_lowercase().contains(&q)
+                    || a.description.to_ascii_lowercase().contains(&q)
+            })
+            .take(18)
+            .cloned()
+            .collect();
+
+        div()
+            .w_full()
+            .mt_4()
+            .pt_4()
+            .border_t_1()
+            .border_color(theme::c(LINE))
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme::c(FG))
+                                    .child(format!(
+                                        "ACP Registry ({})",
+                                        self.acp_registry_agents.len()
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme::c(MUTED))
+                                    .child("Browse community & vendor ACP agents from cdn.agentclientprotocol.com (SHA-256 verified manifests)."),
+                            ),
+                    )
+                    .child(
+                        Button::new("acp-reg-fetch")
+                            .hd_outline()
+                            .hd_compact()
+                            .icon(Icon::new(IconName::RefreshCw))
+                            .label(if self.acp_registry_loading {
+                                "Loading…"
+                            } else if self.acp_registry_agents.is_empty() {
+                                "Browse ACP Registry"
+                            } else {
+                                "Refresh"
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.refresh_acp_registry(cx);
+                            })),
+                    ),
+            )
+            .when_some(self.acp_registry_error.clone(), |d, err| {
+                d.child(
+                    div()
+                        .px_3()
+                        .py_2()
+                        .rounded_lg()
+                        .bg(theme::hsla(DANGER).opacity(0.12))
+                        .border_1()
+                        .border_color(theme::hsla(DANGER).opacity(0.35))
+                        .text_xs()
+                        .text_color(theme::c(DANGER_SOFT))
+                        .child(err),
+                )
+            })
+            .when(!self.acp_registry_agents.is_empty(), |d| {
+                d.child(
+                    div()
+                        .max_w(px(360.))
+                        .child(Input::new(&self.acp_registry_search).cleanable(true)),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .gap_1p5()
+                        .children(filtered.into_iter().map(|agent| {
+                            let copy_cmd = agent
+                                .install_hint
+                                .clone()
+                                .or_else(|| agent.binary_cmd.clone())
+                                .unwrap_or_default();
+                            let id_copy = agent.id.clone();
+                            let name_copy = agent.name.clone();
+                            let ver = agent.version.clone();
+                            let lic = agent.license.clone().unwrap_or_default();
+                            div()
+                                .w_full()
+                                .px_3()
+                                .py_2p5()
+                                .rounded_lg()
+                                .bg(theme::c(SURFACE))
+                                .border_1()
+                                .border_color(theme::c(LINE))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap_3()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_0p5()
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap_1p5()
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(theme::c(FG))
+                                                        .child(agent.name.clone()),
+                                                )
+                                                .when(!ver.is_empty(), |r| {
+                                                    r.child(
+                                                        div()
+                                                            .font_family(theme::mono_font())
+                                                            .text_xs()
+                                                            .text_color(theme::c(MUTED))
+                                                            .child(format!("v{ver}")),
+                                                    )
+                                                })
+                                                .when(!lic.is_empty(), |r| {
+                                                    r.child(
+                                                        div()
+                                                            .px_1p5()
+                                                            .py_0p5()
+                                                            .rounded_sm()
+                                                            .bg(theme::c(CHROME))
+                                                            .text_xs()
+                                                            .text_color(theme::c(SOFT))
+                                                            .child(lic),
+                                                    )
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme::c(MUTED))
+                                                .truncate()
+                                                .child(agent.description.clone()),
+                                        ),
+                                )
+                                .when(!copy_cmd.is_empty(), |r| {
+                                    r.child(
+                                        Button::new(SharedString::from(format!(
+                                            "acp-copy-{id_copy}"
+                                        )))
+                                        .hd_outline()
+                                        .hd_compact()
+                                        .icon(Icon::new(IconName::Copy))
+                                        .label("Copy Install")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            let _ = termivex_core::clipboard_manager::write_clipboard_text(
+                                                copy_cmd.clone(),
+                                            );
+                                            this.banner_info = Some(format!(
+                                                "Copied install command for {name_copy}."
+                                            ));
+                                            cx.notify();
+                                        })),
+                                    )
+                                })
+                        })),
+                )
+            })
     }
 
     fn render_harness_card(&self, h: &DetectedHarness, cx: &mut Context<Self>) -> impl IntoElement {

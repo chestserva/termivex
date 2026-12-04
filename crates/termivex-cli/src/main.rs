@@ -6,7 +6,8 @@
 use std::io::Read;
 use std::path::PathBuf;
 use termivex_core::agent::{
-    BrokerRequest, BrokerToolCall, ENV_AGENT_TOKEN, ENV_BROKER_ADDR, send_broker_request,
+    BrokerRequest, BrokerToolCall, ENV_AGENT_TOKEN, ENV_BROKER_ADDR, run_live_mcp_stdio_server,
+    send_broker_request,
 };
 
 const USAGE: &str = "\
@@ -24,6 +25,7 @@ USAGE:
   tvx docker <host> <ps|logs|inspect|start|stop|restart> [container] [--tail N] [--reason TXT]
                                                       Inspect or manage remote Docker/Podman containers
   tvx audit [--limit N]                               Show this session's recent audited actions
+  tvx mcp                                             Start stdio MCP server exposing Termivex Broker tools
 
 OPTIONS:
   --json                 Force raw JSON output (default for structured tools)
@@ -326,6 +328,27 @@ fn main() {
     }
     if matches!(args[0].as_str(), "-V" | "--version" | "version") {
         println!("tvx {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
+
+    if args[0] == "mcp" {
+        let token = match std::env::var(ENV_AGENT_TOKEN) {
+            Ok(t) if !t.trim().is_empty() => t,
+            _ => {
+                eprintln!(
+                    "Error: {ENV_AGENT_TOKEN} is not set. Run `tvx mcp` inside a Termivex Agent session."
+                );
+                std::process::exit(1);
+            }
+        };
+        let endpoint = std::env::var(ENV_BROKER_ADDR)
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from);
+        if let Err(e) = run_live_mcp_stdio_server(token, endpoint) {
+            eprintln!("MCP stdio server error: {e}");
+            std::process::exit(1);
+        }
         return;
     }
 
