@@ -95,10 +95,29 @@ impl TermivexApp {
         cx.notify();
     }
 
+    /// Scroll chat timeline to the latest bottom message both immediately and right after
+    /// GPUI finishes laying out Markdown tables/code blocks.
+    pub fn schedule_chat_scroll_to_bottom(&mut self, cx: &mut Context<Self>) {
+        self.agent_drawer.chat_scroll_handle.scroll_to_bottom();
+        cx.spawn(async move |this, cx| {
+            for delay_ms in [35_u64, 140_u64] {
+                cx.background_executor()
+                    .timer(Duration::from_millis(delay_ms))
+                    .await;
+                let _ = this.update(cx, |this, cx| {
+                    this.agent_drawer.chat_scroll_handle.scroll_to_bottom();
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
     pub fn toggle_agent_drawer(&mut self, cx: &mut Context<Self>) {
         if self.agent_drawer.full_screen {
             self.agent_drawer.full_screen = false;
             self.agent_drawer.open = true;
+            self.schedule_chat_scroll_to_bottom(cx);
             cx.notify();
             return;
         }
@@ -113,6 +132,7 @@ impl TermivexApp {
             let hid = self.resolve_active_drawer_harness_id();
             self.ensure_harness_models_loaded(&hid, cx);
             self.ensure_harness_commands_loaded(&hid, cx);
+            self.schedule_chat_scroll_to_bottom(cx);
         }
         cx.notify();
     }
@@ -128,6 +148,7 @@ impl TermivexApp {
         let hid = self.resolve_active_drawer_harness_id();
         self.ensure_harness_models_loaded(&hid, cx);
         self.ensure_harness_commands_loaded(&hid, cx);
+        self.schedule_chat_scroll_to_bottom(cx);
         cx.notify();
     }
 
@@ -150,7 +171,7 @@ impl TermivexApp {
         }
         self.ensure_harness_models_loaded(&harness_id, cx);
         self.ensure_harness_commands_loaded(&harness_id, cx);
-        self.agent_drawer.chat_scroll_handle.scroll_to_bottom();
+        self.schedule_chat_scroll_to_bottom(cx);
         cx.notify();
     }
 
@@ -172,7 +193,7 @@ impl TermivexApp {
         }
         self.ensure_harness_models_loaded(&harness_id, cx);
         self.ensure_harness_commands_loaded(&harness_id, cx);
-        self.agent_drawer.chat_scroll_handle.scroll_to_bottom();
+        self.schedule_chat_scroll_to_bottom(cx);
         cx.notify();
     }
 
@@ -313,7 +334,7 @@ impl TermivexApp {
             self.agent_drawer.open_popover = None;
             self.ensure_harness_models_loaded(&hid, cx);
             self.ensure_harness_commands_loaded(&hid, cx);
-            self.agent_drawer.chat_scroll_handle.scroll_to_bottom();
+            self.schedule_chat_scroll_to_bottom(cx);
             cx.notify();
         }
     }
@@ -1673,6 +1694,7 @@ impl TermivexApp {
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.agent_drawer.full_screen = false;
                                 this.agent_drawer.open = true;
+                                this.schedule_chat_scroll_to_bottom(cx);
                                 cx.notify();
                             })),
                     ),
@@ -1725,7 +1747,6 @@ impl TermivexApp {
 
         let thread = self.active_thread(&resolved_id);
         let is_streaming = thread.is_some_and(|t| t.streaming);
-        let thread_model = thread.and_then(|t| t.model.clone());
         let input_tokens = thread.map(|t| t.input_tokens).unwrap_or(0);
         let output_tokens = thread.map(|t| t.output_tokens).unwrap_or(0);
         let context_window = thread.map(|t| t.context_window).unwrap_or(0);
@@ -1735,126 +1756,83 @@ impl TermivexApp {
         let (context_label, _) = self.active_agent_context_summary();
         let open_popover = self.agent_drawer.open_popover;
 
-        // Header with sleek Harness Dropdown (replaces old badge row!)
-        let header = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .gap_2()
-            .px_3p5()
-            .py_2p5()
-            .border_b_1()
-            .border_color(theme::c(LINE))
-            .bg(theme::c(CHROME))
-            // Harness Dropdown Trigger
-            .child(
-                div()
-                    .id("drawer-harness-dropdown-trigger")
-                    .flex_1()
-                    .min_w_0()
-                    .max_w(px(280.))
-                    .px_2()
-                    .py_1()
-                    .rounded_lg()
-                    .bg(if open_popover == Some(AgentDrawerPopover::Harness) {
-                        theme::c(RAISED)
-                    } else {
-                        theme::c(SURFACE)
-                    })
-                    .border_1()
-                    .border_color(if open_popover == Some(AgentDrawerPopover::Harness) {
-                        theme::hsla(ACCENT).opacity(0.65)
-                    } else {
-                        theme::hsla(LINE)
-                    })
-                    .cursor_pointer()
-                    .hover(|d| d.bg(theme::c(RAISED)))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.agent_drawer.open_popover = if this.agent_drawer.open_popover
-                            == Some(AgentDrawerPopover::Harness)
-                        {
-                            None
+        // Compact single-line Header with sleek Harness Dropdown trigger
+        let header =
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .px_3()
+                .py_2()
+                .border_b_1()
+                .border_color(theme::c(LINE))
+                .bg(theme::c(CHROME))
+                // Compact Harness Dropdown Trigger (fits content cleanly, no oversized box or `<synthetic>` subtitle)
+                .child(
+                    div()
+                        .id("drawer-harness-dropdown-trigger")
+                        .h(px(28.))
+                        .px_2()
+                        .rounded_md()
+                        .bg(if open_popover == Some(AgentDrawerPopover::Harness) {
+                            theme::c(RAISED)
                         } else {
-                            Some(AgentDrawerPopover::Harness)
-                        };
-                        cx.notify();
-                    }))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_2()
-                    .child(theme::harness_logo(&resolved_id, 18.0))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap_1p5()
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(theme::c(FG))
-                                            .truncate()
-                                            .child(resolved_name.clone()),
-                                    )
-                                    .child(
-                                        div()
-                                            .w(px(6.))
-                                            .h(px(6.))
-                                            .flex_shrink_0()
-                                            .rounded_full()
-                                            .bg(theme::c(if is_streaming {
-                                                WARN
-                                            } else if active_meta.is_some() {
-                                                OK
-                                            } else {
-                                                MUTED
-                                            })),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(theme::c(MUTED))
-                                    .truncate()
-                                    .child(if is_streaming {
-                                        "Working…".to_string()
-                                    } else if let Some(ref m) = thread_model {
-                                        m.clone()
-                                    } else if resolved_id == self.agent_drawer.default_harness_id {
-                                        "Default harness".to_string()
-                                    } else {
-                                        "Switch harness".to_string()
-                                    }),
-                            ),
-                    )
-                    .child(div().flex_shrink_0().child(theme::icon(
-                        IconName::ChevronDown,
-                        13.0,
-                        MUTED,
-                    ))),
-            )
-            // Right header controls: minimal New Chat button when docked (Chat UI is always default, no TUI toggle!)
-            .when(!is_fullscreen, |d| {
-                d.child(
-                    Button::new("drawer-new-chat")
-                        .ghost()
-                        .hd_icon()
-                        .icon(Icon::new(IconName::Plus))
-                        .tooltip("New conversation")
+                            theme::c(CHROME)
+                        })
+                        .cursor_pointer()
+                        .hover(|d| d.bg(theme::c(RAISED)))
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.start_new_agent_thread(cx);
-                        })),
+                            this.agent_drawer.open_popover = if this.agent_drawer.open_popover
+                                == Some(AgentDrawerPopover::Harness)
+                            {
+                                None
+                            } else {
+                                Some(AgentDrawerPopover::Harness)
+                            };
+                            cx.notify();
+                        }))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_1p5()
+                        .child(theme::harness_logo(&resolved_id, 15.0))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme::c(FG))
+                                .child(resolved_name.clone()),
+                        )
+                        .child(div().w(px(6.)).h(px(6.)).flex_shrink_0().rounded_full().bg(
+                            theme::c(if is_streaming {
+                                WARN
+                            } else if active_meta.is_some() {
+                                OK
+                            } else {
+                                MUTED
+                            }),
+                        ))
+                        .child(div().flex_shrink_0().child(theme::icon(
+                            IconName::ChevronDown,
+                            12.0,
+                            MUTED,
+                        ))),
                 )
-            });
+                // Right header controls: minimal New Chat button when docked (Chat UI is always default, no TUI toggle!)
+                .when(!is_fullscreen, |d| {
+                    d.child(
+                        Button::new("drawer-new-chat")
+                            .ghost()
+                            .hd_icon()
+                            .icon(Icon::new(IconName::Plus))
+                            .tooltip("New conversation")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.start_new_agent_thread(cx);
+                            })),
+                    )
+                });
 
         // Main Body: Native Orca-style Chat UI
         let body: AnyElement = self
@@ -1982,8 +1960,8 @@ impl TermivexApp {
         div()
             .id("popover-harness-menu")
             .absolute()
-            .top(px(52.))
-            .left(px(14.))
+            .top(px(42.))
+            .left(px(12.))
             .w(px(300.))
             .rounded_xl()
             .bg(theme::c(SURFACE))

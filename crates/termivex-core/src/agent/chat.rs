@@ -1008,6 +1008,7 @@ pub fn parse_harness_line(
         .and_then(Value::as_str)
         .or_else(|| val.pointer("/message/model").and_then(Value::as_str))
         && !model.is_empty()
+        && !(model.starts_with('<') && model.ends_with('>'))
         && state.last_model.as_deref() != Some(model)
     {
         state.last_model = Some(model.to_string());
