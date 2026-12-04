@@ -9,6 +9,7 @@ pub mod files;
 pub mod forward_manager;
 pub mod importer;
 pub mod key_export;
+pub mod pane_tree;
 pub mod pty_manager;
 pub mod reconnect;
 pub mod sftp_manager;
