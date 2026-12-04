@@ -5,6 +5,9 @@ All notable changes to **Termivex** will be documented in this file.
 ## [Unreleased]
 
 ### Added
+- **Server Status Bar (Linux SSH Hosts)**:
+  - Compact 26px bottom bar in active Linux SSH tabs showing live **CPU %**, **RAM**, **Disk (`/`)**, **Load Average**, and **Uptime** collected over a separate SSH exec channel (`SshManager::exec_on_session`) from `/proc` and `df -Pk /`.
+  - Visibility-aware polling automatically pauses when tabs are hidden or disconnected, detects non-Linux hosts gracefully and hides the bar, and supports per-host opt-out and configurable poll intervals (`2s / 3s / 5s / 10s` quick toggle + HostForm settings).
 - **End-to-End Encrypted Cloud Sync (User-Owned Storage)**:
   - Client-side zero-knowledge vault sync over **S3-compatible** (AWS S3, Cloudflare R2, MinIO with pure-Rust AWS SigV4), **WebDAV** (HTTPS + Basic Auth), and **Git repositories** (`git` CLI with `GIT_TERMINAL_PROMPT=0`), reusing the encrypted `.tvex` format (`Argon2id + ChaCha20-Poly1305`) with a sync passphrase separate from the OS keyring (in-memory per session by default, with optional opt-in OS Keyring storage).
   - Lossless per-record 3-way merge and interactive conflict resolution modal (`Keep Local` / `Keep Remote` / `Keep Both`), backed by local encrypted `sync_config` and `sync_state` tables.
