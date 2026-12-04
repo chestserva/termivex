@@ -60,6 +60,8 @@ impl TermivexApp {
                         this.agent_drawer.active_harness_id =
                             this.agent_drawer.default_harness_id.clone();
                     }
+                    let prefetch_id = this.agent_drawer.active_harness_id.clone();
+                    this.ensure_harness_models_loaded(&prefetch_id, cx);
                     cx.notify();
                 });
             }

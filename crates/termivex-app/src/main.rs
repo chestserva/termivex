@@ -410,6 +410,7 @@ impl TermivexApp {
                 effort: AgentEffortLevel::High,
                 selected_models: HashMap::new(),
                 model_catalogs: HashMap::new(),
+                model_loading: HashSet::new(),
                 model_search: agent_model_search,
                 attachments: Vec::new(),
                 open_popover: None,
@@ -3201,18 +3202,29 @@ impl TermivexApp {
                                 )
                             })
                             .child(
-                                Button::new("toggle-sidebar")
-                                    .ghost()
-                                    .xsmall()
-                                    .icon(Icon::new(if self.sidebar_collapsed {
-                                        IconName::PanelLeftOpen
-                                    } else {
-                                        IconName::PanelLeftClose
-                                    }))
+                                div()
+                                    .id("toggle-sidebar")
+                                    .w(px(26.))
+                                    .h(px(26.))
+                                    .rounded_md()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .hover(|d| d.bg(theme::c(theme::RAISED)))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.sidebar_collapsed = !this.sidebar_collapsed;
                                         cx.notify();
-                                    })),
+                                    }))
+                                    .child(theme::icon(
+                                        if self.sidebar_collapsed {
+                                            IconName::PanelLeftOpen
+                                        } else {
+                                            IconName::PanelLeftClose
+                                        },
+                                        15.0,
+                                        theme::MUTED,
+                                    )),
                             ),
                     )
                     .children(nav_items.into_iter().map(|(sec, label, icon_name, count)| {
@@ -4991,51 +5003,40 @@ impl Render for TermivexApp {
                                     self.agent_drawer.open && !self.agent_drawer.full_screen;
                                 let any_streaming =
                                     self.agent_drawer.threads.iter().any(|t| t.streaming);
-                                let active_hid = if self.agent_drawer.open {
-                                    self.agent_drawer.active_harness_id.clone()
-                                } else {
-                                    self.resolve_default_harness_id()
-                                };
                                 div()
                                     .id("top-toggle-agent-drawer")
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap_1p5()
+                                    .relative()
+                                    .w(px(28.))
                                     .h(px(28.))
-                                    .px_2p5()
-                                    .rounded_lg()
-                                    .border_1()
-                                    .border_color(if drawer_open {
-                                        theme::hsla(theme::ACCENT).opacity(0.6)
-                                    } else {
-                                        theme::hsla(theme::LINE)
-                                    })
-                                    .bg(if drawer_open {
-                                        theme::hsla(theme::ACCENT).opacity(0.16)
-                                    } else {
-                                        theme::hsla(theme::SURFACE)
-                                    })
+                                    .rounded_md()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
                                     .cursor_pointer()
-                                    .text_xs()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(if drawer_open {
-                                        theme::c(theme::FG)
+                                    .bg(if drawer_open {
+                                        theme::hsla(theme::RAISED)
                                     } else {
-                                        theme::c(theme::SOFT)
+                                        theme::hsla(theme::CHROME).opacity(0.0)
                                     })
-                                    .hover(|d| {
-                                        d.bg(theme::c(theme::RAISED))
-                                            .text_color(theme::c(theme::FG))
-                                    })
+                                    .hover(|d| d.bg(theme::c(theme::RAISED)))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.toggle_agent_drawer(cx);
                                     }))
-                                    .child(theme::harness_logo(&active_hid, 14.0))
-                                    .child("Sidebar")
+                                    .child(theme::icon(
+                                        if drawer_open {
+                                            IconName::PanelRight
+                                        } else {
+                                            IconName::PanelRightOpen
+                                        },
+                                        16.0,
+                                        if drawer_open { theme::FG } else { theme::MUTED },
+                                    ))
                                     .when(any_streaming, |d| {
                                         d.child(
                                             div()
+                                                .absolute()
+                                                .top(px(3.))
+                                                .right(px(3.))
                                                 .w(px(6.))
                                                 .h(px(6.))
                                                 .rounded_full()

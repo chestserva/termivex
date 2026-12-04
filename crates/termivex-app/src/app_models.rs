@@ -617,6 +617,7 @@ pub struct AgentDrawerState {
     pub effort: AgentEffortLevel,
     pub selected_models: std::collections::HashMap<String, String>,
     pub model_catalogs: std::collections::HashMap<String, Vec<HarnessModelOption>>,
+    pub model_loading: HashSet<String>,
     pub model_search: Entity<InputState>,
     pub attachments: Vec<std::path::PathBuf>,
     pub open_popover: Option<AgentDrawerPopover>,
