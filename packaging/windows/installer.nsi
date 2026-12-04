@@ -6,7 +6,7 @@ Unicode True
 !include "LogicLib.nsh"
 
 !ifndef APP_VERSION
-  !define APP_VERSION "0.3.3"
+  !define APP_VERSION "0.3.4"
 !endif
 !ifndef BIN_PATH
   !define BIN_PATH "..\..\target\release\termivex.exe"
@@ -79,6 +79,10 @@ Section "Install"
   ${EndIf}
 
   File "/oname=tvx.exe" "${TVX_PATH}"
+!ifdef VCRT_DIR
+  ; App-local Microsoft VC++ CRT DLLs so fresh Windows 10/11 PCs run without VC++ Redistributable
+  File "${VCRT_DIR}\*.dll"
+!endif
   File "/oname=icon.ico" "${ICON_PATH}"
   File "/oname=LICENSE" "${LICENSE_PATH}"
   File "/oname=README.md" "${README_PATH}"
@@ -127,6 +131,9 @@ Section "Uninstall"
   Delete "$INSTDIR\termivex.exe"
   Delete "$INSTDIR\termivex.exe.old"
   Delete "$INSTDIR\tvx.exe"
+  Delete "$INSTDIR\vcruntime140.dll"
+  Delete "$INSTDIR\vcruntime140_1.dll"
+  Delete "$INSTDIR\msvcp140.dll"
   Delete "$INSTDIR\icon.ico"
   Delete "$INSTDIR\LICENSE"
   Delete "$INSTDIR\README.md"

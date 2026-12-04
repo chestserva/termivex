@@ -125,6 +125,10 @@ pub struct TermivexApp {
     pub sync_status: Option<(SyncBackendKind, Option<String>)>,
     pub banner_error: Option<String>,
     pub banner_info: Option<String>,
+    last_seen_banner_error: Option<String>,
+    last_seen_banner_info: Option<String>,
+    banner_error_gen: u64,
+    banner_info_gen: u64,
     _keystroke_sub: Subscription,
     _window_active_sub: Subscription,
 }
@@ -612,6 +616,10 @@ impl TermivexApp {
             sync_status: None,
             banner_error: None,
             banner_info: None,
+            last_seen_banner_error: None,
+            last_seen_banner_info: None,
+            banner_error_gen: 0,
+            banner_info_gen: 0,
             _keystroke_sub: keystroke_sub,
             _window_active_sub: window_active_sub,
         };
@@ -1737,15 +1745,19 @@ impl TermivexApp {
             let archive_path = match dl_res {
                 Ok(Ok(path)) => path,
                 Ok(Err(e)) => {
+                    let msg = e.user_friendly_message();
                     let _ = this.update(cx, |this, cx| {
-                        this.updater_state = UpdaterUiState::Error(e.to_string());
+                        this.updater_state = UpdaterUiState::Error(msg);
                         cx.notify();
                     });
                     return;
                 }
-                Err(e) => {
+                Err(_) => {
                     let _ = this.update(cx, |this, cx| {
-                        this.updater_state = UpdaterUiState::Error(e.to_string());
+                        this.updater_state = UpdaterUiState::Error(
+                            "Something interrupted the update download. Please try again in a moment."
+                                .to_string(),
+                        );
                         cx.notify();
                     });
                     return;
@@ -1780,16 +1792,58 @@ impl TermivexApp {
                     cx.notify();
                 }
                 Ok(Err(e)) => {
-                    this.updater_state = UpdaterUiState::Error(e.to_string());
+                    this.updater_state = UpdaterUiState::Error(e.user_friendly_message());
                     cx.notify();
                 }
-                Err(e) => {
-                    this.updater_state = UpdaterUiState::Error(e.to_string());
+                Err(_) => {
+                    this.updater_state = UpdaterUiState::Error(
+                        "We couldn't finish installing the update just now. Your current version is untouched — please try again in a moment."
+                            .to_string(),
+                    );
                     cx.notify();
                 }
             });
         })
         .detach();
+    }
+
+    fn sync_banner_auto_dismiss(&mut self, cx: &mut Context<Self>) {
+        if self.banner_info != self.last_seen_banner_info {
+            self.last_seen_banner_info = self.banner_info.clone();
+            self.banner_info_gen = self.banner_info_gen.wrapping_add(1);
+            if self.banner_info.is_some() {
+                let gen_id = self.banner_info_gen;
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(Duration::from_secs(5)).await;
+                    let _ = this.update(cx, |this, cx| {
+                        if this.banner_info_gen == gen_id && this.banner_info.is_some() {
+                            this.banner_info = None;
+                            this.last_seen_banner_info = None;
+                            cx.notify();
+                        }
+                    });
+                })
+                .detach();
+            }
+        }
+        if self.banner_error != self.last_seen_banner_error {
+            self.last_seen_banner_error = self.banner_error.clone();
+            self.banner_error_gen = self.banner_error_gen.wrapping_add(1);
+            if self.banner_error.is_some() {
+                let gen_id = self.banner_error_gen;
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(Duration::from_secs(5)).await;
+                    let _ = this.update(cx, |this, cx| {
+                        if this.banner_error_gen == gen_id && this.banner_error.is_some() {
+                            this.banner_error = None;
+                            this.last_seen_banner_error = None;
+                            cx.notify();
+                        }
+                    });
+                })
+                .detach();
+            }
+        }
     }
 
     fn handle_core_event(&mut self, event: CoreEvent, cx: &mut Context<Self>) {
@@ -4901,6 +4955,8 @@ impl Render for TermivexApp {
             });
             self.modal = Some(ActiveModal::AuthPrompt(AuthPromptModal { prompt, input }));
         }
+
+        self.sync_banner_auto_dismiss(cx);
 
         let active_tab_index = self
             .active_tab_id

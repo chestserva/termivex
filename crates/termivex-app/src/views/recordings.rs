@@ -1,7 +1,7 @@
 use crate::TermivexApp;
 use crate::theme::{
     self, ACCENT, ACCENT_SOFT, CANVAS, FAINT, FG, HdButtonExt as _, LINE, MUTED, OK, OK_SOFT, SOFT,
-    SURFACE, WARN, WARN_SOFT,
+    SURFACE,
 };
 use chrono::{DateTime, Local};
 use gpui_kit::assets::IconName;
@@ -14,20 +14,6 @@ use termivex_core::recording::{
     SessionRecorder, delete_recording, format_recording_timer, open_folder_in_file_manager,
 };
 use termivex_core::server_status::format_bytes_compact;
-
-fn recommended_asciinema_install_cmd() -> &'static str {
-    if cfg!(target_os = "macos") {
-        "brew install asciinema"
-    } else if cfg!(target_os = "windows") {
-        "pipx install asciinema"
-    } else if std::path::Path::new("/etc/arch-release").exists() {
-        "sudo pacman -S asciinema"
-    } else if std::path::Path::new("/etc/debian_version").exists() {
-        "sudo apt install asciinema"
-    } else {
-        "pipx install asciinema"
-    }
-}
 
 fn format_recorded_time(ts: Option<i64>) -> String {
     let Some(secs) = ts else {
@@ -53,7 +39,6 @@ impl TermivexApp {
             .to_string();
         let asciinema_ver = self.asciinema_version.clone();
         let has_asciinema = asciinema_ver.is_some();
-        let install_cmd = recommended_asciinema_install_cmd();
 
         div()
             .flex_1()
@@ -138,97 +123,6 @@ impl TermivexApp {
                     .flex()
                     .flex_col()
                     .gap_4()
-                    // Explicit warning when asciinema CLI is missing
-                    .when(!has_asciinema, |d| {
-                        d.child(
-                            div()
-                                .w_full()
-                                .min_w_0()
-                                .p_4()
-                                .rounded_xl()
-                                .bg(theme::hsla(WARN).opacity(0.14))
-                                .border_1()
-                                .border_color(theme::c(WARN))
-                                .flex()
-                                .flex_row()
-                                .items_start()
-                                .justify_between()
-                                .gap_3()
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .flex()
-                                        .flex_row()
-                                        .items_start()
-                                        .gap_2p5()
-                                        .child(div().flex_shrink_0().mt_0p5().child(theme::icon(
-                                            IconName::TriangleAlert,
-                                            16.0,
-                                            WARN_SOFT,
-                                        )))
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .flex()
-                                                .flex_col()
-                                                .gap_1()
-                                                .child(
-                                                    div()
-                                                        .text_sm()
-                                                        .font_weight(FontWeight::SEMIBOLD)
-                                                        .text_color(theme::c(WARN_SOFT))
-                                                        .child("`asciinema` command not found on PATH"),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .whitespace_normal()
-                                                        .text_xs()
-                                                        .text_color(theme::c(SOFT))
-                                                        .child(format!(
-                                                            "You can still record and replay .cast sessions directly inside Termivex (Built-in Replay). To play or export .cast files from your system terminal, install asciinema first: `{install_cmd}`."
-                                                        )),
-                                                ),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap_1p5()
-                                        .flex_shrink_0()
-                                        .child(
-                                            Button::new("rec-copy-install")
-                                                .hd_surface()
-                                                .hd_compact()
-                                                .icon(Icon::new(IconName::Copy))
-                                                .label("Copy Install Cmd")
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    let cmd = install_cmd.to_string();
-                                                    std::thread::spawn(move || {
-                                                        let _ = write_clipboard_text(cmd);
-                                                    });
-                                                    this.banner_info = Some(format!(
-                                                        "Copied `{install_cmd}` to clipboard."
-                                                    ));
-                                                    cx.notify();
-                                                })),
-                                        )
-                                        .child(
-                                            Button::new("rec-recheck-cli")
-                                                .hd_outline()
-                                                .hd_compact()
-                                                .icon(Icon::new(IconName::RefreshCw))
-                                                .label("Recheck")
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.refresh_recordings(cx);
-                                                })),
-                                        ),
-                                ),
-                        )
-                    })
                     // Storage location bar
                     .child(
                         div()

@@ -2,6 +2,23 @@
 
 All notable changes to **Termivex** will be documented in this file.
 
+## [0.3.4] - 2026-12-04
+
+Quality-of-life & reliability release polishing the 1-click updater, Windows fresh-install experience, and desktop notifications.
+
+### Added
+- **Parallel Multi-Connection Update Downloader (`termivex-updater`)**:
+  - Automatically probes GitHub Releases CDN for HTTP `Range` support and downloads release binaries over 6 independent concurrent TCP streams with per-chunk retry, live aggregate progress, automatic single-stream fallback, and streaming SHA-256 verification.
+  - Replaced the fixed 30-second total request timeout on binary downloads with `connect_timeout(30s)` + `read_timeout(60s)` so busy or slower connections never abort mid-download.
+- **Self-Contained Windows NSIS Installer (App-Local VC++ Runtime)**:
+  - Bundled official Microsoft Visual C++ CRT redistributable DLLs (`vcruntime140.dll`, `vcruntime140_1.dll`, `msvcp140.dll`) next to `termivex.exe` and `tvx.exe` so fresh Windows 10/11 installations launch out of the box without requiring a separate VC++ Redistributable install (still per-user, no UAC/admin prompt).
+- **Auto-Dismissing Notification Banners**:
+  - Top info and error banners now automatically dismiss after 5 seconds (with generation tracking so newer notifications are never cleared early), while keeping manual `Dismiss` and `Esc`.
+
+### Changed & Fixed
+- **Polite, Non-Technical Updater Notices**: Replaced raw HTTP/transport error strings in the Update modal with clear, gentle end-user messages (`Couldn't Complete Update` / `Try Again`).
+- **Cleaner Recordings UI**: Removed the redundant "`asciinema` command not found on PATH" warning banner from the Recordings view and Start Recording modal since Termivex provides native built-in recording and Replay.
+
 ## [0.3.3] - 2026-12-04
 
 Major feature release introducing **Bring-Your-Own AI Agent Harnesses**, a **Zero-Trust Local Agent Broker (`tvx` & `tvx mcp`)**, a native GPU-accelerated **AI Chat UI & Full-Screen Agents Mode**, a **Universal Slash Command & Live `/mcp` System**, and a **True 1-Click Arch Linux / Omarchy Polkit Updater**.

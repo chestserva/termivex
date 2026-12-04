@@ -3218,9 +3218,14 @@ impl TermivexApp {
                             Some((file_path.clone(), command_hint.clone())),
                             false,
                         ),
-                        UpdaterUiState::Error(e) => {
-                            ("Update Error".into(), e.clone(), None, None, None, true)
-                        }
+                        UpdaterUiState::Error(e) => (
+                            "Couldn't Complete Update".into(),
+                            e.clone(),
+                            None,
+                            None,
+                            None,
+                            true,
+                        ),
                         UpdaterUiState::Idle => (
                             "Termivex is Up to Date".into(),
                             format!(
@@ -3345,11 +3350,17 @@ impl TermivexApp {
                                 )
                             })
                             .when(show_retry, |d| {
+                                let retry_label =
+                                    if matches!(self.updater_state, UpdaterUiState::Error(_)) {
+                                        "Try Again"
+                                    } else {
+                                        "Check Again"
+                                    };
                                 d.child(
                                     Button::new("upd-check-again")
                                         .secondary()
                                         .small()
-                                        .label("Check Again")
+                                        .label(retry_label)
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.check_github_updates(cx);
                                         })),
@@ -5396,38 +5407,7 @@ impl TermivexApp {
                             .child(field_group(
                                 "Output .cast File Path (automatically listed in Recordings sidebar)",
                                 theme::clean_input(&cr.output_path),
-                            ))
-                            .when(self.asciinema_version.is_none(), |d| {
-                                d.child(
-                                    div()
-                                        .w_full()
-                                        .min_w_0()
-                                        .px_3()
-                                        .py_2()
-                                        .rounded_lg()
-                                        .bg(theme::c(CHROME))
-                                        .border_1()
-                                        .border_color(theme::c(LINE))
-                                        .flex()
-                                        .flex_row()
-                                        .items_start()
-                                        .gap_2()
-                                        .child(div().flex_shrink_0().mt_0p5().child(theme::icon(
-                                            IconName::Info,
-                                            14.0,
-                                            INFO_SOFT,
-                                        )))
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .whitespace_normal()
-                                                .text_xs()
-                                                .text_color(theme::c(MUTED))
-                                                .child("`asciinema` CLI is not installed on PATH — you can still replay saved recordings directly inside Termivex from the Recordings sidebar tab."),
-                                        ),
-                                )
-                            }),
+                            )),
                     )
                     .child(
                         div()

@@ -97,11 +97,47 @@ jobs:
             $makensis = "C:\Program Files (x86)\NSIS\makensis.exe"
           }
           $root = (Get-Location).Path
+
+          # Stage official Microsoft VC++ CRT DLLs for app-local deployment so fresh
+          # Windows 10/11 PCs without VC++ Redistributable never hit "VCRUNTIME140.dll not found".
+          $vcrtStage = Join-Path $root "target\release\vcruntime"
+          New-Item -ItemType Directory -Force -Path $vcrtStage | Out-Null
+          $crtDirs = @()
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          if (Test-Path $vswhere) {
+            $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+            if ($vsPath) {
+              $crtDirs += Get-ChildItem -Path (Join-Path $vsPath "VC\Redist\MSVC") -Directory -Recurse -ErrorAction SilentlyContinue |
+                Where-Object { $_.FullName -match '\\x64\\Microsoft\.VC\d+\.CRT$' } |
+                Sort-Object FullName -Descending |
+                Select-Object -ExpandProperty FullName
+            }
+          }
+          $crtDirs += "C:\Windows\System32"
+
+          $requiredDlls = @("vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll")
+          foreach ($dll in $requiredDlls) {
+            $found = $null
+            foreach ($dir in $crtDirs) {
+              $cand = Join-Path $dir $dll
+              if (Test-Path $cand) {
+                $found = $cand
+                break
+              }
+            }
+            if (-not $found) {
+              throw "Required VC++ runtime DLL not found: $dll"
+            }
+            Copy-Item -Force $found (Join-Path $vcrtStage $dll)
+            Write-Host "Bundling $dll from $found"
+          }
+
           $outFile = Join-Path $root "Termivex-$version-windows-x86_64-setup.exe"
           & $makensis `
             "/DAPP_VERSION=$version" `
             "/DBIN_PATH=$(Join-Path $root 'target\release\termivex.exe')" `
             "/DTVX_PATH=$(Join-Path $root 'target\release\tvx.exe')" `
+            "/DVCRT_DIR=$vcrtStage" `
             "/DICON_PATH=$(Join-Path $root 'assets\icons\icon.ico')" `
             "/DLICENSE_PATH=$(Join-Path $root 'LICENSE')" `
             "/DREADME_PATH=$(Join-Path $root 'README.md')" `
