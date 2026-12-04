@@ -1,8 +1,8 @@
 use crate::TermivexApp;
 use crate::app_models::ActiveModal;
 use crate::theme::{
-    self, ACCENT, ACCENT_SOFT, CANVAS, CHROME, FG, INFO_SOFT, LINE, MUTED, OK, RAISED, SOFT,
-    SURFACE, WARN,
+    self, ACCENT, ACCENT_SOFT, CANVAS, CHROME, FG, HdButtonExt as _, INFO_SOFT, LINE, MUTED, OK,
+    RAISED, SOFT, SURFACE, WARN,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -890,12 +890,12 @@ impl TermivexApp {
                                             .flex()
                                             .flex_row()
                                             .flex_shrink_0()
-                                            .gap_1()
+                                            .gap_1p5()
                                             .when_some(local_parent, |d, parent| {
                                                 d.child(
                                                     Button::new("sftp-local-up")
-                                                        .ghost()
-                                                        .xsmall()
+                                                        .hd_outline()
+                                                        .hd_compact()
                                                         .icon(Icon::new(IconName::ArrowUp))
                                                         .label("Up")
                                                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -906,7 +906,7 @@ impl TermivexApp {
                                             .child(
                                                 Button::new("sftp-upload-btn")
                                                     .primary()
-                                                    .xsmall()
+                                                    .hd_compact()
                                                     .icon(Icon::new(IconName::Upload))
                                                     .label("Upload")
                                                     .on_click(cx.listener(|this, _, _, cx| {
@@ -1066,11 +1066,11 @@ impl TermivexApp {
                                             .flex()
                                             .flex_row()
                                             .flex_shrink_0()
-                                            .gap_1()
+                                            .gap_1p5()
                                             .child(
                                                 Button::new("sftp-remote-up")
-                                                    .ghost()
-                                                    .xsmall()
+                                                    .hd_outline()
+                                                    .hd_compact()
                                                     .icon(Icon::new(IconName::ArrowUp))
                                                     .label("Up")
                                                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -1083,7 +1083,7 @@ impl TermivexApp {
                                             .child(
                                                 Button::new("sftp-download-btn")
                                                     .primary()
-                                                    .xsmall()
+                                                    .hd_compact()
                                                     .icon(Icon::new(IconName::Download))
                                                     .label("Download")
                                                     .on_click(cx.listener(|this, _, _, cx| {
@@ -1110,8 +1110,8 @@ impl TermivexApp {
                                     ))
                                     .child(
                                         Button::new("sftp-mkdir-remote")
-                                            .secondary()
-                                            .xsmall()
+                                            .hd_surface()
+                                            .hd_compact()
                                             .icon(Icon::new(IconName::FolderPlus))
                                             .label("New Folder")
                                             .on_click(cx.listener(|this, _, window, cx| {

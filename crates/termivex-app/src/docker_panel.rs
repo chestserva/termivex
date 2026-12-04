@@ -4,13 +4,13 @@
 //! container shells in a new terminal tab.
 
 use crate::theme::{
-    self, ACCENT, ACCENT_SOFT, CANVAS, CHROME, DANGER, DANGER_SOFT, FAINT, FG, INFO_SOFT, LINE,
-    LINE_SUBTLE, MUTED, OK, OK_SOFT, SOFT, SURFACE, WARN, WARN_SOFT,
+    self, ACCENT, ACCENT_SOFT, CANVAS, CHROME, DANGER, DANGER_SOFT, FAINT, FG, HdButtonExt as _,
+    INFO_SOFT, LINE, LINE_SUBTLE, MUTED, OK, OK_SOFT, SOFT, SURFACE, WARN, WARN_SOFT,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::InputState;
-use gpui_kit::component::{Disableable as _, Icon, Sizable as _};
+use gpui_kit::component::{Disableable as _, Icon};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::collections::VecDeque;
@@ -491,8 +491,8 @@ impl Render for DockerPanelView {
                     )
                     .child(
                         Button::new("docker-refresh-btn")
-                            .ghost()
-                            .xsmall()
+                            .hd_outline()
+                            .hd_compact()
                             .disabled(busy)
                             .icon(Icon::new(IconName::RefreshCw))
                             .label(if self.loading {
@@ -543,7 +543,7 @@ impl Render for DockerPanelView {
                                             } else {
                                                 gpui_kit::component::button::ButtonVariant::Ghost
                                             })
-                                            .xsmall()
+                                            .hd_compact()
                                             .w_full()
                                             .label(lbl)
                                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -596,8 +596,8 @@ impl Render for DockerPanelView {
                                 .gap_1p5()
                                 .child(
                                     Button::new("dock-confirm-cancel")
-                                        .ghost()
-                                        .xsmall()
+                                        .hd_outline()
+                                        .hd_compact()
                                         .label("Cancel")
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.pending_confirm = None;
@@ -611,7 +611,7 @@ impl Render for DockerPanelView {
                                         } else {
                                             gpui_kit::component::button::ButtonVariant::Primary
                                         })
-                                        .xsmall()
+                                        .hd_compact()
                                         .label(action.label())
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.run_confirmed_action(
@@ -665,8 +665,8 @@ impl Render for DockerPanelView {
                         .when(is_perm, |d| {
                             d.child(
                                 Button::new("dock-copy-usermod")
-                                    .secondary()
-                                    .xsmall()
+                                    .hd_surface()
+                                    .hd_compact()
                                     .icon(Icon::new(IconName::Copy))
                                     .label("Copy `sudo usermod -aG docker $USER`")
                                     .on_click(cx.listener(|this, _, _, cx| {
@@ -816,7 +816,7 @@ impl Render for DockerPanelView {
                                     .flex_row()
                                     .flex_wrap()
                                     .items_center()
-                                    .gap_1()
+                                    .gap_1p5()
                                     .child(
                                         Button::new(SharedString::from(format!(
                                             "dock-logs-{}",
@@ -827,7 +827,10 @@ impl Render for DockerPanelView {
                                         } else {
                                             gpui_kit::component::button::ButtonVariant::Secondary
                                         })
-                                        .xsmall()
+                                        .when(!logs_active, |b| {
+                                            b.border_1().border_color(theme::c(theme::LINE_STRONG))
+                                        })
+                                        .hd_compact()
                                         .icon(Icon::new(IconName::ScrollText))
                                         .label("Logs")
                                         .on_click(
@@ -854,8 +857,8 @@ impl Render for DockerPanelView {
                                                 "dock-exec-{}",
                                                 c.short_id
                                             )))
-                                            .secondary()
-                                            .xsmall()
+                                            .hd_surface()
+                                            .hd_compact()
                                             .icon(Icon::new(IconName::Terminal))
                                             .label("Exec")
                                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -875,8 +878,8 @@ impl Render for DockerPanelView {
                                                 "dock-restart-{}",
                                                 c.short_id
                                             )))
-                                            .ghost()
-                                            .xsmall()
+                                            .hd_outline()
+                                            .hd_compact()
                                             .disabled(busy)
                                             .label("Restart")
                                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -893,8 +896,8 @@ impl Render for DockerPanelView {
                                                 "dock-stop-{}",
                                                 c.short_id
                                             )))
-                                            .ghost()
-                                            .xsmall()
+                                            .hd_outline()
+                                            .hd_compact()
                                             .disabled(busy)
                                             .label("Stop")
                                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -914,7 +917,7 @@ impl Render for DockerPanelView {
                                                 c.short_id
                                             )))
                                             .primary()
-                                            .xsmall()
+                                            .hd_compact()
                                             .disabled(busy)
                                             .label("Start")
                                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -987,8 +990,8 @@ impl Render for DockerPanelView {
                                         .gap_1()
                                         .child(
                                             Button::new("dock-logs-clear")
-                                                .ghost()
-                                                .xsmall()
+                                                .hd_outline()
+                                                .hd_compact()
                                                 .label("Clear")
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     if let Some(ref mut l) = this.live_logs {
@@ -1000,7 +1003,7 @@ impl Render for DockerPanelView {
                                         .child(
                                             Button::new("dock-logs-close")
                                                 .ghost()
-                                                .xsmall()
+                                                .hd_icon()
                                                 .icon(Icon::new(IconName::X))
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     this.stop_logs(cx);

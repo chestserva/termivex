@@ -1,8 +1,8 @@
 use crate::TermivexApp;
 use crate::app_models::{ActiveModal, KeyExportFormModal, KeyGenFormModal, KeyImportFormModal};
 use crate::theme::{
-    self, ACCENT, ACCENT_SOFT, CANVAS, CHROME, FG, INFO_SOFT, LINE, MUTED, OK, OK_SOFT, SOFT,
-    SURFACE,
+    self, ACCENT, ACCENT_SOFT, CANVAS, CHROME, FG, HdButtonExt as _, INFO_SOFT, LINE, MUTED, OK,
+    OK_SOFT, SOFT, SURFACE,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -191,8 +191,8 @@ impl TermivexApp {
                                     )
                                     .child(
                                         Button::new("refresh-ssh-agent")
-                                            .ghost()
-                                            .xsmall()
+                                            .hd_outline()
+                                            .hd_compact()
                                             .icon(Icon::new(IconName::RefreshCw))
                                             .label("Refresh")
                                             .on_click(cx.listener(|this, _, _, cx| {
@@ -371,7 +371,7 @@ impl TermivexApp {
                                         .child(
                                             Button::new("empty-gen-key")
                                                 .primary()
-                                                .xsmall()
+                                                .hd_compact()
                                                 .icon(Icon::new(IconName::Plus))
                                                 .label("Generate Key")
                                                 .on_click(cx.listener(|this, _, window, cx| {
@@ -432,8 +432,8 @@ impl TermivexApp {
                                                     .gap_1p5()
                                                     .child(
                                                         Button::new(SharedString::from(format!("copy-pub-{}", k.id)))
-                                                            .secondary()
-                                                            .xsmall()
+                                                            .hd_surface()
+                                                            .hd_compact()
                                                             .icon(Icon::new(IconName::Copy))
                                                             .label("Copy Public Key")
                                                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -447,8 +447,8 @@ impl TermivexApp {
                                                     )
                                                     .child(
                                                         Button::new(SharedString::from(format!("exp-key-{}", k.id)))
-                                                            .ghost()
-                                                            .xsmall()
+                                                            .hd_outline()
+                                                            .hd_compact()
                                                             .label("Export")
                                                             .on_click(cx.listener(move |this, _, window, cx| {
                                                                 this.open_key_export_modal(
@@ -460,8 +460,8 @@ impl TermivexApp {
                                                     )
                                                     .child(
                                                         Button::new(SharedString::from(format!("del-key-{}", k.id)))
-                                                            .ghost()
-                                                            .xsmall()
+                                                            .hd_outline()
+                                                            .hd_compact()
                                                             .label("Delete")
                                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                                 if let Err(e) = this.core.db.delete_ssh_key(&del_id) {
@@ -539,8 +539,8 @@ impl TermivexApp {
                                     )
                                     .child(
                                         Button::new(SharedString::from(format!("rm-kh-{}-{}-{}", kh.host, kh.port, kh.algorithm)))
-                                            .ghost()
-                                            .xsmall()
+                                            .hd_outline()
+                                            .hd_compact()
                                             .label("Revoke")
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 let _ = this.core.db.delete_known_host(&host, port, &alg);

@@ -1,7 +1,8 @@
 use crate::TermivexApp;
 use crate::app_models::{ActiveModal, ForwardFormModal};
 use crate::theme::{
-    self, ACCENT_SOFT, CANVAS, CHROME, DANGER_SOFT, FG, LINE, MUTED, OK, SOFT, SURFACE,
+    self, ACCENT_SOFT, CANVAS, CHROME, DANGER_SOFT, FG, HdButtonExt as _, LINE, MUTED, OK, SOFT,
+    SURFACE,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -257,7 +258,7 @@ impl TermivexApp {
                                             } else {
                                                 gpui_kit::component::button::ButtonVariant::Primary
                                             })
-                                            .xsmall()
+                                            .hd_compact()
                                             .icon(Icon::new(if is_active {
                                                 IconName::Square
                                             } else {
@@ -270,8 +271,8 @@ impl TermivexApp {
                                     )
                                     .child(
                                         Button::new(SharedString::from(format!("pf-del-{}", rule.id)))
-                                            .ghost()
-                                            .xsmall()
+                                            .hd_outline()
+                                            .hd_compact()
                                             .label("Delete")
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 let _ = this.core.forward.stop_forward(&id_del);

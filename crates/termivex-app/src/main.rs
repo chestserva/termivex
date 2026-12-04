@@ -57,6 +57,7 @@ use termivex_updater::{
     GitHubUpdater, InstallOutcome, ReleaseInfo, UpdateCheckResult, cleanup_stale_update_files,
     install_and_relaunch,
 };
+use theme::HdButtonExt as _;
 use uuid::Uuid;
 
 pub struct TermivexApp {
@@ -3554,8 +3555,8 @@ impl TermivexApp {
                                                         "reconn-cancel-{}",
                                                         pane.id
                                                     )))
-                                                    .ghost()
-                                                    .xsmall()
+                                                    .hd_outline()
+                                                    .hd_compact()
                                                     .label("Cancel")
                                                     .on_click(cx.listener(move |this, _, _, cx| {
                                                         this.cancel_pane_reconnect(
@@ -3571,7 +3572,7 @@ impl TermivexApp {
                                                         pane.id
                                                     )))
                                                     .primary()
-                                                    .xsmall()
+                                                    .hd_compact()
                                                     .icon(Icon::new(IconName::RefreshCw))
                                                     .label("Retry Now")
                                                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -3756,14 +3757,14 @@ impl TermivexApp {
                             .flex_row()
                             .flex_wrap()
                             .items_center()
-                            .gap_1()
+                            .gap_1p5()
                             .when(can_manual_reconnect, |d| {
                                 d.child(
                                     Button::new(SharedString::from(format!(
                                         "ws-reconn-{pane_id_reconn}"
                                     )))
                                     .primary()
-                                    .xsmall()
+                                    .hd_compact()
                                     .icon(Icon::new(IconName::RefreshCw))
                                     .label("Reconnect")
                                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -3778,7 +3779,7 @@ impl TermivexApp {
                             .child(
                                 Button::new("ws-split-h")
                                     .ghost()
-                                    .xsmall()
+                                    .hd_compact()
                                     .icon(Icon::new(IconName::Columns2))
                                     .label("Split →")
                                     .on_click(cx.listener(move |this, _, window, cx| {
@@ -3793,7 +3794,7 @@ impl TermivexApp {
                             .child(
                                 Button::new("ws-split-v")
                                     .ghost()
-                                    .xsmall()
+                                    .hd_compact()
                                     .icon(Icon::new(IconName::Rows2))
                                     .label("Split ↓")
                                     .on_click(cx.listener(move |this, _, window, cx| {
@@ -3808,7 +3809,7 @@ impl TermivexApp {
                             .child(
                                 Button::new("ws-split-host")
                                     .ghost()
-                                    .xsmall()
+                                    .hd_compact()
                                     .icon(Icon::new(IconName::Server))
                                     .label("Split Host")
                                     .on_click(cx.listener(move |this, _, window, cx| {
@@ -3830,7 +3831,10 @@ impl TermivexApp {
                                     } else {
                                         gpui_kit::component::button::ButtonVariant::Secondary
                                     })
-                                    .xsmall()
+                                    .when(!bcast_enabled, |b| {
+                                        b.border_1().border_color(theme::c(theme::LINE_STRONG))
+                                    })
+                                    .hd_compact()
                                     .icon(Icon::new(IconName::Radio))
                                     .label(if bcast_enabled {
                                         format!("Broadcast ({bcast_count})")
@@ -3846,7 +3850,7 @@ impl TermivexApp {
                                 d.child(
                                     Button::new("ws-find")
                                         .ghost()
-                                        .xsmall()
+                                        .hd_compact()
                                         .icon(Icon::new(IconName::Search))
                                         .label("Find")
                                         .on_click(cx.listener(move |_, _, window, cx| {
@@ -3858,7 +3862,7 @@ impl TermivexApp {
                                 d.child(
                                     Button::new("ws-paste")
                                         .ghost()
-                                        .xsmall()
+                                        .hd_compact()
                                         .icon(Icon::new(IconName::Clipboard))
                                         .label("Paste")
                                         .on_click(cx.listener(move |_, _, _, cx| {
@@ -3870,7 +3874,7 @@ impl TermivexApp {
                                 d.child(
                                     Button::new("ws-clear")
                                         .ghost()
-                                        .xsmall()
+                                        .hd_compact()
                                         .icon(Icon::new(IconName::Eraser))
                                         .label("Clear")
                                         .on_click(cx.listener(move |_, _, _, cx| {
@@ -3881,7 +3885,7 @@ impl TermivexApp {
                             .child(if let Some(secs) = focused_rec_elapsed {
                                 Button::new(SharedString::from(format!("ws-rec-{tab_id_rec}")))
                                     .danger()
-                                    .xsmall()
+                                    .hd_compact()
                                     .icon(Icon::new(IconName::Video))
                                     .label(format!("REC · {}", format_recording_timer(secs)))
                                     .on_click(cx.listener(move |this, _, window, cx| {
@@ -3890,7 +3894,7 @@ impl TermivexApp {
                             } else {
                                 Button::new(SharedString::from(format!("ws-rec-{tab_id_rec}")))
                                     .ghost()
-                                    .xsmall()
+                                    .hd_compact()
                                     .icon(Icon::new(IconName::Video))
                                     .label("Record")
                                     .on_click(cx.listener(move |this, _, window, cx| {
@@ -3901,7 +3905,7 @@ impl TermivexApp {
                                 d.child(
                                     Button::new("ws-save-project")
                                         .ghost()
-                                        .xsmall()
+                                        .hd_compact()
                                         .icon(Icon::new(IconName::FolderPlus))
                                         .label("Save Project")
                                         .on_click(cx.listener(move |this, _, window, cx| {
@@ -3925,7 +3929,10 @@ impl TermivexApp {
                                     } else {
                                         gpui_kit::component::button::ButtonVariant::Secondary
                                     })
-                                    .xsmall()
+                                    .when(!docker_open, |b| {
+                                        b.border_1().border_color(theme::c(theme::LINE_STRONG))
+                                    })
+                                    .hd_compact()
                                     .icon(Icon::new(IconName::Box))
                                     .label("Docker")
                                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -3940,7 +3947,10 @@ impl TermivexApp {
                                     } else {
                                         gpui_kit::component::button::ButtonVariant::Secondary
                                     })
-                                    .xsmall()
+                                    .when(!files_open, |b| {
+                                        b.border_1().border_color(theme::c(theme::LINE_STRONG))
+                                    })
+                                    .hd_compact()
                                     .icon(Icon::new(IconName::FolderOpen))
                                     .label("Files")
                                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -4004,7 +4014,7 @@ impl TermivexApp {
                         .child(
                             Button::new("ws-bcast-stop-banner")
                                 .danger()
-                                .xsmall()
+                                .hd_compact()
                                 .icon(Icon::new(IconName::X))
                                 .label("Stop Broadcast (Ctrl+Shift+I)")
                                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -4450,7 +4460,7 @@ impl Render for TermivexApp {
                     .child(
                         Button::new("top-new-local-tab")
                             .ghost()
-                            .xsmall()
+                            .hd_icon()
                             .icon(Icon::new(IconName::Plus))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.open_local_shell_tab(None, None, None, window, cx);
@@ -4519,7 +4529,7 @@ impl Render for TermivexApp {
                         .child(
                             Button::new("dismiss-err")
                                 .ghost()
-                                .xsmall()
+                                .hd_compact()
                                 .label("Dismiss")
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.banner_error = None;
@@ -4546,7 +4556,7 @@ impl Render for TermivexApp {
                         .child(
                             Button::new("dismiss-info")
                                 .ghost()
-                                .xsmall()
+                                .hd_compact()
                                 .label("Dismiss")
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.banner_info = None;

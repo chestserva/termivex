@@ -1,7 +1,8 @@
 use crate::TermivexApp;
 use crate::app_models::{ActiveModal, GroupFormModal, HostFormModal, NavSection};
 use crate::theme::{
-    self, ACCENT, ACCENT_SOFT, CANVAS, CHROME, FAINT, FG, INFO_SOFT, LINE, MUTED, RAISED, SURFACE,
+    self, ACCENT, ACCENT_SOFT, CANVAS, CHROME, FAINT, FG, HdButtonExt as _, INFO_SOFT, LINE, MUTED,
+    RAISED, SURFACE,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -836,7 +837,7 @@ impl TermivexApp {
                                                                                 ),
                                                                             )
                                                                             .ghost()
-                                                                            .xsmall()
+                                                                            .hd_icon()
                                                                             .icon(Icon::new(
                                                                                 IconName::Pencil,
                                                                             ))
@@ -866,7 +867,7 @@ impl TermivexApp {
                                                                                 ),
                                                                             )
                                                                             .ghost()
-                                                                            .xsmall()
+                                                                            .hd_icon()
                                                                             .icon(Icon::new(
                                                                                 IconName::Trash,
                                                                             ))

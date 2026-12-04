@@ -1,6 +1,8 @@
 use crate::TermivexApp;
 use crate::app_models::{ActiveModal, ProjectFormModal};
-use crate::theme::{self, ACCENT, CANVAS, CHROME, FG, LINE, MUTED, SOFT, SURFACE};
+use crate::theme::{
+    self, ACCENT, CANVAS, CHROME, FG, HdButtonExt as _, LINE, MUTED, SOFT, SURFACE,
+};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::InputState;
@@ -232,7 +234,7 @@ impl TermivexApp {
                                                     proj.id
                                                 )))
                                                 .ghost()
-                                                .xsmall()
+                                                .hd_icon()
                                                 .icon(Icon::new(IconName::Pencil))
                                                 .on_click(cx.listener(
                                                     move |this, _, window, cx| {
@@ -252,7 +254,7 @@ impl TermivexApp {
                                                     proj.id
                                                 )))
                                                 .ghost()
-                                                .xsmall()
+                                                .hd_icon()
                                                 .icon(Icon::new(IconName::Trash))
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     cx.stop_propagation();

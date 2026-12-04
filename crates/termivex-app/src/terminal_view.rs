@@ -1,9 +1,11 @@
 //! Native GPU-accelerated Terminal Emulator view powered by `termivex-terminal` (`alacritty_terminal`).
 
-use crate::theme::{self, ACCENT, ACCENT_SOFT, CANVAS, CHROME, FG, LINE, MUTED, RAISED, SURFACE};
+use crate::theme::{
+    self, ACCENT, ACCENT_SOFT, CANVAS, CHROME, FG, HdButtonExt as _, LINE, MUTED, RAISED, SURFACE,
+};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::Sizable as _;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::Button;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -922,8 +924,8 @@ impl Render for TerminalView {
                             Button::new(SharedString::from(format!(
                                 "close-term-search-{view_id:?}"
                             )))
-                            .ghost()
-                            .xsmall()
+                            .hd_outline()
+                            .hd_compact()
                             .label("Close")
                             .on_click(cx.listener(
                                 |this, _, window, cx| {

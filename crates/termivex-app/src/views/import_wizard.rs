@@ -3,8 +3,8 @@
 use crate::TermivexApp;
 use crate::app_models::{ActiveModal, ImportHostsModal, ImportWizardStep};
 use crate::theme::{
-    self, ACCENT, ACCENT_SOFT, CANVAS, CHROME, DANGER, DANGER_SOFT, FG, INFO_SOFT, LINE, MUTED, OK,
-    OK_SOFT, RAISED, SOFT, SURFACE, WARN, WARN_SOFT,
+    self, ACCENT, ACCENT_SOFT, CANVAS, CHROME, DANGER, DANGER_SOFT, FG, HdButtonExt as _,
+    INFO_SOFT, LINE, MUTED, OK, OK_SOFT, RAISED, SOFT, SURFACE, WARN, WARN_SOFT,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -491,8 +491,8 @@ impl TermivexApp {
                             .gap_1p5()
                             .child(
                                 Button::new("imp-sel-new")
-                                    .ghost()
-                                    .xsmall()
+                                    .hd_outline()
+                                    .hd_compact()
                                     .label("Select New")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         if let Some(ActiveModal::ImportHosts(modal)) =
@@ -509,8 +509,8 @@ impl TermivexApp {
                             )
                             .child(
                                 Button::new("imp-desel-all")
-                                    .ghost()
-                                    .xsmall()
+                                    .hd_outline()
+                                    .hd_compact()
                                     .label("Clear")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         if let Some(ActiveModal::ImportHosts(modal)) =

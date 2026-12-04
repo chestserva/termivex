@@ -1,9 +1,10 @@
 //! Warm-dark Termivex design tokens, GPUI Kit theme sync, and shared UI primitives.
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::Icon;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
 use gpui_kit::component::theme::{Theme, ThemeMode};
+use gpui_kit::component::{Icon, Sizable as _};
 use gpui_kit::{
     App, Entity, FontWeight, Hsla, IntoElement, ParentElement, Rgba, SharedString, Styled, Window,
     div, px, rgb,
@@ -79,6 +80,7 @@ pub const RAISED_2: u32 = 0x403e3a; // stronger hover / active pills
 
 pub const LINE_SUBTLE: u32 = 0x2d2c29;
 pub const LINE: u32 = 0x3a3834;
+pub const LINE_STRONG: u32 = 0x4a4741;
 
 pub const FG: u32 = 0xf2f0e8;
 pub const SOFT: u32 = 0xcfcbc1;
@@ -118,6 +120,62 @@ pub fn rgb_bytes(bytes: [u8; 3]) -> Rgba {
 /// Crisp monochrome Lucide SVG icon helper (never uses color emojis).
 pub fn icon(name: IconName, size_px: f32, color: u32) -> impl IntoElement {
     Icon::new(name).size(px(size_px)).text_color(c(color))
+}
+
+/// Standardized HD Termivex button styling (replaces cramped 20px `.xsmall()` pills).
+pub trait HdButtonExt: Sized {
+    /// 32px standard action button (page headers, modal footers, primary CTAs).
+    fn hd(self) -> Self;
+    /// 28px crisp compact action button (cards, toolbars, side panels, banners).
+    fn hd_compact(self) -> Self;
+    /// 28x28 crisp icon-only button (copy, edit, delete, close).
+    fn hd_icon(self) -> Self;
+    /// Elevated secondary button with crisp 1px hairline border.
+    fn hd_surface(self) -> Self;
+    /// Subtle hairline-outlined ghost button for secondary card/toolbar actions.
+    fn hd_outline(self) -> Self;
+}
+
+impl HdButtonExt for Button {
+    fn hd(self) -> Self {
+        self.small()
+            .h(px(32.))
+            .px_3p5()
+            .rounded_lg()
+            .font_weight(FontWeight::MEDIUM)
+            .cursor_pointer()
+    }
+
+    fn hd_compact(self) -> Self {
+        self.small()
+            .h(px(28.))
+            .px_2p5()
+            .rounded_md()
+            .font_weight(FontWeight::MEDIUM)
+            .cursor_pointer()
+    }
+
+    fn hd_icon(self) -> Self {
+        self.small()
+            .w(px(28.))
+            .h(px(28.))
+            .rounded_md()
+            .cursor_pointer()
+    }
+
+    fn hd_surface(self) -> Self {
+        self.secondary()
+            .border_1()
+            .border_color(c(LINE_STRONG))
+            .cursor_pointer()
+    }
+
+    fn hd_outline(self) -> Self {
+        self.ghost()
+            .border_1()
+            .border_color(c(LINE))
+            .cursor_pointer()
+    }
 }
 
 /// Clean single-bordered form input (roomy 38px height, dark well, zero double focus-ring).
@@ -302,6 +360,9 @@ pub fn apply_termivex_theme(window: Option<&mut Window>, cx: &mut App) {
         theme.mono_font_family = mono;
         theme.font_size = px(14.0);
         theme.mono_font_size = px(13.5);
+        theme.radius = px(6.0);
+        theme.radius_lg = px(10.0);
+        theme.shadow = false;
 
         theme.background = hsla(CANVAS);
         theme.foreground = hsla(FG);

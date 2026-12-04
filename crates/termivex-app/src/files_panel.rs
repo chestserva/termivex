@@ -2,7 +2,8 @@
 //! Uses `gpui-component`'s native `Editor` with tree-sitter syntax highlighting.
 
 use crate::theme::{
-    self, ACCENT, ACCENT_SOFT, CANVAS, CHROME, DANGER_SOFT, FG, LINE, MUTED, OK, RAISED, SURFACE,
+    self, ACCENT, ACCENT_SOFT, CANVAS, CHROME, DANGER_SOFT, FG, HdButtonExt as _, LINE, MUTED, OK,
+    RAISED, SURFACE,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -513,7 +514,7 @@ impl Render for FilesPanelView {
                         .child(
                             Button::new("files-create-ok")
                                 .primary()
-                                .xsmall()
+                                .hd_compact()
                                 .label(if kind == "dir" {
                                     "Create Dir"
                                 } else {
@@ -715,7 +716,7 @@ impl Render for FilesPanelView {
                                     div().flex().flex_row().gap_1().px_2().child(
                                         Button::new("files-save-btn")
                                             .primary()
-                                            .xsmall()
+                                            .hd_compact()
                                             .icon(Icon::new(IconName::Save))
                                             .label("Save")
                                             .on_click(cx.listener(|this, _, _, cx| {
@@ -750,7 +751,7 @@ impl Render for FilesPanelView {
                                         .child(
                                             Button::new("files-force-save")
                                                 .danger()
-                                                .xsmall()
+                                                .hd_compact()
                                                 .label("Overwrite Anyway")
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     this.save_active(true, cx);

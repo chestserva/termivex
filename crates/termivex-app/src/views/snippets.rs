@@ -1,8 +1,8 @@
 use crate::TermivexApp;
 use crate::app_models::{ActiveModal, MultiHostSnippetResult, SnippetFormModal, SnippetRunModal};
 use crate::theme::{
-    self, ACCENT, ACCENT_SOFT, CANVAS, CHROME, DANGER, DANGER_SOFT, FAINT, FG, INFO_SOFT, LINE,
-    MUTED, OK, OK_SOFT, SOFT, SURFACE,
+    self, ACCENT, ACCENT_SOFT, CANVAS, CHROME, DANGER, DANGER_SOFT, FAINT, FG, HdButtonExt as _,
+    INFO_SOFT, LINE, MUTED, OK, OK_SOFT, SOFT, SURFACE,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
@@ -279,7 +279,7 @@ impl TermivexApp {
                     .child(
                         Button::new("sn-run-x")
                             .ghost()
-                            .xsmall()
+                            .hd_icon()
                             .icon(Icon::new(IconName::X))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.modal = None;
@@ -473,8 +473,8 @@ impl TermivexApp {
                                             let ids_toggle = all_ids.clone();
                                             d.child(
                                                 Button::new("sn-toggle-all-hosts")
-                                                    .ghost()
-                                                    .xsmall()
+                                                    .hd_outline()
+                                                    .hd_compact()
                                                     .label(if all_selected {
                                                         "Clear All"
                                                     } else {
@@ -721,7 +721,7 @@ impl TermivexApp {
                                                                     ),
                                                                 ))
                                                                 .ghost()
-                                                                .xsmall()
+                                                                .hd_icon()
                                                                 .icon(Icon::new(IconName::Copy))
                                                                 .on_click(cx.listener(
                                                                     move |this, _, _, cx| {
@@ -789,8 +789,8 @@ impl TermivexApp {
                     .bg(theme::c(CHROME))
                     .child(
                         Button::new("sn-run-cancel")
-                            .ghost()
-                            .small()
+                            .hd_outline()
+                            .hd()
                             .label("Close")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.modal = None;
@@ -800,7 +800,7 @@ impl TermivexApp {
                     .child(if multi {
                         Button::new("sn-run-multi-go")
                             .primary()
-                            .small()
+                            .hd()
                             .icon(Icon::new(IconName::Play))
                             .label(if running {
                                 "Running…".into()
@@ -814,7 +814,7 @@ impl TermivexApp {
                     } else {
                         Button::new("sn-run-term-go")
                             .primary()
-                            .small()
+                            .hd()
                             .icon(Icon::new(IconName::Play))
                             .label("Run in Terminal")
                             .disabled(!has_terminal)
@@ -859,7 +859,7 @@ impl TermivexApp {
                     .child(
                         Button::new("new-snippet-btn")
                             .primary()
-                            .small()
+                            .hd()
                             .icon(Icon::new(IconName::Plus))
                             .label("New Snippet")
                             .on_click(cx.listener(|this, _, window, cx| {
@@ -975,14 +975,14 @@ impl TermivexApp {
                                                     .flex_row()
                                                     .items_center()
                                                     .flex_shrink_0()
-                                                    .gap_0p5()
+                                                    .gap_1p5()
                                                     .when(has_terminal || var_count > 0, |d| {
                                                         d.child(
                                                             Button::new(SharedString::from(
                                                                 format!("run-sn-{}", sn.id),
                                                             ))
-                                                            .ghost()
-                                                            .xsmall()
+                                                            .primary()
+                                                            .hd_icon()
                                                             .icon(Icon::new(IconName::Play))
                                                             .on_click(cx.listener(
                                                                 move |this, _, window, cx| {
@@ -1002,8 +1002,8 @@ impl TermivexApp {
                                                             "multi-sn-{}",
                                                             sn.id
                                                         )))
-                                                        .ghost()
-                                                        .xsmall()
+                                                        .hd_surface()
+                                                        .hd_compact()
                                                         .icon(Icon::new(IconName::Server))
                                                         .label("Multi")
                                                         .on_click(cx.listener(
@@ -1023,8 +1023,8 @@ impl TermivexApp {
                                                             "cp-sn-{}",
                                                             sn.id
                                                         )))
-                                                        .ghost()
-                                                        .xsmall()
+                                                        .hd_outline()
+                                                        .hd_icon()
                                                         .icon(Icon::new(IconName::Copy))
                                                         .on_click(cx.listener(
                                                             move |this, _, _, cx| {
@@ -1044,8 +1044,8 @@ impl TermivexApp {
                                                             "del-sn-{}",
                                                             sn.id
                                                         )))
-                                                        .ghost()
-                                                        .xsmall()
+                                                        .hd_outline()
+                                                        .hd_icon()
                                                         .icon(Icon::new(IconName::Trash))
                                                         .on_click(cx.listener(
                                                             move |this, _, _, cx| {

@@ -1,8 +1,8 @@
 use crate::TermivexApp;
 use crate::app_models::{ActiveModal, UpdaterUiState, VaultTransferModal, VaultTransferMode};
 use crate::theme::{
-    self, ACCENT, ACCENT_SOFT, CANVAS, CHROME, DANGER, DANGER_SOFT, FG, INFO_SOFT, LINE, MUTED,
-    SOFT, SURFACE, WARN, WARN_SOFT,
+    self, ACCENT, ACCENT_SOFT, CANVAS, CHROME, DANGER, DANGER_SOFT, FG, HdButtonExt as _,
+    INFO_SOFT, LINE, MUTED, SOFT, SURFACE, WARN, WARN_SOFT,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -3365,8 +3365,8 @@ impl TermivexApp {
                         )
                         .child(
                             Button::new("sshcfg-close")
-                                .ghost()
-                                .xsmall()
+                                .hd_outline()
+                                .hd_compact()
                                 .label("Close")
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.modal = None;
@@ -3424,7 +3424,7 @@ impl TermivexApp {
                                         entry.alias
                                     )))
                                     .primary()
-                                    .xsmall()
+                                    .hd_compact()
                                     .label("Connect")
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.modal = None;

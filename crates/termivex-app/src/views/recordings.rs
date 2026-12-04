@@ -1,12 +1,12 @@
 use crate::TermivexApp;
 use crate::theme::{
-    self, ACCENT, ACCENT_SOFT, CANVAS, FAINT, FG, LINE, MUTED, OK, OK_SOFT, SOFT, SURFACE, WARN,
-    WARN_SOFT,
+    self, ACCENT, ACCENT_SOFT, CANVAS, FAINT, FG, HdButtonExt as _, LINE, MUTED, OK, OK_SOFT, SOFT,
+    SURFACE, WARN, WARN_SOFT,
 };
 use chrono::{DateTime, Local};
 use gpui_kit::assets::IconName;
+use gpui_kit::component::Icon;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::{Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use termivex_core::clipboard_manager::write_clipboard_text;
@@ -103,8 +103,8 @@ impl TermivexApp {
                             })
                             .child(
                                 Button::new("rec-open-folder")
-                                    .ghost()
-                                    .small()
+                                    .hd_surface()
+                                    .hd()
                                     .icon(Icon::new(IconName::FolderOpen))
                                     .label("Open Folder")
                                     .on_click(cx.listener(|this, _, _, cx| {
@@ -117,8 +117,8 @@ impl TermivexApp {
                             )
                             .child(
                                 Button::new("rec-refresh")
-                                    .ghost()
-                                    .small()
+                                    .hd_outline()
+                                    .hd()
                                     .icon(Icon::new(IconName::RefreshCw))
                                     .label("Refresh")
                                     .on_click(cx.listener(|this, _, _, cx| {
@@ -201,8 +201,8 @@ impl TermivexApp {
                                         .flex_shrink_0()
                                         .child(
                                             Button::new("rec-copy-install")
-                                                .secondary()
-                                                .xsmall()
+                                                .hd_surface()
+                                                .hd_compact()
                                                 .icon(Icon::new(IconName::Copy))
                                                 .label("Copy Install Cmd")
                                                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -218,8 +218,8 @@ impl TermivexApp {
                                         )
                                         .child(
                                             Button::new("rec-recheck-cli")
-                                                .ghost()
-                                                .xsmall()
+                                                .hd_outline()
+                                                .hd_compact()
                                                 .icon(Icon::new(IconName::RefreshCw))
                                                 .label("Recheck")
                                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -388,7 +388,7 @@ impl TermivexApp {
                                             .flex()
                                             .flex_row()
                                             .items_center()
-                                            .gap_1()
+                                            .gap_2()
                                             .flex_shrink_0()
                                             .child(
                                                 Button::new(SharedString::from(format!(
@@ -396,7 +396,7 @@ impl TermivexApp {
                                                     rec.filename
                                                 )))
                                                 .primary()
-                                                .xsmall()
+                                                .hd_compact()
                                                 .icon(Icon::new(IconName::Play))
                                                 .label("Replay")
                                                 .on_click(cx.listener(
@@ -415,8 +415,8 @@ impl TermivexApp {
                                                         "rec-asc-{}",
                                                         rec.filename
                                                     )))
-                                                    .secondary()
-                                                    .xsmall()
+                                                    .hd_surface()
+                                                    .hd_compact()
                                                     .icon(Icon::new(IconName::Terminal))
                                                     .label("asciinema")
                                                     .on_click(cx.listener(
@@ -436,8 +436,8 @@ impl TermivexApp {
                                                     "rec-copy-{}",
                                                     rec.filename
                                                 )))
-                                                .ghost()
-                                                .xsmall()
+                                                .hd_outline()
+                                                .hd_icon()
                                                 .icon(Icon::new(IconName::Copy))
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     let p = path_copy.clone();
@@ -456,8 +456,8 @@ impl TermivexApp {
                                                     "rec-del-{}",
                                                     rec.filename
                                                 )))
-                                                .ghost()
-                                                .xsmall()
+                                                .hd_outline()
+                                                .hd_icon()
                                                 .icon(Icon::new(IconName::Trash))
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     match delete_recording(&path_del) {
