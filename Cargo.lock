@@ -8307,7 +8307,7 @@ dependencies = [
 
 [[package]]
 name = "termivex"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "anyhow",
  "chrono",
@@ -8324,7 +8324,7 @@ dependencies = [
 
 [[package]]
 name = "termivex-core"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "anyhow",
  "arboard",
@@ -8356,7 +8356,7 @@ dependencies = [
 
 [[package]]
 name = "termivex-terminal"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "alacritty_terminal",
  "serde",
@@ -8364,7 +8364,7 @@ dependencies = [
 
 [[package]]
 name = "termivex-updater"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "flate2",
  "futures",

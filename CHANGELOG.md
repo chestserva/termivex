@@ -2,7 +2,9 @@
 
 All notable changes to **Termivex** will be documented in this file.
 
-## [Unreleased]
+## [0.3.2] - 2026-12-04
+
+Major feature release delivering all three roadmap phases (11 major capabilities) in 100% pure Rust with zero new external crate dependencies, full backward compatibility with existing vaults, and a standardized crisp UI pass across the desktop app.
 
 ### Added
 - **`ssh://` URL Handler, CLI Entry Point & Single-Instance IPC**:
@@ -43,6 +45,9 @@ All notable changes to **Termivex** will be documented in this file.
 - **SSH Client Import Wizard**: Import hosts, groups/folders, `ProxyJump` chains, and SSH keys from **OpenSSH Config** (`Include`, wildcards, negation, quoting, `ProxyJump`, `ProxyCommand`, `IdentityFile`), **PuTTY** (UTF-8 / UTF-16 LE `.reg` exports & `~/.putty/sessions/`), **MobaXterm** (`.mxtsessions`), and **WindTerm** (`user.sessions`). Includes duplicate detection by `(host, port, user)`, choice to import keys into Keychain (fingerprint-deduplicated) or link by filesystem path, dry-run mode, and a per-host summary report.
 - **Redesigned Sidebar Footer**: Replaced ambiguous sidebar Export/Import controls with clear **Backup Vault / Restore Vault (`.tvex`)** rows and a compact version/update status pill.
 - **Linked Identity Files & Vault `ProxyCommand`**: Backward-compatible SQLite migration adding nullable `identity_file_path` and `proxy_command` columns to `hosts`, preserving full compatibility with existing vaults and `.tvex`/`.tvault` backups.
+
+### Changed
+- **HD Button & Modal UI Standardization**: Replaced cramped 20px `.xsmall()` labeled pills across all 14 desktop views with crisp 28px/32px hairline-bordered buttons (`HdButtonExt`), standardized 40px modal dropdown pickers and segmented controls, and enforced `min_w_0` text wrapping on all security notice banners and snippet output previews.
 
 ## [0.3.1] - 2026-12-03
 

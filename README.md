@@ -91,6 +91,24 @@ There is no Electron, no WebView2/WebKitGTK, and no Node.js runtime — just a s
 
 ---
 
+### CLI & `ssh://` URL Usage
+
+```bash
+# Connect to a saved Vault host or ~/.ssh/config alias (reuses running Termivex window)
+termivex connect prod-api
+
+# Open dual-pane SFTP directly connected to a host
+termivex open --sftp prod-api
+
+# Open an ssh:// URI (or click ssh:// links in your browser/docs)
+termivex ssh://deploy@10.0.0.10:2222
+
+# Register Termivex as your OS ssh:// URL handler (Linux / Windows / macOS)
+termivex register-ssh-handler
+```
+
+---
+
 ## Architecture
 
 Termivex is organized as a clean 4-crate Cargo workspace separating core infrastructure logic from the GPUI desktop layer:
@@ -145,8 +163,8 @@ cargo fmt --all
 # Lint workspace (zero warnings enforced)
 cargo clippy --workspace --all-targets -- -D warnings
 
-# Run core, terminal, and updater test suites
-cargo test --workspace --exclude termivex
+# Run full workspace test suite (core, terminal, updater, app)
+cargo test --workspace
 ```
 
 ---
