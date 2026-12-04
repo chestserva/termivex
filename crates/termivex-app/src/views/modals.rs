@@ -75,6 +75,10 @@ impl TermivexApp {
                 let pass_e = f.password.clone();
                 let tags_e = f.tags.clone();
                 let cmd_e = f.startup_command.clone();
+                let keepalive_e = f.keepalive_secs.clone();
+                let mux_session_e = f.multiplexer_session.clone();
+                let auto_reconnect_on = f.auto_reconnect;
+                let current_mux = f.multiplexer.clone();
 
                 div()
                     .w(px(580.))
@@ -315,7 +319,124 @@ impl TermivexApp {
                             .child(field_group(
                                 "Startup Command (optional)",
                                 theme::clean_input(&f.startup_command),
-                            )),
+                            ))
+                            .child(
+                                div()
+                                    .p_3()
+                                    .rounded_lg()
+                                    .bg(theme::c(CHROME))
+                                    .border_1()
+                                    .border_color(theme::c(LINE))
+                                    .flex()
+                                    .flex_col()
+                                    .gap_3()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme::c(SOFT))
+                                            .child("Resilience & Terminal Multiplexer"),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap_3()
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .flex()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(theme::c(SOFT))
+                                                            .child("Auto-reconnect on drop"),
+                                                    )
+                                                    .child(
+                                                        Button::new("host-auto-reconn-toggle")
+                                                            .with_variant(if auto_reconnect_on {
+                                                                gpui_kit::component::button::ButtonVariant::Primary
+                                                            } else {
+                                                                gpui_kit::component::button::ButtonVariant::Secondary
+                                                            })
+                                                            .xsmall()
+                                                            .label(if auto_reconnect_on {
+                                                                "Enabled"
+                                                            } else {
+                                                                "Off"
+                                                            })
+                                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                                if let Some(ActiveModal::HostForm(
+                                                                    ref mut hf,
+                                                                )) = this.modal
+                                                                {
+                                                                    hf.auto_reconnect =
+                                                                        !hf.auto_reconnect;
+                                                                    cx.notify();
+                                                                }
+                                                            })),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .w(px(140.))
+                                                    .child(field_group(
+                                                        "Keepalive (sec)",
+                                                        theme::clean_input(&f.keepalive_secs),
+                                                    )),
+                                            ),
+                                    )
+                                    .child(field_group(
+                                        "Attach to Multiplexer Session",
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .gap_1p5()
+                                            .children(
+                                                [
+                                                    (None, "None"),
+                                                    (Some("tmux".to_string()), "tmux"),
+                                                    (Some("zellij".to_string()), "zellij"),
+                                                ]
+                                                .into_iter()
+                                                .enumerate()
+                                                .map(|(i, (val, lbl))| {
+                                                    let active = current_mux == val;
+                                                    Button::new(SharedString::from(format!(
+                                                        "host-mux-{i}"
+                                                    )))
+                                                    .with_variant(if active {
+                                                        gpui_kit::component::button::ButtonVariant::Primary
+                                                    } else {
+                                                        gpui_kit::component::button::ButtonVariant::Secondary
+                                                    })
+                                                    .xsmall()
+                                                    .label(lbl)
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            if let Some(ActiveModal::HostForm(
+                                                                ref mut hf,
+                                                            )) = this.modal
+                                                            {
+                                                                hf.multiplexer = val.clone();
+                                                                cx.notify();
+                                                            }
+                                                        },
+                                                    ))
+                                                }),
+                                            ),
+                                    ))
+                                    .when(current_mux.is_some(), |d| {
+                                        d.child(field_group(
+                                            "Session Name (auto-attaches on connect & reconnect)",
+                                            theme::clean_input(&f.multiplexer_session),
+                                        ))
+                                    }),
+                            ),
                     )
                     .child(
                         div()
@@ -375,6 +496,18 @@ impl TermivexApp {
                                             let c = cmd_e.read(cx).value().trim().to_string();
                                             if c.is_empty() { None } else { Some(c) }
                                         };
+                                        let keepalive_interval_secs = keepalive_e
+                                            .read(cx)
+                                            .value()
+                                            .trim()
+                                            .parse::<u16>()
+                                            .ok()
+                                            .filter(|&v| v >= 5);
+                                        let multiplexer_session = {
+                                            let s =
+                                                mux_session_e.read(cx).value().trim().to_string();
+                                            if s.is_empty() { None } else { Some(s) }
+                                        };
                                         let input = HostInput {
                                             id: editing_id.clone(),
                                             label: if label.is_empty() {
@@ -394,6 +527,10 @@ impl TermivexApp {
                                             group_id: hf.group_id.clone(),
                                             tags,
                                             startup_command,
+                                            auto_reconnect: hf.auto_reconnect,
+                                            keepalive_interval_secs,
+                                            multiplexer: hf.multiplexer.clone(),
+                                            multiplexer_session,
                                         };
                                         match this.core.db.save_host(input) {
                                             Ok(_) => {
@@ -2639,6 +2776,82 @@ impl TermivexApp {
                         })),
                 )
                 .into_any_element(),
+
+            ActiveModal::AuthPrompt(ap) => {
+                let req_id_cancel = ap.prompt.request_id.clone();
+                let req_id_submit = ap.prompt.request_id.clone();
+                let input_e = ap.input.clone();
+                div()
+                    .w(px(460.))
+                    .p_5()
+                    .rounded_xl()
+                    .bg(theme::c(SURFACE))
+                    .border_1()
+                    .border_color(theme::c(ACCENT))
+                    .shadow_lg()
+                    .flex()
+                    .flex_col()
+                    .gap_3p5()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .text_base()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme::c(FG))
+                                    .child(ap.prompt.title.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme::c(MUTED))
+                                    .child(format!("Host: {}", ap.prompt.host_label)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme::c(SOFT))
+                            .child(ap.prompt.prompt.clone()),
+                    )
+                    .child(theme::clean_input(&ap.input))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .justify_end()
+                            .gap_2()
+                            .child(
+                                Button::new("auth-prompt-cancel")
+                                    .ghost()
+                                    .small()
+                                    .label("Cancel")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.core.auth_prompts.resolve(&req_id_cancel, None);
+                                        this.modal = None;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("auth-prompt-submit")
+                                    .primary()
+                                    .small()
+                                    .label("Continue")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let answer = input_e.read(cx).value().to_string();
+                                        this.core
+                                            .auth_prompts
+                                            .resolve(&req_id_submit, Some(answer));
+                                        this.modal = None;
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .into_any_element()
+            }
 
             ActiveModal::ImportHosts(m) => self.render_import_hosts_modal(m, cx).into_any_element(),
 

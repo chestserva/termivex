@@ -218,6 +218,11 @@ impl TerminalView {
         self.focus_handle.focus(window, cx);
     }
 
+    pub fn current_grid_size(&self) -> (u16, u16) {
+        let (cols, rows) = self.last_bounds_cells;
+        ((cols as u16).max(20), (rows as u16).max(10))
+    }
+
     pub fn set_session_id(&mut self, session_id: String, cx: &mut Context<Self>) {
         self.session_id = Some(session_id.clone());
         let (cols, rows) = self.last_bounds_cells;

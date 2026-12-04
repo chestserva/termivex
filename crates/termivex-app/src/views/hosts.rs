@@ -30,6 +30,15 @@ impl TermivexApp {
         let cmd_val = existing
             .and_then(|h| h.startup_command.clone())
             .unwrap_or_default();
+        let auto_reconnect = existing.map(|h| h.auto_reconnect).unwrap_or(true);
+        let keepalive_val = existing
+            .and_then(|h| h.keepalive_interval_secs)
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| "15".into());
+        let multiplexer = existing.and_then(|h| h.multiplexer.clone());
+        let mux_session_val = existing
+            .and_then(|h| h.multiplexer_session.clone())
+            .unwrap_or_else(|| "main".into());
 
         let modal = HostFormModal {
             editing_id: existing.map(|h| h.id.clone()),
@@ -77,11 +86,23 @@ impl TermivexApp {
             }),
             startup_command: cx.new(|cx| {
                 InputState::new(window, cx)
-                    .placeholder("Optional startup command (e.g. tmux attach)")
+                    .placeholder("Optional startup command (e.g. cd /srv/app)")
                     .default_value(cmd_val)
             }),
+            auto_reconnect,
+            keepalive_secs: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder("15")
+                    .default_value(keepalive_val)
+            }),
+            multiplexer,
+            multiplexer_session: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder("main")
+                    .default_value(mux_session_val)
+            }),
         };
-        self.modal = Some(ActiveModal::HostForm(modal));
+        self.modal = Some(ActiveModal::HostForm(Box::new(modal)));
         cx.notify();
     }
 
@@ -136,6 +157,10 @@ impl TermivexApp {
             group_id: None,
             tags: vec!["quick".into()],
             startup_command: None,
+            auto_reconnect: true,
+            keepalive_interval_secs: None,
+            multiplexer: None,
+            multiplexer_session: None,
         };
         match self.core.db.save_host(input) {
             Ok(saved) => {

@@ -8,8 +8,8 @@ mod theme;
 mod views;
 
 use app_models::{
-    ActiveModal, NavSection, SftpUiState, TabKind, TabStatus, UnsavedCloseModal, UpdaterUiState,
-    VaultTransferMode, WorkspaceTab,
+    ActiveModal, AuthPromptModal, NavSection, ReconnectSignal, SftpUiState, TabKind, TabStatus,
+    UnsavedCloseModal, UpdaterUiState, VaultTransferMode, WorkspaceTab,
 };
 use assets::TermivexAssets;
 use files_panel::FilesPanelView;
@@ -27,9 +27,10 @@ use termivex_core::db::{
     HostGroup, HostSummary, KnownHostRecord, PortForwardRule, ProjectRecord, SnippetRecord,
     SshKeyRecord,
 };
-use termivex_core::events::CoreEvent;
+use termivex_core::events::{AuthInputPrompt, CoreEvent};
 use termivex_core::forward_manager::PortForwardStatus;
 use termivex_core::pty_manager::{SshConfigHost, parse_user_ssh_config};
+use termivex_core::reconnect::{BackoffSchedule, WakeDetector};
 use termivex_core::{CoreState, sftp_manager};
 use termivex_updater::{
     GitHubUpdater, InstallOutcome, ReleaseInfo, UpdateCheckResult, cleanup_stale_update_files,
@@ -63,6 +64,7 @@ pub struct TermivexApp {
     pub host_search_input: Entity<InputState>,
     pub sftp_ui: SftpUiState,
     pub modal: Option<ActiveModal>,
+    pub pending_auth_prompt: Option<AuthInputPrompt>,
     pub updater_state: UpdaterUiState,
     pub banner_error: Option<String>,
     pub banner_info: Option<String>,
@@ -192,6 +194,7 @@ impl TermivexApp {
                 host_search_input: sftp_host_search,
             },
             modal: None,
+            pending_auth_prompt: None,
             updater_state: UpdaterUiState::Idle,
             banner_error: None,
             banner_info: None,
@@ -201,18 +204,42 @@ impl TermivexApp {
         cleanup_stale_update_files();
         app.refresh_vault(cx);
         app.start_event_loop(cx);
+        app.start_wake_monitor();
         app.start_status_poller(cx);
         app.check_github_updates(cx);
         app
     }
 
-    /// Safely close any active modal (also rejecting pending SSH host key prompts so handshakes don't hang).
+    /// Cross-platform system wake-from-sleep monitor (wall-clock jump detection).
+    /// Immediately probes active SSH sessions upon wake so dead sockets trigger fast reconnect.
+    fn start_wake_monitor(&self) {
+        let core = self.core.clone();
+        self.rt.spawn(async move {
+            let mut detector = WakeDetector::default_monitor();
+            let interval = detector.tick_interval();
+            loop {
+                tokio::time::sleep(interval).await;
+                if detector.check_now() {
+                    core.events.emit(CoreEvent::SystemWake);
+                    core.ssh.probe_active_sessions().await;
+                }
+            }
+        });
+    }
+
+    /// Safely close any active modal (also rejecting pending SSH host key / auth prompts so handshakes don't hang).
     pub fn close_modal(&mut self, cx: &mut Context<Self>) {
-        if let Some(ActiveModal::HostKeyVerify(prompt)) = self.modal.take() {
-            self.core.host_keys.resolve(
-                &prompt.request_id,
-                termivex_core::events::HostKeyDecision::Reject,
-            );
+        match self.modal.take() {
+            Some(ActiveModal::HostKeyVerify(prompt)) => {
+                self.core.host_keys.resolve(
+                    &prompt.request_id,
+                    termivex_core::events::HostKeyDecision::Reject,
+                );
+            }
+            Some(ActiveModal::AuthPrompt(ap)) => {
+                self.core.auth_prompts.resolve(&ap.prompt.request_id, None);
+            }
+            _ => {}
         }
         cx.notify();
     }
@@ -462,17 +489,50 @@ impl TermivexApp {
                 }
             }
             CoreEvent::TerminalExit(payload) => {
-                let tab_id_to_close = self
+                let matching_tab = self
                     .tabs
                     .iter()
                     .find(|t| t.session_id.as_deref() == Some(&payload.session_id))
-                    .map(|t| t.id.clone());
+                    .map(|t| (t.id.clone(), t.kind.clone()));
 
-                if let Some(tid) = tab_id_to_close {
-                    // Always auto-close once a connected shell/SSH session exits (`exit`, Ctrl+D,
-                    // even when the last shell command returned a non-zero status like 1 or 127).
-                    // `request_close_tab` still guards unsaved files in the Files panel.
-                    self.request_close_tab(tid, cx);
+                if let Some((tid, kind)) = matching_tab {
+                    let should_reconnect = payload.unexpected_disconnect
+                        && match &kind {
+                            TabKind::Ssh { host_id } => {
+                                if host_id.starts_with("sshcfg:") {
+                                    true
+                                } else {
+                                    self.core
+                                        .db
+                                        .get_host(host_id)
+                                        .map(|h| h.auto_reconnect)
+                                        .unwrap_or(true)
+                                }
+                            }
+                            TabKind::SshConfig { .. } => true,
+                            TabKind::Local { .. } => false,
+                        };
+
+                    if should_reconnect {
+                        self.start_tab_reconnect(tid, cx);
+                    } else {
+                        self.request_close_tab(tid, cx);
+                    }
+                }
+                cx.notify();
+            }
+            CoreEvent::SessionNotice(payload) => {
+                if let Some(tab) = self
+                    .tabs
+                    .iter_mut()
+                    .find(|t| t.session_id.as_deref() == Some(&payload.session_id))
+                {
+                    if !tab.mux_notice_shown {
+                        tab.mux_notice_shown = true;
+                        self.banner_info = Some(payload.message);
+                    }
+                } else {
+                    self.banner_info = Some(payload.message);
                 }
                 cx.notify();
             }
@@ -490,6 +550,11 @@ impl TermivexApp {
                 self.modal = Some(ActiveModal::HostKeyVerify(prompt));
                 cx.notify();
             }
+            CoreEvent::AuthInputPrompt(prompt) => {
+                self.pending_auth_prompt = Some(prompt);
+                cx.notify();
+            }
+            CoreEvent::SystemWake => {}
         }
     }
 
@@ -552,6 +617,8 @@ impl TermivexApp {
                     status: TabStatus::Connected,
                     cwd,
                     files_open: false,
+                    mux_notice_shown: false,
+                    reconnect_tx: None,
                     terminal,
                     files_panel,
                 });
@@ -606,6 +673,8 @@ impl TermivexApp {
             status: TabStatus::Connecting,
             cwd: None,
             files_open: false,
+            mux_notice_shown: false,
+            reconnect_tx: None,
             terminal: terminal.clone(),
             files_panel: files_panel.clone(),
         });
@@ -618,13 +687,15 @@ impl TermivexApp {
             let res = rt
                 .spawn(async move {
                     core.ssh
-                        .connect_ssh_session(
+                        .connect_ssh_session_with_prompter(
                             core.events.clone(),
                             core.db.clone(),
                             core.host_key_verifier(),
+                            core.auth_prompter(),
                             &host_id,
                             100,
                             30,
+                            None,
                         )
                         .await
                 })
@@ -675,6 +746,236 @@ impl TermivexApp {
         self.connect_ssh_host_tab(host_id, alias.clone(), "~/.ssh/config".into(), window, cx);
     }
 
+    pub fn cancel_tab_reconnect(&mut self, tab_id: &str, cx: &mut Context<Self>) {
+        if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+            if let Some(tx) = tab.reconnect_tx.take() {
+                let _ = tx.send(Some(ReconnectSignal::Cancel));
+            }
+            tab.status = TabStatus::Disconnected;
+            tab.terminal.update(cx, |t, cx| {
+                t.feed_status_line(
+                    "\r\n\x1b[38;5;245m● Auto-reconnect cancelled\x1b[0m\r\n",
+                    cx,
+                );
+            });
+            cx.notify();
+        }
+    }
+
+    pub fn trigger_tab_retry_now(&mut self, tab_id: &str, cx: &mut Context<Self>) {
+        if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+            if let Some(ref tx) = tab.reconnect_tx {
+                let _ = tx.send(Some(ReconnectSignal::RetryNow));
+            } else {
+                self.start_tab_reconnect(tab_id.to_string(), cx);
+            }
+        }
+    }
+
+    pub fn start_tab_reconnect(&mut self, tab_id: String, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) else {
+            return;
+        };
+        let host_id = match &tab.kind {
+            TabKind::Ssh { host_id } => host_id.clone(),
+            TabKind::SshConfig { alias } => format!("sshcfg:{alias}"),
+            TabKind::Local { .. } => return,
+        };
+
+        if let Some(prev_tx) = tab.reconnect_tx.take() {
+            let _ = prev_tx.send(Some(ReconnectSignal::Cancel));
+        }
+
+        let (ctrl_tx, mut ctrl_rx) = tokio::sync::watch::channel::<Option<ReconnectSignal>>(None);
+        tab.reconnect_tx = Some(ctrl_tx);
+        tab.session_id = None;
+        tab.status = TabStatus::Reconnecting {
+            attempt: 1,
+            retry_in_secs: None,
+            last_error: None,
+        };
+        tab.terminal.update(cx, |t, cx| {
+            t.feed_status_line(
+                "\r\n\x1b[38;5;209m● Connection lost — reconnecting (scrollback preserved)...\x1b[0m\r\n",
+                cx,
+            );
+        });
+        cx.notify();
+
+        let core = self.core.clone();
+        let rt = self.rt.clone();
+
+        cx.spawn(async move |this, cx| {
+            let mut backoff = BackoffSchedule::default();
+
+            loop {
+                let (attempt, delay) = backoff.next_delay();
+
+                let grid_opt = this
+                    .update(cx, |this, cx| {
+                        let tab = this.tabs.iter_mut().find(|t| t.id == tab_id)?;
+                        if matches!(tab.status, TabStatus::Disconnected) {
+                            return None;
+                        }
+                        let last_err = match &tab.status {
+                            TabStatus::Reconnecting { last_error, .. } => last_error.clone(),
+                            _ => None,
+                        };
+                        tab.status = TabStatus::Reconnecting {
+                            attempt,
+                            retry_in_secs: None,
+                            last_error: last_err,
+                        };
+                        cx.notify();
+                        Some(tab.terminal.read(cx).current_grid_size())
+                    })
+                    .ok()
+                    .flatten();
+
+                let Some((cols, rows)) = grid_opt else {
+                    break;
+                };
+
+                if matches!(*ctrl_rx.borrow(), Some(ReconnectSignal::Cancel)) {
+                    break;
+                }
+
+                let core_c = core.clone();
+                let host_c = host_id.clone();
+                let attempt_res = rt
+                    .spawn(async move {
+                        core_c
+                            .ssh
+                            .connect_ssh_session_with_prompter(
+                                core_c.events.clone(),
+                                core_c.db.clone(),
+                                core_c.host_key_verifier(),
+                                core_c.auth_prompter(),
+                                &host_c,
+                                cols,
+                                rows,
+                                Some("\r\n\x1b[38;5;108m● Reconnected\x1b[0m\r\n".to_string()),
+                            )
+                            .await
+                    })
+                    .await;
+
+                if matches!(*ctrl_rx.borrow(), Some(ReconnectSignal::Cancel)) {
+                    if let Ok(Ok(sid)) = attempt_res {
+                        let core_close = core.clone();
+                        rt.spawn(async move {
+                            let _ = core_close.close_terminal(&sid).await;
+                        });
+                    }
+                    break;
+                }
+
+                match attempt_res {
+                    Ok(Ok(new_sid)) => {
+                        let _ = this.update(cx, |this, cx| {
+                            if let Some(tab) = this.tabs.iter_mut().find(|t| t.id == tab_id) {
+                                tab.session_id = Some(new_sid.clone());
+                                tab.status = TabStatus::Connected;
+                                tab.reconnect_tx = None;
+                                let hid = match &tab.kind {
+                                    TabKind::Ssh { host_id } => Some(host_id.clone()),
+                                    TabKind::SshConfig { alias } => Some(format!("sshcfg:{alias}")),
+                                    TabKind::Local { .. } => None,
+                                };
+                                tab.terminal
+                                    .update(cx, |t, cx| t.set_session_id(new_sid.clone(), cx));
+                                tab.files_panel
+                                    .update(cx, |fp, _| fp.set_session(new_sid, hid));
+                                cx.notify();
+                            }
+                        });
+                        break;
+                    }
+                    Ok(Err(e)) => {
+                        let err_msg = e.to_string();
+                        if err_msg.contains("Authentication cancelled by user") {
+                            let _ = this.update(cx, |this, cx| {
+                                if let Some(tab) = this.tabs.iter_mut().find(|t| t.id == tab_id) {
+                                    tab.status = TabStatus::Disconnected;
+                                    tab.reconnect_tx = None;
+                                    tab.terminal.update(cx, |t, cx| {
+                                        t.feed_status_line(
+                                            "\r\n\x1b[38;5;245m● Reconnect paused (authentication cancelled)\x1b[0m\r\n",
+                                            cx,
+                                        );
+                                    });
+                                    cx.notify();
+                                }
+                            });
+                            break;
+                        }
+
+                        let total_secs = delay.as_secs().max(1);
+                        let mut cancelled = false;
+                        for rem in (1..=total_secs).rev() {
+                            let still_alive = this
+                                .update(cx, |this, cx| {
+                                    if let Some(tab) =
+                                        this.tabs.iter_mut().find(|t| t.id == tab_id)
+                                    {
+                                        tab.status = TabStatus::Reconnecting {
+                                            attempt,
+                                            retry_in_secs: Some(rem),
+                                            last_error: Some(err_msg.clone()),
+                                        };
+                                        cx.notify();
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                })
+                                .unwrap_or(false);
+                            if !still_alive {
+                                cancelled = true;
+                                break;
+                            }
+
+                            let mut rx_tick = ctrl_rx.clone();
+                            let wait_res = rt
+                                .spawn(async move {
+                                    tokio::select! {
+                                        _ = tokio::time::sleep(Duration::from_secs(1)) => None,
+                                        changed = rx_tick.changed() => {
+                                            if changed.is_ok() {
+                                                *rx_tick.borrow()
+                                            } else {
+                                                Some(ReconnectSignal::Cancel)
+                                            }
+                                        }
+                                    }
+                                })
+                                .await
+                                .ok()
+                                .flatten();
+
+                            match wait_res {
+                                Some(ReconnectSignal::Cancel) => {
+                                    cancelled = true;
+                                    break;
+                                }
+                                Some(ReconnectSignal::RetryNow) => {
+                                    let _ = ctrl_rx.borrow_and_update();
+                                    break;
+                                }
+                                None => {}
+                            }
+                        }
+                        if cancelled {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        })
+        .detach();
+    }
+
     pub fn request_close_tab(&mut self, tab_id: String, cx: &mut Context<Self>) {
         let dirty: Vec<String> = self
             .tabs
@@ -697,6 +998,9 @@ impl TermivexApp {
     pub fn force_close_tab(&mut self, tab_id: String, cx: &mut Context<Self>) {
         if let Some(pos) = self.tabs.iter().position(|t| t.id == tab_id) {
             let removed = self.tabs.remove(pos);
+            if let Some(tx) = removed.reconnect_tx {
+                let _ = tx.send(Some(ReconnectSignal::Cancel));
+            }
             if let Some(sid) = removed.session_id {
                 let core = self.core.clone();
                 self.rt.spawn(async move {
@@ -1237,10 +1541,24 @@ impl TermivexApp {
         let cwd_text = tab.cwd.clone();
         let status_color = match &tab.status {
             TabStatus::Connected => theme::OK,
-            TabStatus::Connecting => theme::WARN,
+            TabStatus::Connecting | TabStatus::Reconnecting { .. } => theme::WARN,
             TabStatus::Disconnected => theme::MUTED,
             TabStatus::Error(_) => theme::DANGER,
         };
+        let is_ssh_tab = matches!(tab.kind, TabKind::Ssh { .. } | TabKind::SshConfig { .. });
+        let can_manual_reconnect =
+            is_ssh_tab && matches!(tab.status, TabStatus::Disconnected | TabStatus::Error(_));
+        let reconnecting_info = match &tab.status {
+            TabStatus::Reconnecting {
+                attempt,
+                retry_in_secs,
+                last_error,
+            } => Some((*attempt, *retry_in_secs, last_error.clone())),
+            _ => None,
+        };
+        let tab_id_reconn = tab_id.clone();
+        let tab_id_retry = tab_id.clone();
+        let tab_id_cancel = tab_id.clone();
 
         div()
             .flex_1()
@@ -1304,6 +1622,20 @@ impl TermivexApp {
                             .flex_wrap()
                             .items_center()
                             .gap_1()
+                            .when(can_manual_reconnect, |d| {
+                                d.child(
+                                    Button::new(SharedString::from(format!(
+                                        "ws-reconn-{tab_id_reconn}"
+                                    )))
+                                    .primary()
+                                    .xsmall()
+                                    .icon(Icon::new(IconName::RefreshCw))
+                                    .label("Reconnect")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.start_tab_reconnect(tab_id_reconn.clone(), cx);
+                                    })),
+                                )
+                            })
                             .child(
                                 Button::new("ws-find")
                                     .ghost()
@@ -1376,31 +1708,144 @@ impl TermivexApp {
                             ),
                     ),
             )
-            // Split Terminal + optional Files Panel
-            .child(if files_open {
+            // Split Terminal + optional Files Panel, with non-blocking Reconnecting overlay
+            .child(
                 div()
+                    .relative()
                     .flex_1()
                     .size_full()
                     .overflow_hidden()
-                    .child(
-                        h_resizable("term-files-split")
-                            .child(resizable_panel().child(term))
-                            .child(resizable_panel().size(px(420.)).child(files_panel)),
-                    )
-                    .into_any_element()
-            } else {
-                div()
-                    .flex_1()
-                    .size_full()
-                    .overflow_hidden()
-                    .child(term)
-                    .into_any_element()
-            })
+                    .child(if files_open {
+                        div()
+                            .size_full()
+                            .overflow_hidden()
+                            .child(
+                                h_resizable("term-files-split")
+                                    .child(resizable_panel().child(term))
+                                    .child(resizable_panel().size(px(420.)).child(files_panel)),
+                            )
+                            .into_any_element()
+                    } else {
+                        div()
+                            .size_full()
+                            .overflow_hidden()
+                            .child(term)
+                            .into_any_element()
+                    })
+                    .when_some(reconnecting_info, |d, (attempt, retry_in, last_err)| {
+                        let detail = match retry_in {
+                            Some(secs) => format!("Retrying in {secs}s · scrollback preserved"),
+                            None => "Connecting… · scrollback preserved".into(),
+                        };
+                        d.child(
+                            div()
+                                .id("reconnecting-overlay")
+                                .absolute()
+                                .top_3()
+                                .right_4()
+                                .w(px(340.))
+                                .p_3()
+                                .rounded_xl()
+                                .bg(theme::c(theme::SURFACE))
+                                .border_1()
+                                .border_color(theme::c(theme::WARN))
+                                .shadow_lg()
+                                .flex()
+                                .flex_col()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap_2()
+                                                .child(
+                                                    div()
+                                                        .w(px(8.))
+                                                        .h(px(8.))
+                                                        .rounded_full()
+                                                        .bg(theme::c(theme::WARN)),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(theme::c(theme::FG))
+                                                        .child(format!(
+                                                            "Reconnecting… (attempt {attempt})"
+                                                        )),
+                                                ),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme::c(theme::MUTED))
+                                        .child(detail),
+                                )
+                                .when_some(last_err, |d, err| {
+                                    d.child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme::c(theme::WARN_SOFT))
+                                            .truncate()
+                                            .child(err),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .justify_end()
+                                        .gap_1p5()
+                                        .child(
+                                            Button::new("reconn-cancel-btn")
+                                                .ghost()
+                                                .xsmall()
+                                                .label("Cancel")
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.cancel_tab_reconnect(&tab_id_cancel, cx);
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("reconn-retry-btn")
+                                                .primary()
+                                                .xsmall()
+                                                .icon(Icon::new(IconName::RefreshCw))
+                                                .label("Retry Now")
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.trigger_tab_retry_now(&tab_id_retry, cx);
+                                                })),
+                                        ),
+                                ),
+                        )
+                    }),
+            )
     }
 }
 
 impl Render for TermivexApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(prompt) = self.pending_auth_prompt.take() {
+            let masked = prompt.masked;
+            let input = cx.new(|cx| {
+                let s = InputState::new(window, cx).placeholder(if masked {
+                    "Enter passphrase or verification code..."
+                } else {
+                    "Enter response..."
+                });
+                if masked { s.masked(true) } else { s }
+            });
+            self.modal = Some(ActiveModal::AuthPrompt(AuthPromptModal { prompt, input }));
+        }
+
         let active_tab_index = self
             .active_tab_id
             .as_ref()
@@ -1486,7 +1931,7 @@ impl Render for TermivexApp {
                         let id_close = tab.id.clone();
                         let dot_color = match &tab.status {
                             TabStatus::Connected => theme::OK,
-                            TabStatus::Connecting => theme::WARN,
+                            TabStatus::Connecting | TabStatus::Reconnecting { .. } => theme::WARN,
                             TabStatus::Disconnected => theme::MUTED,
                             TabStatus::Error(_) => theme::DANGER,
                         };

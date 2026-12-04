@@ -2,7 +2,7 @@ use crate::files_panel::FilesPanelView;
 use crate::terminal_view::TerminalView;
 use gpui_kit::Entity;
 use gpui_kit::component::input::{InputState, TextareaState};
-use termivex_core::events::HostKeyPrompt;
+use termivex_core::events::{AuthInputPrompt, HostKeyPrompt};
 use termivex_core::sftp_manager::SftpEntry;
 use termivex_updater::ReleaseInfo;
 
@@ -23,10 +23,21 @@ pub enum TabKind {
     SshConfig { alias: String },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReconnectSignal {
+    RetryNow,
+    Cancel,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TabStatus {
     Connecting,
     Connected,
+    Reconnecting {
+        attempt: u32,
+        retry_in_secs: Option<u64>,
+        last_error: Option<String>,
+    },
     Disconnected,
     Error(String),
 }
@@ -40,6 +51,8 @@ pub struct WorkspaceTab {
     pub status: TabStatus,
     pub cwd: Option<String>,
     pub files_open: bool,
+    pub mux_notice_shown: bool,
+    pub reconnect_tx: Option<tokio::sync::watch::Sender<Option<ReconnectSignal>>>,
     pub terminal: Entity<TerminalView>,
     pub files_panel: Entity<FilesPanelView>,
 }
@@ -59,6 +72,10 @@ pub struct HostFormModal {
     pub group_id: Option<String>,
     pub tags: Entity<InputState>,
     pub startup_command: Entity<InputState>,
+    pub auto_reconnect: bool,
+    pub keepalive_secs: Entity<InputState>,
+    pub multiplexer: Option<String>,
+    pub multiplexer_session: Entity<InputState>,
 }
 
 pub struct GroupFormModal {
@@ -149,8 +166,13 @@ pub struct ImportHostsModal {
     pub busy: bool,
 }
 
+pub struct AuthPromptModal {
+    pub prompt: AuthInputPrompt,
+    pub input: Entity<InputState>,
+}
+
 pub enum ActiveModal {
-    HostForm(HostFormModal),
+    HostForm(Box<HostFormModal>),
     GroupForm(GroupFormModal),
     ProjectForm(ProjectFormModal),
     KeyGen(KeyGenFormModal),
@@ -161,6 +183,7 @@ pub enum ActiveModal {
     VaultTransfer(VaultTransferModal),
     ImportHosts(ImportHostsModal),
     HostKeyVerify(HostKeyPrompt),
+    AuthPrompt(AuthPromptModal),
     UnsavedClose(UnsavedCloseModal),
     UpdateDetails,
     SshConfigList,
