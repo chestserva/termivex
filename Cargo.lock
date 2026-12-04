@@ -8345,6 +8345,7 @@ dependencies = [
  "directories",
  "futures",
  "keyring",
+ "libc",
  "notify 8.2.2",
  "png 0.17.16",
  "portable-pty",
