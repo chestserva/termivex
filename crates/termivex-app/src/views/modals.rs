@@ -1044,6 +1044,8 @@ impl TermivexApp {
                             .when(forward_agent_on, |d| {
                                 d.child(
                                     div()
+                                        .w_full()
+                                        .min_w_0()
                                         .px_3()
                                         .py_2()
                                         .rounded_lg()
@@ -1054,9 +1056,18 @@ impl TermivexApp {
                                         .flex_row()
                                         .items_start()
                                         .gap_2()
-                                        .child(theme::icon(IconName::TriangleAlert, 14.0, WARN_SOFT))
+                                        .child(
+                                            div().flex_shrink_0().mt_0p5().child(theme::icon(
+                                                IconName::TriangleAlert,
+                                                14.0,
+                                                WARN_SOFT,
+                                            )),
+                                        )
                                         .child(
                                             div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .whitespace_normal()
                                                 .text_xs()
                                                 .text_color(theme::c(WARN_SOFT))
                                                 .child("Security warning: Agent forwarding lets anyone with root access on the remote server use your local SSH agent while connected. Enable only on hosts you trust."),
@@ -4094,13 +4105,21 @@ impl TermivexApp {
                             .border_color(theme::c(LINE))
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w_0()
                                     .flex()
                                     .flex_row()
                                     .items_center()
                                     .gap_2p5()
-                                    .child(theme::icon(IconName::Video, 18.0, DANGER_SOFT))
+                                    .child(div().flex_shrink_0().child(theme::icon(
+                                        IconName::Video,
+                                        18.0,
+                                        DANGER_SOFT,
+                                    )))
                                     .child(
                                         div()
+                                            .flex_1()
+                                            .min_w_0()
                                             .flex()
                                             .flex_col()
                                             .gap_0p5()
@@ -4115,6 +4134,7 @@ impl TermivexApp {
                                                 div()
                                                     .text_xs()
                                                     .text_color(theme::c(MUTED))
+                                                    .truncate()
                                                     .child(format!("Pane: {}", cr.pane_title)),
                                             ),
                                     ),
@@ -4139,6 +4159,8 @@ impl TermivexApp {
                             .gap_4()
                             .child(
                                 div()
+                                    .w_full()
+                                    .min_w_0()
                                     .p_3()
                                     .rounded_lg()
                                     .bg(theme::hsla(WARN).opacity(0.14))
@@ -4148,10 +4170,16 @@ impl TermivexApp {
                                     .flex_row()
                                     .items_start()
                                     .gap_2p5()
-                                    .child(theme::icon(IconName::TriangleAlert, 16.0, WARN_SOFT))
+                                    .child(div().flex_shrink_0().mt_0p5().child(theme::icon(
+                                        IconName::TriangleAlert,
+                                        16.0,
+                                        WARN_SOFT,
+                                    )))
                                     .child(
                                         div()
                                             .flex_1()
+                                            .min_w_0()
+                                            .whitespace_normal()
                                             .text_xs()
                                             .text_color(theme::c(WARN_SOFT))
                                             .child("Security Notice: Session recording captures all output printed to this terminal — including any echoed passwords, API tokens, or secrets. Output is saved in standard asciinema v2 (.cast) format with owner-only permissions (0600)."),

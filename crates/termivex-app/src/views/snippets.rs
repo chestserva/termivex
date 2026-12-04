@@ -255,6 +255,8 @@ impl TermivexApp {
                     .border_color(theme::c(LINE))
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
                             .flex()
                             .flex_col()
                             .gap_0p5()
@@ -263,10 +265,12 @@ impl TermivexApp {
                                     .text_base()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme::c(FG))
+                                    .truncate()
                                     .child(format!("Run Snippet · {}", m.snippet_label)),
                             )
                             .child(
                                 div()
+                                    .whitespace_normal()
                                     .text_xs()
                                     .text_color(theme::c(MUTED))
                                     .child("Fill variables and execute in the active terminal or concurrently across multiple SSH hosts."),
@@ -398,11 +402,15 @@ impl TermivexApp {
                             )
                             .child(
                                 div()
+                                    .w_full()
+                                    .min_w_0()
                                     .p_2p5()
                                     .rounded_lg()
                                     .bg(theme::c(CANVAS))
                                     .border_1()
                                     .border_color(theme::c(LINE))
+                                    .whitespace_normal()
+                                    .overflow_hidden()
                                     .font_family(theme::mono_font())
                                     .text_xs()
                                     .text_color(theme::c(FG))
@@ -667,9 +675,12 @@ impl TermivexApp {
                                                 .gap_2()
                                                 .child(
                                                     div()
+                                                        .flex_1()
+                                                        .min_w_0()
                                                         .text_xs()
                                                         .font_weight(FontWeight::SEMIBOLD)
                                                         .text_color(theme::c(FG))
+                                                        .truncate()
                                                         .child(r.host_label.clone()),
                                                 )
                                                 .child(
@@ -677,9 +688,11 @@ impl TermivexApp {
                                                         .flex()
                                                         .flex_row()
                                                         .items_center()
+                                                        .flex_shrink_0()
                                                         .gap_1p5()
                                                         .child(
                                                             div()
+                                                                .max_w(px(260.))
                                                                 .px_1p5()
                                                                 .py_0p5()
                                                                 .rounded_sm()
@@ -730,9 +743,19 @@ impl TermivexApp {
                                         .when(!combined_empty, |d| {
                                             d.child(
                                                 div()
+                                                    .id(SharedString::from(format!(
+                                                        "sn-res-out-{}",
+                                                        r.host_id
+                                                    )))
+                                                    .w_full()
+                                                    .min_w_0()
+                                                    .max_h(px(220.))
+                                                    .overflow_y_scroll()
+                                                    .on_scroll(|_, _, cx| cx.stop_propagation())
                                                     .p_2()
                                                     .rounded_md()
                                                     .bg(theme::c(CHROME))
+                                                    .whitespace_normal()
                                                     .font_family(theme::mono_font())
                                                     .text_xs()
                                                     .text_color(theme::c(SOFT))
