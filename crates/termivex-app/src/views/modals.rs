@@ -2,7 +2,7 @@ use crate::TermivexApp;
 use crate::app_models::{ActiveModal, UpdaterUiState, VaultTransferModal, VaultTransferMode};
 use crate::theme::{
     self, ACCENT, ACCENT_SOFT, CANVAS, CHROME, DANGER, DANGER_SOFT, FG, INFO_SOFT, LINE, MUTED,
-    SOFT, SURFACE, WARN_SOFT,
+    SOFT, SURFACE, WARN, WARN_SOFT,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -12,6 +12,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use termivex_core::db::{HostInput, PortForwardInput, ProjectInput};
 use termivex_core::events::HostKeyDecision;
+use termivex_core::pane_tree::{SplitAxis, has_production_tag};
 use termivex_core::{key_export, vault_transfer};
 
 fn field_label(text: &'static str) -> impl IntoElement {
@@ -3255,6 +3256,560 @@ impl TermivexApp {
                                         cx.notify();
                                     })),
                             ),
+                    )
+                    .into_any_element()
+            }
+
+            ActiveModal::ConfirmBroadcast(cb) => {
+                let tab_id = cb.tab_id.clone();
+                let target_ids = cb.target_pane_ids.clone();
+                let target_count = target_ids.len();
+                let prod_hosts = cb.production_hosts.clone();
+                div()
+                    .w(px(480.))
+                    .p_5()
+                    .rounded_xl()
+                    .bg(theme::c(SURFACE))
+                    .border_1()
+                    .border_color(theme::c(WARN))
+                    .shadow_lg()
+                    .flex()
+                    .flex_col()
+                    .gap_4()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2p5()
+                            .child(
+                                div()
+                                    .w(px(34.))
+                                    .h(px(34.))
+                                    .rounded_lg()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .bg(theme::hsla(WARN).opacity(0.18))
+                                    .child(theme::icon(IconName::TriangleAlert, 18.0, WARN_SOFT)),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .text_base()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme::c(FG))
+                                            .child("Broadcast includes Production hosts"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme::c(MUTED))
+                                            .child(format!(
+                                                "Every keystroke and paste will be sent to {target_count} panes simultaneously."
+                                            )),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .p_3()
+                            .rounded_lg()
+                            .bg(theme::c(CANVAS))
+                            .border_1()
+                            .border_color(theme::c(LINE))
+                            .flex()
+                            .flex_col()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme::c(DANGER_SOFT))
+                                    .child("Production-tagged panes in target group:"),
+                            )
+                            .children(prod_hosts.into_iter().map(|host_label| {
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .px_1()
+                                            .py_0p5()
+                                            .rounded_sm()
+                                            .bg(theme::hsla(DANGER).opacity(0.20))
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme::c(DANGER_SOFT))
+                                            .child("PROD"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_family(theme::mono_font())
+                                            .text_color(theme::c(FG))
+                                            .truncate()
+                                            .child(host_label),
+                                    )
+                            })),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .justify_end()
+                            .gap_2()
+                            .child(
+                                Button::new("confirm-bcast-cancel")
+                                    .ghost()
+                                    .small()
+                                    .label("Cancel")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.close_modal(cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("confirm-bcast-enable")
+                                    .danger()
+                                    .small()
+                                    .icon(Icon::new(IconName::Radio))
+                                    .label("Enable Broadcast")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.confirm_enable_broadcast(
+                                            &tab_id,
+                                            target_ids.clone(),
+                                            cx,
+                                        );
+                                    })),
+                            ),
+                    )
+                    .into_any_element()
+            }
+
+            ActiveModal::SplitHostPicker(sp) => {
+                let tab_id = sp.tab_id.clone();
+                let axis = sp.axis;
+                let query = sp.search.read(cx).value().trim().to_lowercase();
+                let show_local = query.is_empty()
+                    || "local shell terminal".contains(&query)
+                    || "bash zsh powershell".contains(&query);
+
+                let filtered_hosts: Vec<_> = self
+                    .hosts
+                    .iter()
+                    .filter(|h| {
+                        query.is_empty()
+                            || h.label.to_lowercase().contains(&query)
+                            || h.address.to_lowercase().contains(&query)
+                            || h.username.to_lowercase().contains(&query)
+                            || h.tags.iter().any(|t| t.to_lowercase().contains(&query))
+                    })
+                    .cloned()
+                    .collect();
+
+                let filtered_ssh_cfg: Vec<_> = self
+                    .ssh_config_hosts
+                    .iter()
+                    .filter(|c| {
+                        query.is_empty()
+                            || c.alias.to_lowercase().contains(&query)
+                            || c.hostname.to_lowercase().contains(&query)
+                    })
+                    .cloned()
+                    .collect();
+
+                let tab_id_local = tab_id.clone();
+
+                div()
+                    .w(px(520.))
+                    .max_h(px(620.))
+                    .rounded_xl()
+                    .bg(theme::c(SURFACE))
+                    .border_1()
+                    .border_color(theme::c(LINE))
+                    .shadow_lg()
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .px_5()
+                            .py_4()
+                            .border_b_1()
+                            .border_color(theme::c(LINE))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .text_base()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme::c(FG))
+                                            .child("Split Pane with Session"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme::c(MUTED))
+                                            .child("Open a local shell or SSH host alongside the active pane."),
+                                    ),
+                            )
+                            .child(
+                                Button::new("split-picker-close")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(Icon::new(IconName::X))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.close_modal(cx);
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .px_5()
+                            .pt_3p5()
+                            .pb_3()
+                            .border_b_1()
+                            .border_color(theme::c(LINE))
+                            .flex()
+                            .flex_col()
+                            .gap_2p5()
+                            .child(
+                                // Standard segmented control for split axis
+                                div()
+                                    .w_full()
+                                    .p_1()
+                                    .rounded_lg()
+                                    .bg(theme::c(CHROME))
+                                    .border_1()
+                                    .border_color(theme::c(LINE))
+                                    .flex()
+                                    .flex_row()
+                                    .gap_1()
+                                    .child(
+                                        div().flex_1().child(
+                                            Button::new("split-axis-h")
+                                                .with_variant(if axis == SplitAxis::Horizontal {
+                                                    gpui_kit::component::button::ButtonVariant::Primary
+                                                } else {
+                                                    gpui_kit::component::button::ButtonVariant::Ghost
+                                                })
+                                                .small()
+                                                .w_full()
+                                                .icon(Icon::new(IconName::Columns2))
+                                                .label("Split Right")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    if let Some(ActiveModal::SplitHostPicker(
+                                                        ref mut m,
+                                                    )) = this.modal
+                                                    {
+                                                        m.axis = SplitAxis::Horizontal;
+                                                    }
+                                                    cx.notify();
+                                                })),
+                                        ),
+                                    )
+                                    .child(
+                                        div().flex_1().child(
+                                            Button::new("split-axis-v")
+                                                .with_variant(if axis == SplitAxis::Vertical {
+                                                    gpui_kit::component::button::ButtonVariant::Primary
+                                                } else {
+                                                    gpui_kit::component::button::ButtonVariant::Ghost
+                                                })
+                                                .small()
+                                                .w_full()
+                                                .icon(Icon::new(IconName::Rows2))
+                                                .label("Split Down")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    if let Some(ActiveModal::SplitHostPicker(
+                                                        ref mut m,
+                                                    )) = this.modal
+                                                    {
+                                                        m.axis = SplitAxis::Vertical;
+                                                    }
+                                                    cx.notify();
+                                                })),
+                                        ),
+                                    ),
+                            )
+                            .child(theme::search_input(&sp.search)),
+                    )
+                    .child(
+                        div()
+                            .id("split-host-picker-list")
+                            .flex_1()
+                            .min_h_0()
+                            .h(px(340.))
+                            .overflow_y_scroll()
+                            .on_scroll(|_, _, cx| {
+                                cx.stop_propagation();
+                            })
+                            .p_3()
+                            .flex()
+                            .flex_col()
+                            .gap_1p5()
+                            .when(show_local, |d| {
+                                d.child(
+                                    div()
+                                        .id("split-pick-local")
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_between()
+                                        .px_3()
+                                        .py_2()
+                                        .rounded_lg()
+                                        .bg(theme::c(CANVAS))
+                                        .border_1()
+                                        .border_color(theme::c(LINE))
+                                        .cursor_pointer()
+                                        .hover(|s| s.border_color(theme::c(ACCENT)))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.modal = None;
+                                            this.split_pane_with_local(
+                                                &tab_id_local,
+                                                axis,
+                                                None,
+                                                None,
+                                                None,
+                                                window,
+                                                cx,
+                                            );
+                                        }))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap_2p5()
+                                                .child(theme::icon(
+                                                    IconName::Terminal,
+                                                    15.0,
+                                                    ACCENT_SOFT,
+                                                ))
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .flex_col()
+                                                        .child(
+                                                            div()
+                                                                .text_sm()
+                                                                .font_weight(FontWeight::MEDIUM)
+                                                                .text_color(theme::c(FG))
+                                                                .child("Local Shell"),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_xs()
+                                                                .text_color(theme::c(MUTED))
+                                                                .child("Open a new local terminal pane"),
+                                                        ),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme::c(ACCENT_SOFT))
+                                                .child("Open"),
+                                        ),
+                                )
+                            })
+                            .children(filtered_hosts.into_iter().map(|h| {
+                                let tid = tab_id.clone();
+                                let hid = h.id.clone();
+                                let label = h.label.clone();
+                                let endpoint = format!("{}@{}:{}", h.username, h.address, h.port);
+                                let endpoint_click = endpoint.clone();
+                                let is_prod = has_production_tag(&h.tags);
+                                div()
+                                    .id(SharedString::from(format!("split-pick-host-{}", h.id)))
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .px_3()
+                                    .py_2()
+                                    .rounded_lg()
+                                    .bg(theme::c(CANVAS))
+                                    .border_1()
+                                    .border_color(theme::c(LINE))
+                                    .cursor_pointer()
+                                    .hover(|s| s.border_color(theme::c(ACCENT)))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.modal = None;
+                                        this.split_pane_with_ssh(
+                                            &tid,
+                                            axis,
+                                            hid.clone(),
+                                            label.clone(),
+                                            endpoint_click.clone(),
+                                            window,
+                                            cx,
+                                        );
+                                    }))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap_2p5()
+                                            .child(theme::icon(
+                                                IconName::Server,
+                                                15.0,
+                                                ACCENT_SOFT,
+                                            ))
+                                            .child(
+                                                div()
+                                                    .min_w_0()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .flex_row()
+                                                            .items_center()
+                                                            .gap_1p5()
+                                                            .child(
+                                                                div()
+                                                                    .text_sm()
+                                                                    .font_weight(FontWeight::MEDIUM)
+                                                                    .text_color(theme::c(FG))
+                                                                    .truncate()
+                                                                    .child(h.label.clone()),
+                                                            )
+                                                            .when(is_prod, |d| {
+                                                                d.child(
+                                                                    div()
+                                                                        .px_1()
+                                                                        .py_0p5()
+                                                                        .rounded_sm()
+                                                                        .bg(theme::hsla(DANGER)
+                                                                            .opacity(0.20))
+                                                                        .text_xs()
+                                                                        .font_weight(
+                                                                            FontWeight::SEMIBOLD,
+                                                                        )
+                                                                        .text_color(theme::c(
+                                                                            DANGER_SOFT,
+                                                                        ))
+                                                                        .child("PROD"),
+                                                                )
+                                                            }),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .font_family(theme::mono_font())
+                                                            .text_color(theme::c(MUTED))
+                                                            .truncate()
+                                                            .child(endpoint),
+                                                    ),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme::c(ACCENT_SOFT))
+                                            .flex_shrink_0()
+                                            .child("Connect"),
+                                    )
+                            }))
+                            .children(filtered_ssh_cfg.into_iter().map(|entry| {
+                                let tid = tab_id.clone();
+                                let alias = entry.alias.clone();
+                                let host_id = format!("sshcfg:{alias}");
+                                let endpoint = format!(
+                                    "{}@{}:{}",
+                                    entry.user.as_deref().unwrap_or("root"),
+                                    entry.hostname,
+                                    entry.port
+                                );
+                                div()
+                                    .id(SharedString::from(format!(
+                                        "split-pick-sshcfg-{}",
+                                        entry.alias
+                                    )))
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .px_3()
+                                    .py_2()
+                                    .rounded_lg()
+                                    .bg(theme::c(CANVAS))
+                                    .border_1()
+                                    .border_color(theme::c(LINE))
+                                    .cursor_pointer()
+                                    .hover(|s| s.border_color(theme::c(ACCENT)))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.modal = None;
+                                        this.split_pane_with_ssh(
+                                            &tid,
+                                            axis,
+                                            host_id.clone(),
+                                            alias.clone(),
+                                            "~/.ssh/config".into(),
+                                            window,
+                                            cx,
+                                        );
+                                    }))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap_2p5()
+                                            .child(theme::icon(IconName::Cloud, 15.0, INFO_SOFT))
+                                            .child(
+                                                div()
+                                                    .min_w_0()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .child(
+                                                        div()
+                                                            .text_sm()
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(theme::c(FG))
+                                                            .truncate()
+                                                            .child(entry.alias.clone()),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .font_family(theme::mono_font())
+                                                            .text_color(theme::c(INFO_SOFT))
+                                                            .truncate()
+                                                            .child(endpoint),
+                                                    ),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme::c(MUTED))
+                                            .flex_shrink_0()
+                                            .child("~/.ssh/config"),
+                                    )
+                            })),
                     )
                     .into_any_element()
             }

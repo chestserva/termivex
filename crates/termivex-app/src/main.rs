@@ -8,15 +8,16 @@ mod theme;
 mod views;
 
 use app_models::{
-    ActiveModal, AuthPromptModal, NavSection, ReconnectSignal, SftpUiState, TabKind, TabStatus,
-    UnsavedCloseModal, UpdaterUiState, VaultTransferMode, WorkspaceTab,
+    ActiveModal, AuthPromptModal, ConfirmBroadcastModal, NavSection, ReconnectSignal, SftpUiState,
+    SplitHostPickerModal, TabKind, TabStatus, TerminalPane, UnsavedCloseModal, UpdaterUiState,
+    VaultTransferMode, WorkspaceTab,
 };
 use assets::TermivexAssets;
 use files_panel::FilesPanelView;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::InputState;
-use gpui_kit::component::resizable::{h_resizable, resizable_panel};
+use gpui_kit::component::resizable::{h_resizable, resizable_panel, v_resizable};
 use gpui_kit::component::{Icon, Sizable as _, TitleBar};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -29,6 +30,9 @@ use termivex_core::db::{
 };
 use termivex_core::events::{AuthInputPrompt, CoreEvent};
 use termivex_core::forward_manager::PortForwardStatus;
+use termivex_core::pane_tree::{
+    BroadcastState, FocusStep, PaneNode, RemoveLeafOutcome, SplitAxis, has_production_tag,
+};
 use termivex_core::pty_manager::{SshConfigHost, parse_user_ssh_config};
 use termivex_core::reconnect::{BackoffSchedule, WakeDetector};
 use termivex_core::{CoreState, sftp_manager};
@@ -143,7 +147,63 @@ impl TermivexApp {
                 let active_tid = app.read(cx).active_tab_id.clone();
                 if let Some(tid) = active_tid {
                     app.update(cx, |this, cx| {
-                        this.request_close_tab(tid, cx);
+                        let focused_pid = this
+                            .tabs
+                            .iter()
+                            .find(|t| t.id == tid)
+                            .filter(|t| t.panes.len() > 1)
+                            .map(|t| t.focused_pane_id.clone());
+                        if let Some(pid) = focused_pid {
+                            this.close_pane(&tid, &pid, Some(window), cx);
+                        } else {
+                            this.request_close_tab(tid, cx);
+                        }
+                    });
+                    cx.stop_propagation();
+                }
+            } else if (ctrl && shift && ks.key.eq_ignore_ascii_case("e"))
+                || (cmd && !shift && ks.key.eq_ignore_ascii_case("d"))
+            {
+                let active_tid = app.read(cx).active_tab_id.clone();
+                if let Some(tid) = active_tid {
+                    app.update(cx, |this, cx| {
+                        this.split_focused_pane(&tid, SplitAxis::Horizontal, window, cx);
+                    });
+                    cx.stop_propagation();
+                }
+            } else if (ctrl && shift && ks.key.eq_ignore_ascii_case("o"))
+                || (cmd && shift && ks.key.eq_ignore_ascii_case("d"))
+            {
+                let active_tid = app.read(cx).active_tab_id.clone();
+                if let Some(tid) = active_tid {
+                    app.update(cx, |this, cx| {
+                        this.split_focused_pane(&tid, SplitAxis::Vertical, window, cx);
+                    });
+                    cx.stop_propagation();
+                }
+            } else if ((ctrl && shift) || cmd) && matches!(ks.key.as_str(), "]" | "}") {
+                let active_tid = app.read(cx).active_tab_id.clone();
+                if let Some(tid) = active_tid {
+                    app.update(cx, |this, cx| {
+                        this.cycle_pane_focus(&tid, FocusStep::Next, window, cx);
+                    });
+                    cx.stop_propagation();
+                }
+            } else if ((ctrl && shift) || cmd) && matches!(ks.key.as_str(), "[" | "{") {
+                let active_tid = app.read(cx).active_tab_id.clone();
+                if let Some(tid) = active_tid {
+                    app.update(cx, |this, cx| {
+                        this.cycle_pane_focus(&tid, FocusStep::Prev, window, cx);
+                    });
+                    cx.stop_propagation();
+                }
+            } else if (ctrl && shift && ks.key.eq_ignore_ascii_case("i"))
+                || (cmd && shift && ks.key.eq_ignore_ascii_case("i"))
+            {
+                let active_tid = app.read(cx).active_tab_id.clone();
+                if let Some(tid) = active_tid {
+                    app.update(cx, |this, cx| {
+                        this.toggle_broadcast(&tid, cx);
                     });
                     cx.stop_propagation();
                 }
@@ -471,31 +531,34 @@ impl TermivexApp {
     fn handle_core_event(&mut self, event: CoreEvent, cx: &mut Context<Self>) {
         match event {
             CoreEvent::TerminalOutput(payload) => {
-                if let Some(tab) = self
-                    .tabs
-                    .iter_mut()
-                    .find(|t| t.session_id.as_deref() == Some(&payload.session_id))
-                {
-                    let new_cwd = tab
-                        .terminal
-                        .update(cx, |term, cx| term.feed_bytes(&payload.raw_bytes, cx));
-                    if let Some(cwd) = new_cwd {
-                        tab.cwd = Some(cwd.clone());
-                        if tab.files_open {
-                            tab.files_panel
-                                .update(cx, |fp, cx| fp.set_live_cwd(cwd, cx));
+                for tab in &mut self.tabs {
+                    let focused_id = tab.focused_pane_id.clone();
+                    let files_open = tab.files_open;
+                    if let Some(pane) = tab.pane_by_session_mut(&payload.session_id) {
+                        let pane_id = pane.id.clone();
+                        let new_cwd = pane
+                            .terminal
+                            .update(cx, |term, cx| term.feed_bytes(&payload.raw_bytes, cx));
+                        if let Some(cwd) = new_cwd {
+                            pane.cwd = Some(cwd.clone());
+                            if files_open && pane_id == focused_id {
+                                tab.files_panel
+                                    .update(cx, |fp, cx| fp.set_live_cwd(cwd, cx));
+                            }
                         }
+                        break;
                     }
                 }
             }
             CoreEvent::TerminalExit(payload) => {
-                let matching_tab = self
-                    .tabs
-                    .iter()
-                    .find(|t| t.session_id.as_deref() == Some(&payload.session_id))
-                    .map(|t| (t.id.clone(), t.kind.clone()));
+                let matching = self.tabs.iter().find_map(|t| {
+                    t.panes
+                        .iter()
+                        .find(|p| p.session_id.as_deref() == Some(&payload.session_id))
+                        .map(|p| (t.id.clone(), p.id.clone(), p.kind.clone()))
+                });
 
-                if let Some((tid, kind)) = matching_tab {
+                if let Some((tid, pid, kind)) = matching {
                     let should_reconnect = payload.unexpected_disconnect
                         && match &kind {
                             TabKind::Ssh { host_id } => {
@@ -514,34 +577,35 @@ impl TermivexApp {
                         };
 
                     if should_reconnect {
-                        self.start_tab_reconnect(tid, cx);
+                        self.start_pane_reconnect(tid, pid, cx);
                     } else {
-                        self.request_close_tab(tid, cx);
+                        self.close_pane(&tid, &pid, None, cx);
                     }
                 }
                 cx.notify();
             }
             CoreEvent::SessionNotice(payload) => {
-                if let Some(tab) = self
-                    .tabs
-                    .iter_mut()
-                    .find(|t| t.session_id.as_deref() == Some(&payload.session_id))
-                {
-                    if !tab.mux_notice_shown {
-                        tab.mux_notice_shown = true;
-                        self.banner_info = Some(payload.message);
+                let mut found = false;
+                for tab in &mut self.tabs {
+                    if let Some(pane) = tab.pane_by_session_mut(&payload.session_id) {
+                        found = true;
+                        if !pane.mux_notice_shown {
+                            pane.mux_notice_shown = true;
+                            self.banner_info = Some(payload.message.clone());
+                        }
+                        break;
                     }
-                } else {
+                }
+                if !found {
                     self.banner_info = Some(payload.message);
                 }
                 cx.notify();
             }
             CoreEvent::FilesChanged(payload) => {
-                if let Some(tab) = self
-                    .tabs
-                    .iter()
-                    .find(|t| t.session_id.as_deref() == Some(&payload.session_id))
-                    && tab.files_open
+                if let Some(tab) = self.tabs.iter().find(|t| {
+                    t.focused_pane().and_then(|p| p.session_id.as_deref())
+                        == Some(payload.session_id.as_str())
+                }) && tab.files_open
                 {
                     tab.files_panel.update(cx, |fp, cx| fp.refresh_context(cx));
                 }
@@ -556,6 +620,534 @@ impl TermivexApp {
             }
             CoreEvent::SystemWake => {}
         }
+    }
+
+    fn is_host_production(&self, host_id: &str) -> bool {
+        if host_id.starts_with("sshcfg:") {
+            return false;
+        }
+        self.hosts
+            .iter()
+            .find(|h| h.id == host_id)
+            .is_some_and(|h| has_production_tag(&h.tags))
+    }
+
+    pub fn focus_pane(
+        &mut self,
+        tab_id: &str,
+        pane_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id)
+            && tab.pane(pane_id).is_some()
+        {
+            tab.focused_pane_id = pane_id.to_string();
+            if let Some(pane) = tab.pane(pane_id) {
+                let term = pane.terminal.clone();
+                let sid = pane.session_id.clone();
+                let cwd = pane.cwd.clone();
+                let hid = match &pane.kind {
+                    TabKind::Ssh { host_id } => Some(host_id.clone()),
+                    TabKind::SshConfig { alias } => Some(format!("sshcfg:{alias}")),
+                    TabKind::Local { .. } => None,
+                };
+                term.update(cx, |tv, cx| tv.focus(window, cx));
+                if let Some(sid) = sid {
+                    tab.files_panel.update(cx, |fp, cx| {
+                        fp.set_session(sid, hid);
+                        if let Some(c) = cwd {
+                            fp.set_live_cwd(c, cx);
+                        }
+                    });
+                }
+            }
+            cx.notify();
+        }
+    }
+
+    pub fn cycle_pane_focus(
+        &mut self,
+        tab_id: &str,
+        step: FocusStep,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let next_pid = self.tabs.iter().find(|t| t.id == tab_id).and_then(|t| {
+            if t.panes.len() <= 1 {
+                None
+            } else {
+                t.layout.cycle_focus(&t.focused_pane_id, step)
+            }
+        });
+        if let Some(pid) = next_pid {
+            self.focus_pane(tab_id, &pid, window, cx);
+        }
+    }
+
+    pub fn open_split_host_picker(
+        &mut self,
+        tab_id: String,
+        axis: SplitAxis,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let search = cx.new(|cx| {
+            let s =
+                InputState::new(window, cx).placeholder("Search hosts, tags, or local shell...");
+            s.focus(window, cx);
+            s
+        });
+        self.modal = Some(ActiveModal::SplitHostPicker(SplitHostPickerModal {
+            tab_id,
+            axis,
+            search,
+        }));
+        cx.notify();
+    }
+
+    pub fn split_focused_pane(
+        &mut self,
+        tab_id: &str,
+        axis: SplitAxis,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let focused_info = self
+            .tabs
+            .iter()
+            .find(|t| t.id == tab_id)
+            .and_then(|t| t.focused_pane())
+            .map(|p| {
+                (
+                    p.kind.clone(),
+                    p.title.clone(),
+                    p.subtitle.clone(),
+                    p.cwd.clone(),
+                )
+            });
+
+        let Some((kind, title, subtitle, cwd)) = focused_info else {
+            return;
+        };
+
+        match kind {
+            TabKind::Local { shell } => {
+                let shell_opt = if shell == "system" { None } else { Some(shell) };
+                self.split_pane_with_local(tab_id, axis, shell_opt, cwd, Some(title), window, cx);
+            }
+            TabKind::Ssh { host_id } => {
+                self.split_pane_with_ssh(tab_id, axis, host_id, title, subtitle, window, cx);
+            }
+            TabKind::SshConfig { alias } => {
+                let host_id = format!("sshcfg:{alias}");
+                self.split_pane_with_ssh(
+                    tab_id,
+                    axis,
+                    host_id,
+                    alias,
+                    "~/.ssh/config".into(),
+                    window,
+                    cx,
+                );
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn split_pane_with_local(
+        &mut self,
+        tab_id: &str,
+        axis: SplitAxis,
+        shell_type: Option<String>,
+        cwd: Option<String>,
+        title_override: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let shell_label = shell_type.clone().unwrap_or_else(|| {
+            if cfg!(windows) {
+                "powershell".into()
+            } else {
+                "system".into()
+            }
+        });
+        let terminal =
+            cx.new(|cx| TerminalView::new(self.core.clone(), self.rt.clone(), window, cx));
+        match self.core.pty.spawn_local_shell(
+            self.core.events.clone(),
+            shell_type,
+            cwd.clone(),
+            100,
+            30,
+        ) {
+            Ok(session_id) => {
+                terminal.update(cx, |t, cx| {
+                    t.set_session_id(session_id.clone(), cx);
+                    t.focus(window, cx);
+                });
+                let title = title_override.unwrap_or_else(|| {
+                    if cfg!(windows) {
+                        shell_label.clone()
+                    } else {
+                        "Terminal".into()
+                    }
+                });
+                let subtitle = cwd.clone().unwrap_or_else(|| shell_label.clone());
+                let new_pane_id = Uuid::new_v4().to_string();
+                let pane = TerminalPane {
+                    id: new_pane_id.clone(),
+                    session_id: Some(session_id.clone()),
+                    title,
+                    subtitle,
+                    kind: TabKind::Local { shell: shell_label },
+                    status: TabStatus::Connected,
+                    cwd: cwd.clone(),
+                    is_production: false,
+                    mux_notice_shown: false,
+                    reconnect_tx: None,
+                    terminal,
+                };
+                if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+                    let target_id = tab.focused_pane_id.clone();
+                    let split_id = Uuid::new_v4().to_string();
+                    if tab
+                        .layout
+                        .split_leaf(&target_id, axis, split_id, new_pane_id.clone())
+                    {
+                        tab.panes.push(pane);
+                        tab.focused_pane_id = new_pane_id;
+                        tab.files_panel.update(cx, |fp, cx| {
+                            fp.set_session(session_id, None);
+                            if let Some(c) = cwd {
+                                fp.set_live_cwd(c, cx);
+                            }
+                        });
+                        tab.sync_broadcast_sinks(cx);
+                    }
+                }
+                cx.notify();
+            }
+            Err(e) => {
+                self.banner_error = Some(e.to_string());
+                cx.notify();
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn split_pane_with_ssh(
+        &mut self,
+        tab_id: &str,
+        axis: SplitAxis,
+        host_id: String,
+        title: String,
+        subtitle: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let is_production = self.is_host_production(&host_id);
+        let terminal =
+            cx.new(|cx| TerminalView::new(self.core.clone(), self.rt.clone(), window, cx));
+        terminal.update(cx, |t, cx| {
+            t.feed_status_line(
+                &format!("\x1b[38;5;209m● Connecting to {title} ({subtitle})...\x1b[0m\r\n"),
+                cx,
+            );
+            t.focus(window, cx);
+        });
+
+        let new_pane_id = Uuid::new_v4().to_string();
+        let pane = TerminalPane {
+            id: new_pane_id.clone(),
+            session_id: None,
+            title,
+            subtitle,
+            kind: TabKind::Ssh {
+                host_id: host_id.clone(),
+            },
+            status: TabStatus::Connecting,
+            cwd: None,
+            is_production,
+            mux_notice_shown: false,
+            reconnect_tx: None,
+            terminal,
+        };
+
+        let inserted = if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+            let target_id = tab.focused_pane_id.clone();
+            let split_id = Uuid::new_v4().to_string();
+            if tab
+                .layout
+                .split_leaf(&target_id, axis, split_id, new_pane_id.clone())
+            {
+                tab.panes.push(pane);
+                tab.focused_pane_id = new_pane_id.clone();
+                tab.sync_broadcast_sinks(cx);
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
+        if !inserted {
+            return;
+        }
+        cx.notify();
+
+        let tab_id_owned = tab_id.to_string();
+        let core = self.core.clone();
+        let rt = self.rt.clone();
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn(async move {
+                    core.ssh
+                        .connect_ssh_session_with_prompter(
+                            core.events.clone(),
+                            core.db.clone(),
+                            core.host_key_verifier(),
+                            core.auth_prompter(),
+                            &host_id,
+                            100,
+                            30,
+                            None,
+                        )
+                        .await
+                })
+                .await;
+
+            let _ = this.update(cx, |this, cx| {
+                if let Some(tab) = this.tabs.iter_mut().find(|t| t.id == tab_id_owned) {
+                    let is_focused = tab.focused_pane_id == new_pane_id;
+                    let mut connected_sid: Option<(String, Option<String>)> = None;
+                    if let Some(pane) = tab.pane_mut(&new_pane_id) {
+                        match res {
+                            Ok(Ok(sid)) => {
+                                pane.session_id = Some(sid.clone());
+                                pane.status = TabStatus::Connected;
+                                let hid = match &pane.kind {
+                                    TabKind::Ssh { host_id } => Some(host_id.clone()),
+                                    TabKind::SshConfig { alias } => Some(format!("sshcfg:{alias}")),
+                                    TabKind::Local { .. } => None,
+                                };
+                                pane.terminal
+                                    .update(cx, |t, cx| t.set_session_id(sid.clone(), cx));
+                                connected_sid = Some((sid, hid));
+                            }
+                            Ok(Err(e)) => {
+                                let msg = e.to_string();
+                                pane.status = TabStatus::Error(msg.clone());
+                                pane.terminal.update(cx, |t, cx| {
+                                    t.feed_status_line(
+                                        &format!(
+                                            "\r\n\x1b[31m✗ Connection failed: {msg}\x1b[0m\r\n"
+                                        ),
+                                        cx,
+                                    );
+                                });
+                            }
+                            Err(e) => {
+                                pane.status = TabStatus::Error(e.to_string());
+                            }
+                        }
+                    }
+                    if is_focused && let Some((sid, hid)) = connected_sid {
+                        tab.files_panel.update(cx, |fp, _| fp.set_session(sid, hid));
+                    }
+                    tab.sync_broadcast_sinks(cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn close_pane(
+        &mut self,
+        tab_id: &str,
+        pane_id: &str,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let pane_count = self
+            .tabs
+            .iter()
+            .find(|t| t.id == tab_id)
+            .map(|t| t.panes.len())
+            .unwrap_or(0);
+
+        if pane_count <= 1 {
+            self.request_close_tab(tab_id.to_string(), cx);
+            return;
+        }
+
+        let mut next_focus_term: Option<Entity<TerminalView>> = None;
+        if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+            if let Some(pos) = tab.panes.iter().position(|p| p.id == pane_id) {
+                let removed = tab.panes.remove(pos);
+                if let Some(tx) = removed.reconnect_tx {
+                    let _ = tx.send(Some(ReconnectSignal::Cancel));
+                }
+                if let Some(sid) = removed.session_id {
+                    let core = self.core.clone();
+                    self.rt.spawn(async move {
+                        let _ = core.close_terminal(&sid).await;
+                    });
+                }
+            }
+            let suggested_next = match tab.layout.remove_leaf(pane_id) {
+                RemoveLeafOutcome::Removed { next_focus } => Some(next_focus),
+                RemoveLeafOutcome::LastLeafRemoved | RemoveLeafOutcome::NotFound => None,
+            };
+            let remaining = tab.layout.leaf_count();
+            tab.broadcast.remove_pane(pane_id, remaining);
+            if tab.focused_pane_id == pane_id
+                && let Some(next_id) =
+                    suggested_next.or_else(|| tab.layout.leaf_ids().into_iter().next())
+            {
+                tab.focused_pane_id = next_id.clone();
+                if let Some(p) = tab.pane(&next_id) {
+                    next_focus_term = Some(p.terminal.clone());
+                    if let Some(sid) = p.session_id.clone() {
+                        let hid = match &p.kind {
+                            TabKind::Ssh { host_id } => Some(host_id.clone()),
+                            TabKind::SshConfig { alias } => Some(format!("sshcfg:{alias}")),
+                            TabKind::Local { .. } => None,
+                        };
+                        tab.files_panel.update(cx, |fp, _| fp.set_session(sid, hid));
+                    }
+                }
+            }
+            tab.sync_broadcast_sinks(cx);
+        }
+
+        if let (Some(win), Some(term)) = (window, next_focus_term) {
+            term.update(cx, |tv, cx| tv.focus(win, cx));
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_broadcast(&mut self, tab_id: &str, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) else {
+            return;
+        };
+
+        if tab.broadcast.enabled {
+            tab.broadcast.disable();
+            tab.sync_broadcast_sinks(cx);
+            cx.notify();
+            return;
+        }
+
+        if tab.panes.len() < 2 {
+            self.banner_info =
+                Some("Split the terminal into 2 or more panes to broadcast input.".into());
+            cx.notify();
+            return;
+        }
+
+        let all_leaves = tab.layout.leaf_ids();
+        let target_ids: Vec<String> = if tab.broadcast.selected_panes.is_empty() {
+            all_leaves.clone()
+        } else {
+            all_leaves
+                .iter()
+                .filter(|id| tab.broadcast.selected_panes.contains(*id))
+                .cloned()
+                .collect()
+        };
+        let target_ids = if target_ids.is_empty() {
+            all_leaves
+        } else {
+            target_ids
+        };
+
+        let prod_hosts: Vec<String> = target_ids
+            .iter()
+            .filter_map(|pid| tab.pane(pid))
+            .filter(|p| p.is_production)
+            .map(|p| format!("{} ({})", p.title, p.subtitle))
+            .collect();
+
+        if !prod_hosts.is_empty() {
+            self.modal = Some(ActiveModal::ConfirmBroadcast(ConfirmBroadcastModal {
+                tab_id: tab_id.to_string(),
+                target_pane_ids: target_ids,
+                production_hosts: prod_hosts,
+            }));
+            cx.notify();
+            return;
+        }
+
+        tab.broadcast.selected_panes = target_ids.into_iter().collect();
+        tab.broadcast.enabled = true;
+        tab.sync_broadcast_sinks(cx);
+        cx.notify();
+    }
+
+    pub fn confirm_enable_broadcast(
+        &mut self,
+        tab_id: &str,
+        target_pane_ids: Vec<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+            tab.broadcast.selected_panes = target_pane_ids.into_iter().collect();
+            tab.broadcast.enabled = !tab.broadcast.selected_panes.is_empty();
+            tab.sync_broadcast_sinks(cx);
+        }
+        self.modal = None;
+        cx.notify();
+    }
+
+    pub fn toggle_pane_in_broadcast(
+        &mut self,
+        tab_id: &str,
+        pane_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) else {
+            return;
+        };
+
+        let adding = !tab.broadcast.is_pane_broadcasting(pane_id);
+        let is_prod = tab.pane(pane_id).is_some_and(|p| p.is_production);
+
+        if adding && is_prod {
+            let mut next_targets: Vec<String> = if tab.broadcast.enabled {
+                tab.broadcast.selected_panes.iter().cloned().collect()
+            } else {
+                Vec::new()
+            };
+            if !next_targets.iter().any(|id| id == pane_id) {
+                next_targets.push(pane_id.to_string());
+            }
+            let prod_hosts: Vec<String> = next_targets
+                .iter()
+                .filter_map(|pid| tab.pane(pid))
+                .filter(|p| p.is_production)
+                .map(|p| format!("{} ({})", p.title, p.subtitle))
+                .collect();
+            self.modal = Some(ActiveModal::ConfirmBroadcast(ConfirmBroadcastModal {
+                tab_id: tab_id.to_string(),
+                target_pane_ids: next_targets,
+                production_hosts: prod_hosts,
+            }));
+            cx.notify();
+            return;
+        }
+
+        if !tab.broadcast.enabled {
+            tab.broadcast.selected_panes.clear();
+            tab.broadcast.selected_panes.insert(pane_id.to_string());
+            tab.broadcast.enabled = true;
+        } else {
+            tab.broadcast.toggle_pane(pane_id);
+        }
+        tab.sync_broadcast_sinks(cx);
+        cx.notify();
     }
 
     pub fn open_local_shell_tab(
@@ -574,6 +1166,7 @@ impl TermivexApp {
             }
         });
         let tab_id = Uuid::new_v4().to_string();
+        let pane_id = Uuid::new_v4().to_string();
         let terminal =
             cx.new(|cx| TerminalView::new(self.core.clone(), self.rt.clone(), window, cx));
         let files_panel = cx.new(|cx| {
@@ -608,18 +1201,28 @@ impl TermivexApp {
                     }
                 });
                 let subtitle = cwd.clone().unwrap_or_else(|| shell_label.clone());
-                self.tabs.push(WorkspaceTab {
-                    id: tab_id.clone(),
+                let pane = TerminalPane {
+                    id: pane_id.clone(),
                     session_id: Some(session_id),
-                    title,
-                    subtitle,
+                    title: title.clone(),
+                    subtitle: subtitle.clone(),
                     kind: TabKind::Local { shell: shell_label },
                     status: TabStatus::Connected,
                     cwd,
-                    files_open: false,
+                    is_production: false,
                     mux_notice_shown: false,
                     reconnect_tx: None,
                     terminal,
+                };
+                self.tabs.push(WorkspaceTab {
+                    id: tab_id.clone(),
+                    title,
+                    subtitle,
+                    layout: PaneNode::leaf(pane_id.clone()),
+                    panes: vec![pane],
+                    focused_pane_id: pane_id,
+                    broadcast: BroadcastState::default(),
+                    files_open: false,
                     files_panel,
                 });
                 self.active_tab_id = Some(tab_id);
@@ -641,6 +1244,8 @@ impl TermivexApp {
         cx: &mut Context<Self>,
     ) {
         let tab_id = Uuid::new_v4().to_string();
+        let pane_id = Uuid::new_v4().to_string();
+        let is_production = self.is_host_production(&host_id);
         let terminal =
             cx.new(|cx| TerminalView::new(self.core.clone(), self.rt.clone(), window, cx));
         let files_panel = cx.new(|cx| {
@@ -662,21 +1267,32 @@ impl TermivexApp {
             t.focus(window, cx);
         });
 
-        self.tabs.push(WorkspaceTab {
-            id: tab_id.clone(),
+        let pane = TerminalPane {
+            id: pane_id.clone(),
             session_id: None,
-            title,
-            subtitle,
+            title: title.clone(),
+            subtitle: subtitle.clone(),
             kind: TabKind::Ssh {
                 host_id: host_id.clone(),
             },
             status: TabStatus::Connecting,
             cwd: None,
-            files_open: false,
+            is_production,
             mux_notice_shown: false,
             reconnect_tx: None,
-            terminal: terminal.clone(),
-            files_panel: files_panel.clone(),
+            terminal,
+        };
+
+        self.tabs.push(WorkspaceTab {
+            id: tab_id.clone(),
+            title,
+            subtitle,
+            layout: PaneNode::leaf(pane_id.clone()),
+            panes: vec![pane],
+            focused_pane_id: pane_id.clone(),
+            broadcast: BroadcastState::default(),
+            files_open: false,
+            files_panel,
         });
         self.active_tab_id = Some(tab_id.clone());
         cx.notify();
@@ -703,32 +1319,42 @@ impl TermivexApp {
 
             let _ = this.update(cx, |this, cx| {
                 if let Some(tab) = this.tabs.iter_mut().find(|t| t.id == tab_id) {
-                    match res {
-                        Ok(Ok(sid)) => {
-                            tab.session_id = Some(sid.clone());
-                            tab.status = TabStatus::Connected;
-                            let hid = match &tab.kind {
-                                TabKind::Ssh { host_id } => Some(host_id.clone()),
-                                _ => None,
-                            };
-                            tab.terminal
-                                .update(cx, |t, cx| t.set_session_id(sid.clone(), cx));
-                            tab.files_panel.update(cx, |fp, _| fp.set_session(sid, hid));
-                        }
-                        Ok(Err(e)) => {
-                            let msg = e.to_string();
-                            tab.status = TabStatus::Error(msg.clone());
-                            tab.terminal.update(cx, |t, cx| {
-                                t.feed_status_line(
-                                    &format!("\r\n\x1b[31m✗ Connection failed: {msg}\x1b[0m\r\n"),
-                                    cx,
-                                );
-                            });
-                        }
-                        Err(e) => {
-                            tab.status = TabStatus::Error(e.to_string());
+                    let is_focused = tab.focused_pane_id == pane_id;
+                    let mut connected_sid: Option<(String, Option<String>)> = None;
+                    if let Some(pane) = tab.pane_mut(&pane_id) {
+                        match res {
+                            Ok(Ok(sid)) => {
+                                pane.session_id = Some(sid.clone());
+                                pane.status = TabStatus::Connected;
+                                let hid = match &pane.kind {
+                                    TabKind::Ssh { host_id } => Some(host_id.clone()),
+                                    _ => None,
+                                };
+                                pane.terminal
+                                    .update(cx, |t, cx| t.set_session_id(sid.clone(), cx));
+                                connected_sid = Some((sid, hid));
+                            }
+                            Ok(Err(e)) => {
+                                let msg = e.to_string();
+                                pane.status = TabStatus::Error(msg.clone());
+                                pane.terminal.update(cx, |t, cx| {
+                                    t.feed_status_line(
+                                        &format!(
+                                            "\r\n\x1b[31m✗ Connection failed: {msg}\x1b[0m\r\n"
+                                        ),
+                                        cx,
+                                    );
+                                });
+                            }
+                            Err(e) => {
+                                pane.status = TabStatus::Error(e.to_string());
+                            }
                         }
                     }
+                    if is_focused && let Some((sid, hid)) = connected_sid {
+                        tab.files_panel.update(cx, |fp, _| fp.set_session(sid, hid));
+                    }
+                    tab.sync_broadcast_sinks(cx);
                 }
                 cx.notify();
             });
@@ -746,13 +1372,15 @@ impl TermivexApp {
         self.connect_ssh_host_tab(host_id, alias.clone(), "~/.ssh/config".into(), window, cx);
     }
 
-    pub fn cancel_tab_reconnect(&mut self, tab_id: &str, cx: &mut Context<Self>) {
-        if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
-            if let Some(tx) = tab.reconnect_tx.take() {
+    pub fn cancel_pane_reconnect(&mut self, tab_id: &str, pane_id: &str, cx: &mut Context<Self>) {
+        if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id)
+            && let Some(pane) = tab.pane_mut(pane_id)
+        {
+            if let Some(tx) = pane.reconnect_tx.take() {
                 let _ = tx.send(Some(ReconnectSignal::Cancel));
             }
-            tab.status = TabStatus::Disconnected;
-            tab.terminal.update(cx, |t, cx| {
+            pane.status = TabStatus::Disconnected;
+            pane.terminal.update(cx, |t, cx| {
                 t.feed_status_line(
                     "\r\n\x1b[38;5;245m● Auto-reconnect cancelled\x1b[0m\r\n",
                     cx,
@@ -762,44 +1390,57 @@ impl TermivexApp {
         }
     }
 
-    pub fn trigger_tab_retry_now(&mut self, tab_id: &str, cx: &mut Context<Self>) {
-        if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
-            if let Some(ref tx) = tab.reconnect_tx {
-                let _ = tx.send(Some(ReconnectSignal::RetryNow));
-            } else {
-                self.start_tab_reconnect(tab_id.to_string(), cx);
-            }
+    pub fn trigger_pane_retry_now(&mut self, tab_id: &str, pane_id: &str, cx: &mut Context<Self>) {
+        let existing_tx = self
+            .tabs
+            .iter()
+            .find(|t| t.id == tab_id)
+            .and_then(|t| t.pane(pane_id))
+            .and_then(|p| p.reconnect_tx.clone());
+        if let Some(tx) = existing_tx {
+            let _ = tx.send(Some(ReconnectSignal::RetryNow));
+        } else {
+            self.start_pane_reconnect(tab_id.to_string(), pane_id.to_string(), cx);
         }
     }
 
-    pub fn start_tab_reconnect(&mut self, tab_id: String, cx: &mut Context<Self>) {
+    pub fn start_pane_reconnect(
+        &mut self,
+        tab_id: String,
+        pane_id: String,
+        cx: &mut Context<Self>,
+    ) {
         let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) else {
             return;
         };
-        let host_id = match &tab.kind {
+        let Some(pane) = tab.pane_mut(&pane_id) else {
+            return;
+        };
+        let host_id = match &pane.kind {
             TabKind::Ssh { host_id } => host_id.clone(),
             TabKind::SshConfig { alias } => format!("sshcfg:{alias}"),
             TabKind::Local { .. } => return,
         };
 
-        if let Some(prev_tx) = tab.reconnect_tx.take() {
+        if let Some(prev_tx) = pane.reconnect_tx.take() {
             let _ = prev_tx.send(Some(ReconnectSignal::Cancel));
         }
 
         let (ctrl_tx, mut ctrl_rx) = tokio::sync::watch::channel::<Option<ReconnectSignal>>(None);
-        tab.reconnect_tx = Some(ctrl_tx);
-        tab.session_id = None;
-        tab.status = TabStatus::Reconnecting {
+        pane.reconnect_tx = Some(ctrl_tx);
+        pane.session_id = None;
+        pane.status = TabStatus::Reconnecting {
             attempt: 1,
             retry_in_secs: None,
             last_error: None,
         };
-        tab.terminal.update(cx, |t, cx| {
+        pane.terminal.update(cx, |t, cx| {
             t.feed_status_line(
                 "\r\n\x1b[38;5;209m● Connection lost — reconnecting (scrollback preserved)...\x1b[0m\r\n",
                 cx,
             );
         });
+        tab.sync_broadcast_sinks(cx);
         cx.notify();
 
         let core = self.core.clone();
@@ -814,20 +1455,21 @@ impl TermivexApp {
                 let grid_opt = this
                     .update(cx, |this, cx| {
                         let tab = this.tabs.iter_mut().find(|t| t.id == tab_id)?;
-                        if matches!(tab.status, TabStatus::Disconnected) {
+                        let pane = tab.pane_mut(&pane_id)?;
+                        if matches!(pane.status, TabStatus::Disconnected) {
                             return None;
                         }
-                        let last_err = match &tab.status {
+                        let last_err = match &pane.status {
                             TabStatus::Reconnecting { last_error, .. } => last_error.clone(),
                             _ => None,
                         };
-                        tab.status = TabStatus::Reconnecting {
+                        pane.status = TabStatus::Reconnecting {
                             attempt,
                             retry_in_secs: None,
                             last_error: last_err,
                         };
                         cx.notify();
-                        Some(tab.terminal.read(cx).current_grid_size())
+                        Some(pane.terminal.read(cx).current_grid_size())
                     })
                     .ok()
                     .flatten();
@@ -874,18 +1516,28 @@ impl TermivexApp {
                     Ok(Ok(new_sid)) => {
                         let _ = this.update(cx, |this, cx| {
                             if let Some(tab) = this.tabs.iter_mut().find(|t| t.id == tab_id) {
-                                tab.session_id = Some(new_sid.clone());
-                                tab.status = TabStatus::Connected;
-                                tab.reconnect_tx = None;
-                                let hid = match &tab.kind {
-                                    TabKind::Ssh { host_id } => Some(host_id.clone()),
-                                    TabKind::SshConfig { alias } => Some(format!("sshcfg:{alias}")),
-                                    TabKind::Local { .. } => None,
-                                };
-                                tab.terminal
-                                    .update(cx, |t, cx| t.set_session_id(new_sid.clone(), cx));
-                                tab.files_panel
-                                    .update(cx, |fp, _| fp.set_session(new_sid, hid));
+                                let is_focused = tab.focused_pane_id == pane_id;
+                                let mut hid_for_files: Option<String> = None;
+                                if let Some(pane) = tab.pane_mut(&pane_id) {
+                                    pane.session_id = Some(new_sid.clone());
+                                    pane.status = TabStatus::Connected;
+                                    pane.reconnect_tx = None;
+                                    hid_for_files = match &pane.kind {
+                                        TabKind::Ssh { host_id } => Some(host_id.clone()),
+                                        TabKind::SshConfig { alias } => {
+                                            Some(format!("sshcfg:{alias}"))
+                                        }
+                                        TabKind::Local { .. } => None,
+                                    };
+                                    pane.terminal
+                                        .update(cx, |t, cx| t.set_session_id(new_sid.clone(), cx));
+                                }
+                                if is_focused {
+                                    tab.files_panel.update(cx, |fp, _| {
+                                        fp.set_session(new_sid.clone(), hid_for_files);
+                                    });
+                                }
+                                tab.sync_broadcast_sinks(cx);
                                 cx.notify();
                             }
                         });
@@ -895,10 +1547,12 @@ impl TermivexApp {
                         let err_msg = e.to_string();
                         if err_msg.contains("Authentication cancelled by user") {
                             let _ = this.update(cx, |this, cx| {
-                                if let Some(tab) = this.tabs.iter_mut().find(|t| t.id == tab_id) {
-                                    tab.status = TabStatus::Disconnected;
-                                    tab.reconnect_tx = None;
-                                    tab.terminal.update(cx, |t, cx| {
+                                if let Some(tab) = this.tabs.iter_mut().find(|t| t.id == tab_id)
+                                    && let Some(pane) = tab.pane_mut(&pane_id)
+                                {
+                                    pane.status = TabStatus::Disconnected;
+                                    pane.reconnect_tx = None;
+                                    pane.terminal.update(cx, |t, cx| {
                                         t.feed_status_line(
                                             "\r\n\x1b[38;5;245m● Reconnect paused (authentication cancelled)\x1b[0m\r\n",
                                             cx,
@@ -917,8 +1571,9 @@ impl TermivexApp {
                                 .update(cx, |this, cx| {
                                     if let Some(tab) =
                                         this.tabs.iter_mut().find(|t| t.id == tab_id)
+                                        && let Some(pane) = tab.pane_mut(&pane_id)
                                     {
-                                        tab.status = TabStatus::Reconnecting {
+                                        pane.status = TabStatus::Reconnecting {
                                             attempt,
                                             retry_in_secs: Some(rem),
                                             last_error: Some(err_msg.clone()),
@@ -998,14 +1653,16 @@ impl TermivexApp {
     pub fn force_close_tab(&mut self, tab_id: String, cx: &mut Context<Self>) {
         if let Some(pos) = self.tabs.iter().position(|t| t.id == tab_id) {
             let removed = self.tabs.remove(pos);
-            if let Some(tx) = removed.reconnect_tx {
-                let _ = tx.send(Some(ReconnectSignal::Cancel));
-            }
-            if let Some(sid) = removed.session_id {
-                let core = self.core.clone();
-                self.rt.spawn(async move {
-                    let _ = core.close_terminal(&sid).await;
-                });
+            for pane in removed.panes {
+                if let Some(tx) = pane.reconnect_tx {
+                    let _ = tx.send(Some(ReconnectSignal::Cancel));
+                }
+                if let Some(sid) = pane.session_id {
+                    let core = self.core.clone();
+                    self.rt.spawn(async move {
+                        let _ = core.close_terminal(&sid).await;
+                    });
+                }
             }
             if self.active_tab_id.as_deref() == Some(&tab_id) {
                 self.active_tab_id = self
@@ -1523,6 +2180,390 @@ impl TermivexApp {
             )
     }
 
+    fn render_pane_node(
+        &self,
+        tab_idx: usize,
+        node: &PaneNode,
+        path_id: &str,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let tab = &self.tabs[tab_idx];
+        let tab_id = tab.id.clone();
+
+        match node {
+            PaneNode::Split {
+                id,
+                axis,
+                first,
+                second,
+            } => {
+                let first_el = self.render_pane_node(tab_idx, first, &format!("{path_id}L"), cx);
+                let second_el = self.render_pane_node(tab_idx, second, &format!("{path_id}R"), cx);
+                let resizer_id = SharedString::from(format!("split-{id}"));
+                match axis {
+                    SplitAxis::Horizontal => h_resizable(resizer_id)
+                        .child(resizable_panel().child(first_el))
+                        .child(resizable_panel().child(second_el))
+                        .into_any_element(),
+                    SplitAxis::Vertical => v_resizable(resizer_id)
+                        .child(resizable_panel().child(first_el))
+                        .child(resizable_panel().child(second_el))
+                        .into_any_element(),
+                }
+            }
+            PaneNode::Leaf(pane_id) => {
+                let Some(pane) = tab.pane(pane_id) else {
+                    return div().size_full().into_any_element();
+                };
+                let is_multi_pane = tab.panes.len() > 1;
+                let is_focused = tab.focused_pane_id == pane.id;
+                let is_broadcasting = tab.broadcast.is_pane_broadcasting(&pane.id);
+                let pane_status_color = match &pane.status {
+                    TabStatus::Connected => theme::OK,
+                    TabStatus::Connecting | TabStatus::Reconnecting { .. } => theme::WARN,
+                    TabStatus::Disconnected => theme::MUTED,
+                    TabStatus::Error(_) => theme::DANGER,
+                };
+                let reconnecting_info = match &pane.status {
+                    TabStatus::Reconnecting {
+                        attempt,
+                        retry_in_secs,
+                        last_error,
+                    } => Some((*attempt, *retry_in_secs, last_error.clone())),
+                    _ => None,
+                };
+
+                let tid_focus = tab_id.clone();
+                let pid_focus = pane.id.clone();
+                let tid_bcast = tab_id.clone();
+                let pid_bcast = pane.id.clone();
+                let tid_close = tab_id.clone();
+                let pid_close = pane.id.clone();
+                let tid_retry = tab_id.clone();
+                let pid_retry = pane.id.clone();
+                let tid_cancel = tab_id.clone();
+                let pid_cancel = pane.id.clone();
+
+                let mut container = div()
+                    .id(SharedString::from(format!("pane-{}", pane.id)))
+                    .relative()
+                    .flex()
+                    .flex_col()
+                    .size_full()
+                    .overflow_hidden()
+                    .bg(theme::c(theme::CANVAS))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, window, cx| {
+                            let already_focused = this
+                                .tabs
+                                .iter()
+                                .find(|t| t.id == tid_focus)
+                                .is_some_and(|t| t.focused_pane_id == pid_focus);
+                            if !already_focused {
+                                this.focus_pane(&tid_focus, &pid_focus, window, cx);
+                            }
+                        }),
+                    );
+
+                if is_multi_pane {
+                    container = if is_broadcasting {
+                        container.border_2().border_color(theme::c(theme::WARN))
+                    } else if is_focused {
+                        container.border_1().border_color(theme::c(theme::ACCENT))
+                    } else {
+                        container
+                            .border_1()
+                            .border_color(theme::c(theme::LINE_SUBTLE))
+                    };
+                }
+
+                container
+                    .when(is_multi_pane, |d| {
+                        d.child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .h(px(28.))
+                                .px_2p5()
+                                .flex_shrink_0()
+                                .bg(if is_broadcasting {
+                                    theme::hsla(theme::WARN).opacity(0.14)
+                                } else if is_focused {
+                                    theme::hsla(theme::SURFACE)
+                                } else {
+                                    theme::hsla(theme::CHROME)
+                                })
+                                .border_b_1()
+                                .border_color(if is_broadcasting {
+                                    theme::c(theme::WARN)
+                                } else {
+                                    theme::c(theme::LINE_SUBTLE)
+                                })
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .min_w_0()
+                                        .child(
+                                            div()
+                                                .w(px(6.))
+                                                .h(px(6.))
+                                                .flex_shrink_0()
+                                                .rounded_full()
+                                                .bg(theme::c(pane_status_color)),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(if is_focused {
+                                                    FontWeight::SEMIBOLD
+                                                } else {
+                                                    FontWeight::MEDIUM
+                                                })
+                                                .text_color(theme::c(if is_focused {
+                                                    theme::FG
+                                                } else {
+                                                    theme::SOFT
+                                                }))
+                                                .truncate()
+                                                .child(pane.title.clone()),
+                                        )
+                                        .when(pane.is_production, |d| {
+                                            d.child(
+                                                div()
+                                                    .px_1()
+                                                    .py_0p5()
+                                                    .rounded_sm()
+                                                    .flex_shrink_0()
+                                                    .bg(theme::hsla(theme::DANGER).opacity(0.20))
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(theme::c(theme::DANGER_SOFT))
+                                                    .child("PROD"),
+                                            )
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .flex_shrink_0()
+                                        .child(
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "pane-bcast-{}",
+                                                    pane.id
+                                                )))
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap_1()
+                                                .px_1p5()
+                                                .py_0p5()
+                                                .rounded_md()
+                                                .cursor_pointer()
+                                                .bg(if is_broadcasting {
+                                                    theme::hsla(theme::WARN).opacity(0.24)
+                                                } else {
+                                                    theme::hsla(theme::SURFACE)
+                                                })
+                                                .border_1()
+                                                .border_color(if is_broadcasting {
+                                                    theme::c(theme::WARN)
+                                                } else {
+                                                    theme::c(theme::LINE_SUBTLE)
+                                                })
+                                                .hover(|s| s.border_color(theme::c(theme::WARN)))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.toggle_pane_in_broadcast(
+                                                        &tid_bcast, &pid_bcast, cx,
+                                                    );
+                                                    cx.stop_propagation();
+                                                }))
+                                                .child(theme::icon(
+                                                    IconName::Radio,
+                                                    10.0,
+                                                    if is_broadcasting {
+                                                        theme::WARN_SOFT
+                                                    } else {
+                                                        theme::MUTED
+                                                    },
+                                                ))
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_weight(if is_broadcasting {
+                                                            FontWeight::SEMIBOLD
+                                                        } else {
+                                                            FontWeight::NORMAL
+                                                        })
+                                                        .text_color(theme::c(if is_broadcasting {
+                                                            theme::WARN_SOFT
+                                                        } else {
+                                                            theme::MUTED
+                                                        }))
+                                                        .child("BCAST"),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "pane-close-{}",
+                                                    pane.id
+                                                )))
+                                                .w(px(20.))
+                                                .h(px(20.))
+                                                .rounded_md()
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .cursor_pointer()
+                                                .hover(|s| s.bg(theme::c(theme::RAISED)))
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        this.close_pane(
+                                                            &tid_close,
+                                                            &pid_close,
+                                                            Some(window),
+                                                            cx,
+                                                        );
+                                                        cx.stop_propagation();
+                                                    },
+                                                ))
+                                                .child(theme::icon(
+                                                    IconName::X,
+                                                    11.0,
+                                                    theme::MUTED,
+                                                )),
+                                        ),
+                                ),
+                        )
+                    })
+                    .child(
+                        div()
+                            .relative()
+                            .flex_1()
+                            .size_full()
+                            .overflow_hidden()
+                            .child(pane.terminal.clone())
+                            .when_some(reconnecting_info, |d, (attempt, retry_in, last_err)| {
+                                let detail = match retry_in {
+                                    Some(secs) => {
+                                        format!("Retrying in {secs}s · scrollback preserved")
+                                    }
+                                    None => "Connecting… · scrollback preserved".into(),
+                                };
+                                d.child(
+                                    div()
+                                        .id(SharedString::from(format!(
+                                            "reconnecting-overlay-{}",
+                                            pane.id
+                                        )))
+                                        .absolute()
+                                        .top_3()
+                                        .right_4()
+                                        .w(px(320.))
+                                        .p_3()
+                                        .rounded_xl()
+                                        .bg(theme::c(theme::SURFACE))
+                                        .border_1()
+                                        .border_color(theme::c(theme::WARN))
+                                        .shadow_lg()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap_2()
+                                                .child(
+                                                    div()
+                                                        .w(px(8.))
+                                                        .h(px(8.))
+                                                        .rounded_full()
+                                                        .bg(theme::c(theme::WARN)),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(theme::c(theme::FG))
+                                                        .child(format!(
+                                                            "Reconnecting… (attempt {attempt})"
+                                                        )),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme::c(theme::MUTED))
+                                                .child(detail),
+                                        )
+                                        .when_some(last_err, |d, err| {
+                                            d.child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(theme::c(theme::WARN_SOFT))
+                                                    .truncate()
+                                                    .child(err),
+                                            )
+                                        })
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_row()
+                                                .justify_end()
+                                                .gap_1p5()
+                                                .child(
+                                                    Button::new(SharedString::from(format!(
+                                                        "reconn-cancel-{}",
+                                                        pane.id
+                                                    )))
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .label("Cancel")
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.cancel_pane_reconnect(
+                                                            &tid_cancel,
+                                                            &pid_cancel,
+                                                            cx,
+                                                        );
+                                                    })),
+                                                )
+                                                .child(
+                                                    Button::new(SharedString::from(format!(
+                                                        "reconn-retry-{}",
+                                                        pane.id
+                                                    )))
+                                                    .primary()
+                                                    .xsmall()
+                                                    .icon(Icon::new(IconName::RefreshCw))
+                                                    .label("Retry Now")
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.trigger_pane_retry_now(
+                                                            &tid_retry, &pid_retry, cx,
+                                                        );
+                                                    })),
+                                                ),
+                                        ),
+                                )
+                            }),
+                    )
+                    .into_any_element()
+            }
+        }
+    }
+
     fn render_terminal_workspace(
         &self,
         tab_idx: usize,
@@ -1532,33 +2573,57 @@ impl TermivexApp {
         let tab_id = tab.id.clone();
         let tab_id_files = tab.id.clone();
         let tab_id_proj = tab.id.clone();
+        let tab_id_split_h = tab.id.clone();
+        let tab_id_split_v = tab.id.clone();
+        let tab_id_split_host = tab.id.clone();
+        let tab_id_bcast = tab.id.clone();
+        let tab_id_bcast_stop = tab.id.clone();
         let files_open = tab.files_open;
-        let term = tab.terminal.clone();
-        let term_clear = tab.terminal.clone();
-        let term_search = tab.terminal.clone();
-        let term_paste = tab.terminal.clone();
         let files_panel = tab.files_panel.clone();
-        let cwd_text = tab.cwd.clone();
-        let status_color = match &tab.status {
+        let all_leaves = tab.layout.leaf_ids();
+        let pane_count = tab.panes.len();
+        let bcast_enabled = tab.broadcast.enabled;
+        let bcast_count = tab.broadcast.active_count(&all_leaves);
+        let bcast_includes_prod = bcast_enabled
+            && tab
+                .panes
+                .iter()
+                .any(|p| p.is_production && tab.broadcast.is_pane_broadcasting(&p.id));
+
+        let focused = tab.focused_pane();
+        let focused_pane_id = focused.map(|p| p.id.clone()).unwrap_or_default();
+        let focused_title = focused
+            .map(|p| p.title.clone())
+            .unwrap_or_else(|| tab.title.clone());
+        let focused_subtitle = focused
+            .and_then(|p| p.cwd.clone().or_else(|| Some(p.subtitle.clone())))
+            .unwrap_or_else(|| tab.subtitle.clone());
+        let focused_is_prod = focused.is_some_and(|p| p.is_production);
+        let focused_is_local = focused.is_some_and(|p| matches!(p.kind, TabKind::Local { .. }));
+        let focused_status = focused
+            .map(|p| p.status.clone())
+            .unwrap_or(TabStatus::Disconnected);
+        let status_color = match &focused_status {
             TabStatus::Connected => theme::OK,
             TabStatus::Connecting | TabStatus::Reconnecting { .. } => theme::WARN,
             TabStatus::Disconnected => theme::MUTED,
             TabStatus::Error(_) => theme::DANGER,
         };
-        let is_ssh_tab = matches!(tab.kind, TabKind::Ssh { .. } | TabKind::SshConfig { .. });
-        let can_manual_reconnect =
-            is_ssh_tab && matches!(tab.status, TabStatus::Disconnected | TabStatus::Error(_));
-        let reconnecting_info = match &tab.status {
-            TabStatus::Reconnecting {
-                attempt,
-                retry_in_secs,
-                last_error,
-            } => Some((*attempt, *retry_in_secs, last_error.clone())),
-            _ => None,
-        };
+        let is_ssh_pane = focused
+            .is_some_and(|p| matches!(p.kind, TabKind::Ssh { .. } | TabKind::SshConfig { .. }));
+        let can_manual_reconnect = is_ssh_pane
+            && matches!(
+                focused_status,
+                TabStatus::Disconnected | TabStatus::Error(_)
+            );
+
+        let term_clear = focused.map(|p| p.terminal.clone());
+        let term_search = focused.map(|p| p.terminal.clone());
+        let term_paste = focused.map(|p| p.terminal.clone());
         let tab_id_reconn = tab_id.clone();
-        let tab_id_retry = tab_id.clone();
-        let tab_id_cancel = tab_id.clone();
+        let pane_id_reconn = focused_pane_id.clone();
+
+        let pane_tree_el = self.render_pane_node(tab_idx, &tab.layout, "root", cx);
 
         div()
             .flex_1()
@@ -1602,17 +2667,44 @@ impl TermivexApp {
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme::c(theme::FG))
                                     .flex_shrink_0()
-                                    .child(tab.title.clone()),
+                                    .child(focused_title),
                             )
+                            .when(focused_is_prod, |d| {
+                                d.child(
+                                    div()
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded_md()
+                                        .flex_shrink_0()
+                                        .bg(theme::hsla(theme::DANGER).opacity(0.20))
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme::c(theme::DANGER_SOFT))
+                                        .child("PROD"),
+                                )
+                            })
+                            .when(pane_count > 1, |d| {
+                                d.child(
+                                    div()
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded_md()
+                                        .flex_shrink_0()
+                                        .bg(theme::c(theme::SURFACE))
+                                        .border_1()
+                                        .border_color(theme::c(theme::LINE_SUBTLE))
+                                        .text_xs()
+                                        .text_color(theme::c(theme::MUTED))
+                                        .child(format!("{pane_count} panes")),
+                                )
+                            })
                             .child(
                                 div()
                                     .text_xs()
                                     .font_family(theme::mono_font())
                                     .text_color(theme::c(theme::MUTED))
                                     .truncate()
-                                    .child(
-                                        cwd_text.clone().unwrap_or_else(|| tab.subtitle.clone()),
-                                    ),
+                                    .child(focused_subtitle),
                             ),
                     )
                     .child(
@@ -1625,48 +2717,125 @@ impl TermivexApp {
                             .when(can_manual_reconnect, |d| {
                                 d.child(
                                     Button::new(SharedString::from(format!(
-                                        "ws-reconn-{tab_id_reconn}"
+                                        "ws-reconn-{pane_id_reconn}"
                                     )))
                                     .primary()
                                     .xsmall()
                                     .icon(Icon::new(IconName::RefreshCw))
                                     .label("Reconnect")
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.start_tab_reconnect(tab_id_reconn.clone(), cx);
+                                        this.start_pane_reconnect(
+                                            tab_id_reconn.clone(),
+                                            pane_id_reconn.clone(),
+                                            cx,
+                                        );
                                     })),
                                 )
                             })
                             .child(
-                                Button::new("ws-find")
+                                Button::new("ws-split-h")
                                     .ghost()
                                     .xsmall()
-                                    .icon(Icon::new(IconName::Search))
-                                    .label("Find")
-                                    .on_click(cx.listener(move |_, _, window, cx| {
-                                        term_search.update(cx, |t, cx| t.toggle_search(window, cx));
+                                    .icon(Icon::new(IconName::Columns2))
+                                    .label("Split →")
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.split_focused_pane(
+                                            &tab_id_split_h,
+                                            SplitAxis::Horizontal,
+                                            window,
+                                            cx,
+                                        );
                                     })),
                             )
                             .child(
-                                Button::new("ws-paste")
+                                Button::new("ws-split-v")
                                     .ghost()
                                     .xsmall()
-                                    .icon(Icon::new(IconName::Clipboard))
-                                    .label("Paste")
-                                    .on_click(cx.listener(move |_, _, _, cx| {
-                                        term_paste.update(cx, |t, cx| t.smart_paste(cx));
+                                    .icon(Icon::new(IconName::Rows2))
+                                    .label("Split ↓")
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.split_focused_pane(
+                                            &tab_id_split_v,
+                                            SplitAxis::Vertical,
+                                            window,
+                                            cx,
+                                        );
                                     })),
                             )
                             .child(
-                                Button::new("ws-clear")
+                                Button::new("ws-split-host")
                                     .ghost()
                                     .xsmall()
-                                    .icon(Icon::new(IconName::Eraser))
-                                    .label("Clear")
-                                    .on_click(cx.listener(move |_, _, _, cx| {
-                                        term_clear.update(cx, |t, cx| t.clear(cx));
+                                    .icon(Icon::new(IconName::Server))
+                                    .label("Split Host")
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.open_split_host_picker(
+                                            tab_id_split_host.clone(),
+                                            SplitAxis::Horizontal,
+                                            window,
+                                            cx,
+                                        );
                                     })),
                             )
-                            .when(matches!(tab.kind, TabKind::Local { .. }), |d| {
+                            .when(pane_count >= 2, |d| {
+                                d.child(
+                                    Button::new(SharedString::from(format!(
+                                        "ws-bcast-{tab_id_bcast}"
+                                    )))
+                                    .with_variant(if bcast_enabled {
+                                        gpui_kit::component::button::ButtonVariant::Primary
+                                    } else {
+                                        gpui_kit::component::button::ButtonVariant::Secondary
+                                    })
+                                    .xsmall()
+                                    .icon(Icon::new(IconName::Radio))
+                                    .label(if bcast_enabled {
+                                        format!("Broadcast ({bcast_count})")
+                                    } else {
+                                        "Broadcast".into()
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.toggle_broadcast(&tab_id_bcast, cx);
+                                    })),
+                                )
+                            })
+                            .when_some(term_search, |d, ts| {
+                                d.child(
+                                    Button::new("ws-find")
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(Icon::new(IconName::Search))
+                                        .label("Find")
+                                        .on_click(cx.listener(move |_, _, window, cx| {
+                                            ts.update(cx, |t, cx| t.toggle_search(window, cx));
+                                        })),
+                                )
+                            })
+                            .when_some(term_paste, |d, tp| {
+                                d.child(
+                                    Button::new("ws-paste")
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(Icon::new(IconName::Clipboard))
+                                        .label("Paste")
+                                        .on_click(cx.listener(move |_, _, _, cx| {
+                                            tp.update(cx, |t, cx| t.smart_paste(cx));
+                                        })),
+                                )
+                            })
+                            .when_some(term_clear, |d, tc| {
+                                d.child(
+                                    Button::new("ws-clear")
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(Icon::new(IconName::Eraser))
+                                        .label("Clear")
+                                        .on_click(cx.listener(move |_, _, _, cx| {
+                                            tc.update(cx, |t, cx| t.clear(cx));
+                                        })),
+                                )
+                            })
+                            .when(focused_is_local, |d| {
                                 d.child(
                                     Button::new("ws-save-project")
                                         .ghost()
@@ -1678,7 +2847,8 @@ impl TermivexApp {
                                                 .tabs
                                                 .iter()
                                                 .find(|t| t.id == tab_id_proj)
-                                                .and_then(|t| t.cwd.clone());
+                                                .and_then(|t| t.focused_pane())
+                                                .and_then(|p| p.cwd.clone());
                                             this.open_project_form(None, cwd, window, cx);
                                         })),
                                 )
@@ -1708,7 +2878,71 @@ impl TermivexApp {
                             ),
                     ),
             )
-            // Split Terminal + optional Files Panel, with non-blocking Reconnecting overlay
+            // High-visibility Broadcast Input Banner
+            .when(bcast_enabled, |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .px_3()
+                        .py_1p5()
+                        .bg(theme::hsla(theme::WARN).opacity(0.18))
+                        .border_b_1()
+                        .border_color(theme::c(theme::WARN))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
+                                .child(theme::icon(IconName::Radio, 14.0, theme::WARN_SOFT))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme::c(theme::WARN_SOFT))
+                                        .child(format!(
+                                            "Broadcasting to {bcast_count} {}",
+                                            if bcast_count == 1 { "pane" } else { "panes" }
+                                        )),
+                                )
+                                .when(bcast_includes_prod, |d| {
+                                    d.child(
+                                        div()
+                                            .px_1p5()
+                                            .py_0p5()
+                                            .rounded_md()
+                                            .bg(theme::hsla(theme::DANGER).opacity(0.28))
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme::c(theme::DANGER_SOFT))
+                                            .child("INCLUDES PRODUCTION"),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme::c(theme::SOFT))
+                                        .child("· Click BCAST on any pane to include/exclude"),
+                                ),
+                        )
+                        .child(
+                            Button::new("ws-bcast-stop-banner")
+                                .danger()
+                                .xsmall()
+                                .icon(Icon::new(IconName::X))
+                                .label("Stop Broadcast (Ctrl+Shift+I)")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.toggle_broadcast(&tab_id_bcast_stop, cx);
+                                })),
+                        ),
+                )
+            })
+            // Split Panes Tree + optional Files Panel
             .child(
                 div()
                     .relative()
@@ -1721,7 +2955,7 @@ impl TermivexApp {
                             .overflow_hidden()
                             .child(
                                 h_resizable("term-files-split")
-                                    .child(resizable_panel().child(term))
+                                    .child(resizable_panel().child(pane_tree_el))
                                     .child(resizable_panel().size(px(420.)).child(files_panel)),
                             )
                             .into_any_element()
@@ -1729,103 +2963,8 @@ impl TermivexApp {
                         div()
                             .size_full()
                             .overflow_hidden()
-                            .child(term)
+                            .child(pane_tree_el)
                             .into_any_element()
-                    })
-                    .when_some(reconnecting_info, |d, (attempt, retry_in, last_err)| {
-                        let detail = match retry_in {
-                            Some(secs) => format!("Retrying in {secs}s · scrollback preserved"),
-                            None => "Connecting… · scrollback preserved".into(),
-                        };
-                        d.child(
-                            div()
-                                .id("reconnecting-overlay")
-                                .absolute()
-                                .top_3()
-                                .right_4()
-                                .w(px(340.))
-                                .p_3()
-                                .rounded_xl()
-                                .bg(theme::c(theme::SURFACE))
-                                .border_1()
-                                .border_color(theme::c(theme::WARN))
-                                .shadow_lg()
-                                .flex()
-                                .flex_col()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_row()
-                                        .items_center()
-                                        .justify_between()
-                                        .gap_2()
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .flex_row()
-                                                .items_center()
-                                                .gap_2()
-                                                .child(
-                                                    div()
-                                                        .w(px(8.))
-                                                        .h(px(8.))
-                                                        .rounded_full()
-                                                        .bg(theme::c(theme::WARN)),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .text_xs()
-                                                        .font_weight(FontWeight::SEMIBOLD)
-                                                        .text_color(theme::c(theme::FG))
-                                                        .child(format!(
-                                                            "Reconnecting… (attempt {attempt})"
-                                                        )),
-                                                ),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(theme::c(theme::MUTED))
-                                        .child(detail),
-                                )
-                                .when_some(last_err, |d, err| {
-                                    d.child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(theme::c(theme::WARN_SOFT))
-                                            .truncate()
-                                            .child(err),
-                                    )
-                                })
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_row()
-                                        .justify_end()
-                                        .gap_1p5()
-                                        .child(
-                                            Button::new("reconn-cancel-btn")
-                                                .ghost()
-                                                .xsmall()
-                                                .label("Cancel")
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.cancel_tab_reconnect(&tab_id_cancel, cx);
-                                                })),
-                                        )
-                                        .child(
-                                            Button::new("reconn-retry-btn")
-                                                .primary()
-                                                .xsmall()
-                                                .icon(Icon::new(IconName::RefreshCw))
-                                                .label("Retry Now")
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.trigger_tab_retry_now(&tab_id_retry, cx);
-                                                })),
-                                        ),
-                                ),
-                        )
                     }),
             )
     }
@@ -1929,16 +3068,18 @@ impl Render for TermivexApp {
                         let is_active = self.active_tab_id.as_deref() == Some(&tab.id);
                         let id_sel = tab.id.clone();
                         let id_close = tab.id.clone();
-                        let dot_color = match &tab.status {
+                        let dot_color = match tab.aggregate_status() {
                             TabStatus::Connected => theme::OK,
                             TabStatus::Connecting | TabStatus::Reconnecting { .. } => theme::WARN,
                             TabStatus::Disconnected => theme::MUTED,
                             TabStatus::Error(_) => theme::DANGER,
                         };
-                        let tab_icon = match tab.kind {
+                        let tab_icon = match tab.primary_kind() {
                             TabKind::Local { .. } => IconName::Terminal,
                             TabKind::Ssh { .. } | TabKind::SshConfig { .. } => IconName::Server,
                         };
+                        let pane_count = tab.panes.len();
+                        let bcast_on = tab.broadcast.enabled;
                         div()
                             .id(SharedString::from(format!("top-tab-{}", tab.id)))
                             .flex()
@@ -1946,12 +3087,14 @@ impl Render for TermivexApp {
                             .items_center()
                             .flex_shrink_0()
                             .h(px(28.))
-                            .max_w(px(190.))
+                            .max_w(px(210.))
                             .gap_1p5()
                             .px_2p5()
                             .rounded_lg()
                             .border_1()
-                            .border_color(if is_active {
+                            .border_color(if bcast_on {
+                                theme::c(theme::WARN)
+                            } else if is_active {
                                 theme::c(theme::LINE)
                             } else {
                                 theme::c(theme::CHROME)
@@ -1971,8 +3114,10 @@ impl Render for TermivexApp {
                             .hover(|d| d.bg(theme::c(theme::SURFACE)))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.active_tab_id = Some(id_sel.clone());
-                                if let Some(t) = this.tabs.iter().find(|x| x.id == id_sel) {
-                                    let term = t.terminal.clone();
+                                if let Some(t) = this.tabs.iter().find(|x| x.id == id_sel)
+                                    && let Some(pane) = t.focused_pane()
+                                {
+                                    let term = pane.terminal.clone();
                                     term.update(cx, |tv, cx| tv.focus(window, cx));
                                 }
                                 cx.notify();
@@ -1986,11 +3131,21 @@ impl Render for TermivexApp {
                                     .bg(theme::c(dot_color)),
                             )
                             .child(theme::icon(
-                                tab_icon,
+                                if bcast_on { IconName::Radio } else { tab_icon },
                                 12.0,
-                                if is_active { theme::SOFT } else { theme::MUTED },
+                                if bcast_on {
+                                    theme::WARN_SOFT
+                                } else if is_active {
+                                    theme::SOFT
+                                } else {
+                                    theme::MUTED
+                                },
                             ))
-                            .child(div().truncate().child(tab.title.clone()))
+                            .child(div().truncate().child(if pane_count > 1 {
+                                format!("{} ({pane_count})", tab.title)
+                            } else {
+                                tab.title.clone()
+                            }))
                             .child(
                                 div()
                                     .id(SharedString::from(format!("close-tab-{}", tab.id)))

@@ -35,7 +35,9 @@ impl TermivexApp {
 
         let mut payload = command;
         payload.push('\n');
-        tab.terminal.read(cx).send_bytes(payload.into_bytes());
+        if let Some(pane) = tab.focused_pane() {
+            pane.terminal.read(cx).send_bytes(payload.into_bytes());
+        }
         self.active_tab_id = Some(tab.id.clone());
         cx.notify();
     }

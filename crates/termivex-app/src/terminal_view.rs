@@ -7,6 +7,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use termivex_core::CoreState;
@@ -20,11 +21,19 @@ const CELL_HEIGHT_PX: f32 = 20.5;
 const GRID_PAD_X: f32 = 12.0;
 const GRID_PAD_Y: f32 = 10.0;
 
+#[derive(Clone)]
+pub struct BroadcastSink {
+    pub session_id: String,
+    pub bracketed_paste: Arc<AtomicBool>,
+}
+
 pub struct TerminalView {
     core: Arc<CoreState>,
     rt: tokio::runtime::Handle,
     pub session_id: Option<String>,
     emulator: Arc<Mutex<TerminalEmulator>>,
+    bracketed_paste: Arc<AtomicBool>,
+    broadcast_sinks: Arc<Mutex<Vec<BroadcastSink>>>,
     focus_handle: FocusHandle,
     search_open: bool,
     search_input: Entity<InputState>,
@@ -51,6 +60,8 @@ impl TerminalView {
             rt,
             session_id: None,
             emulator: Arc::new(Mutex::new(TerminalEmulator::new(100, 30))),
+            bracketed_paste: Arc::new(AtomicBool::new(false)),
+            broadcast_sinks: Arc::new(Mutex::new(Vec::new())),
             focus_handle: cx.focus_handle(),
             search_open: false,
             search_input,
@@ -223,6 +234,16 @@ impl TerminalView {
         ((cols as u16).max(20), (rows as u16).max(10))
     }
 
+    pub fn bracketed_paste_flag(&self) -> Arc<AtomicBool> {
+        self.bracketed_paste.clone()
+    }
+
+    pub fn set_broadcast_sinks(&self, sinks: Vec<BroadcastSink>) {
+        if let Ok(mut guard) = self.broadcast_sinks.lock() {
+            *guard = sinks;
+        }
+    }
+
     pub fn set_session_id(&mut self, session_id: String, cx: &mut Context<Self>) {
         self.session_id = Some(session_id.clone());
         let (cols, rows) = self.last_bounds_cells;
@@ -237,12 +258,14 @@ impl TerminalView {
 
     /// Feed raw PTY/SSH output bytes into `alacritty_terminal`. Returns updated CWD if OSC 9;9/7 fired.
     pub fn feed_bytes(&mut self, bytes: &[u8], cx: &mut Context<Self>) -> Option<String> {
-        let (cwd, replies) = {
+        let (cwd, replies, bracketed) = {
             let mut emu = self.emulator.lock().ok()?;
             let cwd = emu.feed(bytes);
             let replies = emu.drain_pty_replies();
-            (cwd, replies)
+            let bracketed = emu.snapshot().bracketed_paste;
+            (cwd, replies, bracketed)
         };
+        self.bracketed_paste.store(bracketed, Ordering::Relaxed);
         if !replies.is_empty()
             && let Some(sid) = self.session_id.clone()
         {
@@ -262,6 +285,23 @@ impl TerminalView {
     }
 
     pub fn send_bytes(&self, bytes: Vec<u8>) {
+        let broadcast_targets: Vec<String> = self
+            .broadcast_sinks
+            .lock()
+            .ok()
+            .map(|sinks| sinks.iter().map(|s| s.session_id.clone()).collect())
+            .unwrap_or_default();
+
+        if !broadcast_targets.is_empty() {
+            let core = self.core.clone();
+            self.rt.spawn(async move {
+                for sid in broadcast_targets {
+                    let _ = core.write_terminal(&sid, &bytes).await;
+                }
+            });
+            return;
+        }
+
         let Some(sid) = self.session_id.clone() else {
             return;
         };
@@ -290,16 +330,29 @@ impl TerminalView {
     }
 
     pub fn smart_paste(&mut self, cx: &mut Context<Self>) {
-        let Some(sid) = self.session_id.clone() else {
-            return;
-        };
-        let core = self.core.clone();
-        let bracketed = self
-            .emulator
+        let mut targets: Vec<BroadcastSink> = self
+            .broadcast_sinks
             .lock()
             .ok()
-            .is_some_and(|e| e.snapshot().bracketed_paste);
-        self.show_toast("Pasting...", cx);
+            .map(|s| s.clone())
+            .unwrap_or_default();
+
+        if targets.is_empty() {
+            let Some(sid) = self.session_id.clone() else {
+                return;
+            };
+            targets.push(BroadcastSink {
+                session_id: sid,
+                bracketed_paste: self.bracketed_paste.clone(),
+            });
+        }
+
+        let core = self.core.clone();
+        if targets.len() > 1 {
+            self.show_toast(format!("Pasting to {} panes...", targets.len()), cx);
+        } else {
+            self.show_toast("Pasting...", cx);
+        }
 
         self.rt.spawn(async move {
             let res =
@@ -308,15 +361,19 @@ impl TerminalView {
             if let Ok(Ok(payload)) = res
                 && !payload.content.is_empty()
             {
-                let mut bytes = Vec::new();
-                if bracketed && payload.kind == "text" {
-                    bytes.extend_from_slice(b"\x1b[200~");
-                    bytes.extend_from_slice(payload.content.as_bytes());
-                    bytes.extend_from_slice(b"\x1b[201~");
-                } else {
-                    bytes.extend_from_slice(payload.content.as_bytes());
+                let is_text = payload.kind == "text";
+                for sink in targets {
+                    let bracketed = sink.bracketed_paste.load(Ordering::Relaxed);
+                    let mut bytes = Vec::with_capacity(payload.content.len() + 12);
+                    if bracketed && is_text {
+                        bytes.extend_from_slice(b"\x1b[200~");
+                        bytes.extend_from_slice(payload.content.as_bytes());
+                        bytes.extend_from_slice(b"\x1b[201~");
+                    } else {
+                        bytes.extend_from_slice(payload.content.as_bytes());
+                    }
+                    let _ = core.write_terminal(&sink.session_id, &bytes).await;
                 }
-                let _ = core.write_terminal(&sid, &bytes).await;
             }
         });
     }
@@ -741,8 +798,9 @@ impl Render for TerminalView {
         )
         .size_full();
 
+        let view_id = cx.entity_id();
         div()
-            .id("terminal-surface")
+            .id(SharedString::from(format!("terminal-surface-{view_id:?}")))
             .relative()
             .flex()
             .flex_col()
@@ -861,13 +919,17 @@ impl Render for TerminalView {
                                 .child(format!("{search_match_count} line(s)")),
                         )
                         .child(
-                            Button::new("close-term-search")
-                                .ghost()
-                                .xsmall()
-                                .label("Close")
-                                .on_click(cx.listener(|this, _, window, cx| {
+                            Button::new(SharedString::from(format!(
+                                "close-term-search-{view_id:?}"
+                            )))
+                            .ghost()
+                            .xsmall()
+                            .label("Close")
+                            .on_click(cx.listener(
+                                |this, _, window, cx| {
                                     this.toggle_search(window, cx);
-                                })),
+                                },
+                            )),
                         ),
                 )
             })

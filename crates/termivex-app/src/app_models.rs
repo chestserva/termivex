@@ -1,8 +1,9 @@
 use crate::files_panel::FilesPanelView;
-use crate::terminal_view::TerminalView;
-use gpui_kit::Entity;
+use crate::terminal_view::{BroadcastSink, TerminalView};
 use gpui_kit::component::input::{InputState, TextareaState};
+use gpui_kit::{App, Entity};
 use termivex_core::events::{AuthInputPrompt, HostKeyPrompt};
+use termivex_core::pane_tree::{BroadcastState, PaneNode, SplitAxis};
 use termivex_core::sftp_manager::SftpEntry;
 use termivex_updater::ReleaseInfo;
 
@@ -42,7 +43,7 @@ pub enum TabStatus {
     Error(String),
 }
 
-pub struct WorkspaceTab {
+pub struct TerminalPane {
     pub id: String,
     pub session_id: Option<String>,
     pub title: String,
@@ -50,11 +51,125 @@ pub struct WorkspaceTab {
     pub kind: TabKind,
     pub status: TabStatus,
     pub cwd: Option<String>,
-    pub files_open: bool,
+    pub is_production: bool,
     pub mux_notice_shown: bool,
     pub reconnect_tx: Option<tokio::sync::watch::Sender<Option<ReconnectSignal>>>,
     pub terminal: Entity<TerminalView>,
+}
+
+pub struct WorkspaceTab {
+    pub id: String,
+    pub title: String,
+    pub subtitle: String,
+    pub layout: PaneNode,
+    pub panes: Vec<TerminalPane>,
+    pub focused_pane_id: String,
+    pub broadcast: BroadcastState,
+    pub files_open: bool,
     pub files_panel: Entity<FilesPanelView>,
+}
+
+impl WorkspaceTab {
+    pub fn focused_pane(&self) -> Option<&TerminalPane> {
+        self.panes
+            .iter()
+            .find(|p| p.id == self.focused_pane_id)
+            .or_else(|| self.panes.first())
+    }
+
+    pub fn focused_pane_mut(&mut self) -> Option<&mut TerminalPane> {
+        let fid = self.focused_pane_id.clone();
+        if let Some(pos) = self.panes.iter().position(|p| p.id == fid) {
+            self.panes.get_mut(pos)
+        } else {
+            self.panes.first_mut()
+        }
+    }
+
+    pub fn pane(&self, pane_id: &str) -> Option<&TerminalPane> {
+        self.panes.iter().find(|p| p.id == pane_id)
+    }
+
+    pub fn pane_mut(&mut self, pane_id: &str) -> Option<&mut TerminalPane> {
+        self.panes.iter_mut().find(|p| p.id == pane_id)
+    }
+
+    pub fn pane_by_session_mut(&mut self, session_id: &str) -> Option<&mut TerminalPane> {
+        self.panes
+            .iter_mut()
+            .find(|p| p.session_id.as_deref() == Some(session_id))
+    }
+
+    pub fn aggregate_status(&self) -> TabStatus {
+        if let Some(p) = self
+            .panes
+            .iter()
+            .find(|p| matches!(p.status, TabStatus::Error(_)))
+        {
+            return p.status.clone();
+        }
+        if let Some(p) = self
+            .panes
+            .iter()
+            .find(|p| matches!(p.status, TabStatus::Reconnecting { .. }))
+        {
+            return p.status.clone();
+        }
+        if self
+            .panes
+            .iter()
+            .any(|p| matches!(p.status, TabStatus::Connecting))
+        {
+            return TabStatus::Connecting;
+        }
+        if self
+            .panes
+            .iter()
+            .any(|p| matches!(p.status, TabStatus::Connected))
+        {
+            return TabStatus::Connected;
+        }
+        TabStatus::Disconnected
+    }
+
+    pub fn primary_kind(&self) -> TabKind {
+        self.focused_pane()
+            .map(|p| p.kind.clone())
+            .unwrap_or(TabKind::Local {
+                shell: "system".into(),
+            })
+    }
+
+    /// Re-sync every pane's `TerminalView` broadcast sinks with `self.broadcast`.
+    pub fn sync_broadcast_sinks(&self, cx: &App) {
+        let leaf_ids = self.layout.leaf_ids();
+        let all_sinks: Vec<BroadcastSink> = if self.broadcast.enabled {
+            leaf_ids
+                .iter()
+                .filter(|pid| self.broadcast.is_pane_broadcasting(pid))
+                .filter_map(|pid| self.pane(pid))
+                .filter_map(|pane| {
+                    let sid = pane.session_id.clone()?;
+                    let bp = pane.terminal.read(cx).bracketed_paste_flag();
+                    Some(BroadcastSink {
+                        session_id: sid,
+                        bracketed_paste: bp,
+                    })
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        for pane in &self.panes {
+            let sinks = if self.broadcast.enabled && self.broadcast.is_pane_broadcasting(&pane.id) {
+                all_sinks.clone()
+            } else {
+                Vec::new()
+            };
+            pane.terminal.read(cx).set_broadcast_sinks(sinks);
+        }
+    }
 }
 
 pub struct HostFormModal {
@@ -173,6 +288,18 @@ pub struct AuthPromptModal {
     pub input: Entity<InputState>,
 }
 
+pub struct ConfirmBroadcastModal {
+    pub tab_id: String,
+    pub target_pane_ids: Vec<String>,
+    pub production_hosts: Vec<String>,
+}
+
+pub struct SplitHostPickerModal {
+    pub tab_id: String,
+    pub axis: SplitAxis,
+    pub search: Entity<InputState>,
+}
+
 pub enum ActiveModal {
     HostForm(Box<HostFormModal>),
     GroupForm(GroupFormModal),
@@ -186,6 +313,8 @@ pub enum ActiveModal {
     ImportHosts(ImportHostsModal),
     HostKeyVerify(HostKeyPrompt),
     AuthPrompt(AuthPromptModal),
+    ConfirmBroadcast(ConfirmBroadcastModal),
+    SplitHostPicker(SplitHostPickerModal),
     UnsavedClose(UnsavedCloseModal),
     UpdateDetails,
     SshConfigList,
