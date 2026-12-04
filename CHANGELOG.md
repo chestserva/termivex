@@ -5,6 +5,9 @@ All notable changes to **Termivex** will be documented in this file.
 ## [Unreleased]
 
 ### Added
+- **Docker & Podman Side Panel**:
+  - Auto-detects `docker` or `podman` over an existing SSH connection, parses Docker NDJSON (`docker ps -a --format '{{json .}}'`) and Podman JSON output, and surfaces clear actionable errors when the user lacks `/var/run/docker.sock` permission or the daemon is stopped.
+  - Live streaming container logs (`logs -f --tail 200`) over an independent cancellable SSH exec channel, start/stop/restart with inline confirmation and strict container ID validation, and one-click **Exec** opening an interactive container shell (`bash` → `sh` fallback) as a new terminal tab reusing the live SSH connection.
 - **Server Status Bar (Linux SSH Hosts)**:
   - Compact 26px bottom bar in active Linux SSH tabs showing live **CPU %**, **RAM**, **Disk (`/`)**, **Load Average**, and **Uptime** collected over a separate SSH exec channel (`SshManager::exec_on_session`) from `/proc` and `df -Pk /`.
   - Visibility-aware polling automatically pauses when tabs are hidden or disconnected, detects non-Linux hosts gracefully and hides the bar, and supports per-host opt-out and configurable poll intervals (`2s / 3s / 5s / 10s` quick toggle + HostForm settings).

@@ -56,6 +56,7 @@ There is no Electron, no WebView2/WebKitGTK, and no Node.js runtime — just a s
 ### Dual-Pane SFTP & Integrated Files Panel
 - **Dual-Pane SFTP Transfer**: Searchable host picker covering both Vault hosts and `~/.ssh/config` hosts (including Cloudflare Tunnels), local and remote directory navigation, upload, download, remote folder creation, and deletion.
 - **Integrated Files Panel + Code Editor**: Open a side-by-side file tree and syntax-highlighted editor (powered by tree-sitter) next to any Local, WSL, or SSH terminal tab with live CWD tracking (OSC `9;9` / OSC `7`), conflict detection, and unsaved-changes guards.
+- **Docker & Podman Side Panel**: Inspect containers over any connected SSH session (`docker` or `podman` auto-detected), filter by state/name, stream live logs (`logs -f --tail 200`), start/stop/restart containers with explicit confirmation, open an interactive container shell (`Exec`) as a new terminal tab without re-authenticating, and get clear guidance on Docker socket permission errors.
 
 ### SSH Keychain, Port Forwarding, Projects & Snippets
 - **SSH Keychain**: Generate `Ed25519`, `ECDSA`, or `RSA` key pairs, import OpenSSH PEM keys, copy public keys, inspect/revoke trusted `known_hosts`, and export keys locked to owner-only permissions (`0600` / Windows owner-only ACL).
