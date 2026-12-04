@@ -80,6 +80,8 @@ impl TermivexApp {
                 let mux_session_e = f.multiplexer_session.clone();
                 let auto_reconnect_on = f.auto_reconnect;
                 let current_mux = f.multiplexer.clone();
+                let status_bar_on = f.status_bar_enabled;
+                let status_poll_e = f.status_poll_secs.clone();
                 let key_picker_open = f.key_picker_open;
                 let group_picker_open = f.group_picker_open;
                 let selected_key = f
@@ -832,7 +834,75 @@ impl TermivexApp {
                                     "Multiplexer Session Name",
                                     theme::clean_input(&f.multiplexer_session),
                                 ))
-                            }),
+                            })
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_end()
+                                    .gap_3()
+                                    .child(div().flex_1().child(field_group(
+                                        "Server Status Bar (Linux)",
+                                        div()
+                                            .w_full()
+                                            .p_1()
+                                            .rounded_lg()
+                                            .bg(theme::c(CHROME))
+                                            .border_1()
+                                            .border_color(theme::c(LINE))
+                                            .flex()
+                                            .flex_row()
+                                            .gap_1()
+                                            .child(
+                                                div().flex_1().child(
+                                                    Button::new("hf-status-on")
+                                                        .with_variant(if status_bar_on {
+                                                            gpui_kit::component::button::ButtonVariant::Primary
+                                                        } else {
+                                                            gpui_kit::component::button::ButtonVariant::Ghost
+                                                        })
+                                                        .small()
+                                                        .w_full()
+                                                        .label("Enabled")
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            if let Some(ActiveModal::HostForm(
+                                                                ref mut m,
+                                                            )) = this.modal
+                                                            {
+                                                                m.status_bar_enabled = true;
+                                                            }
+                                                            cx.notify();
+                                                        })),
+                                                ),
+                                            )
+                                            .child(
+                                                div().flex_1().child(
+                                                    Button::new("hf-status-off")
+                                                        .with_variant(if !status_bar_on {
+                                                            gpui_kit::component::button::ButtonVariant::Primary
+                                                        } else {
+                                                            gpui_kit::component::button::ButtonVariant::Ghost
+                                                        })
+                                                        .small()
+                                                        .w_full()
+                                                        .label("Disabled")
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            if let Some(ActiveModal::HostForm(
+                                                                ref mut m,
+                                                            )) = this.modal
+                                                            {
+                                                                m.status_bar_enabled = false;
+                                                            }
+                                                            cx.notify();
+                                                        })),
+                                                ),
+                                            ),
+                                    )))
+                                    .child(div().w(px(140.)).child(field_group(
+                                        "Poll (sec)",
+                                        theme::clean_input(&f.status_poll_secs),
+                                    ))),
+                            ),
                     )
                     .child(
                         div()
@@ -904,6 +974,13 @@ impl TermivexApp {
                                                 mux_session_e.read(cx).value().trim().to_string();
                                             if s.is_empty() { None } else { Some(s) }
                                         };
+                                        let status_poll_secs = status_poll_e
+                                            .read(cx)
+                                            .value()
+                                            .trim()
+                                            .parse::<u32>()
+                                            .ok()
+                                            .filter(|&v| v >= 2);
                                         let input = HostInput {
                                             id: editing_id.clone(),
                                             label: if label.is_empty() {
@@ -927,6 +1004,8 @@ impl TermivexApp {
                                             keepalive_interval_secs,
                                             multiplexer: hf.multiplexer.clone(),
                                             multiplexer_session,
+                                            status_bar_enabled: hf.status_bar_enabled,
+                                            status_poll_secs,
                                         };
                                         match this.core.db.save_host(input) {
                                             Ok(_) => {

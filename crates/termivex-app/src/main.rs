@@ -8,9 +8,9 @@ mod theme;
 mod views;
 
 use app_models::{
-    ActiveModal, AuthPromptModal, ConfirmBroadcastModal, NavSection, ReconnectSignal, SftpUiState,
-    SplitHostPickerModal, TabKind, TabStatus, TerminalPane, UnsavedCloseModal, UpdaterUiState,
-    VaultTransferMode, WorkspaceTab,
+    ActiveModal, AuthPromptModal, ConfirmBroadcastModal, NavSection, PaneServerStatus,
+    ReconnectSignal, SftpUiState, SplitHostPickerModal, TabKind, TabStatus, TerminalPane,
+    UnsavedCloseModal, UpdaterUiState, VaultTransferMode, WorkspaceTab,
 };
 use assets::TermivexAssets;
 use files_panel::FilesPanelView;
@@ -22,7 +22,7 @@ use gpui_kit::component::{Icon, Sizable as _, TitleBar};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use terminal_view::TerminalView;
 use termivex_core::db::{
     HostGroup, HostSummary, KnownHostRecord, PortForwardRule, ProjectRecord, SnippetRecord,
@@ -35,6 +35,10 @@ use termivex_core::pane_tree::{
 };
 use termivex_core::pty_manager::{SshConfigHost, parse_user_ssh_config};
 use termivex_core::reconnect::{BackoffSchedule, WakeDetector};
+use termivex_core::server_status::{
+    DEFAULT_STATUS_POLL_SECS, LINUX_STATUS_PROBE_CMD, StatusProbeResult, clamp_poll_secs,
+    format_bytes_compact, format_uptime_compact, parse_linux_status_output,
+};
 use termivex_core::sync::SyncBackendKind;
 use termivex_core::{CoreState, sftp_manager};
 use termivex_updater::{
@@ -272,6 +276,7 @@ impl TermivexApp {
         app.start_event_loop(cx);
         app.start_wake_monitor();
         app.start_status_poller(cx);
+        app.start_server_status_poller(cx);
         app.check_github_updates(cx);
         app
     }
@@ -374,6 +379,116 @@ impl TermivexApp {
                     }
                 });
                 if res.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Visibility-aware Server Status Bar poller.
+    /// Runs ONLY for the focused connected SSH pane of the currently visible tab,
+    /// pausing automatically whenever the tab is hidden or the host is non-Linux / opted out.
+    fn start_server_status_poller(&self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                let next_probe = this
+                    .update(cx, |this, _cx| {
+                        let active_tid = this.active_tab_id.clone()?;
+                        let tab = this.tabs.iter_mut().find(|t| t.id == active_tid)?;
+                        let pane = tab.focused_pane_mut()?;
+                        if !matches!(pane.kind, TabKind::Ssh { .. } | TabKind::SshConfig { .. }) {
+                            return None;
+                        }
+                        if !matches!(pane.status, TabStatus::Connected) {
+                            return None;
+                        }
+                        let sid = pane.session_id.clone()?;
+                        if !pane.server_status.enabled
+                            || pane.server_status.unsupported_os
+                            || pane.server_status.in_flight
+                        {
+                            return None;
+                        }
+                        let due = match pane.server_status.last_polled {
+                            None => true,
+                            Some(last) => {
+                                let warm_up = pane.server_status.last_cpu.is_some()
+                                    && pane
+                                        .server_status
+                                        .snapshot
+                                        .as_ref()
+                                        .is_some_and(|s| s.cpu_pct.is_none());
+                                let wait_secs = if warm_up {
+                                    1
+                                } else {
+                                    pane.server_status.poll_secs.max(2) as u64
+                                };
+                                last.elapsed() >= Duration::from_secs(wait_secs)
+                            }
+                        };
+                        if !due {
+                            return None;
+                        }
+                        pane.server_status.in_flight = true;
+                        let prev_cpu = pane.server_status.last_cpu;
+                        Some((
+                            active_tid,
+                            pane.id.clone(),
+                            sid,
+                            prev_cpu,
+                            this.core.clone(),
+                            this.rt.clone(),
+                        ))
+                    })
+                    .ok()
+                    .flatten();
+
+                let Some((tid, pid, sid, prev_cpu, core, rt)) = next_probe else {
+                    continue;
+                };
+
+                let sid_exec = sid.clone();
+                let probe_res = rt
+                    .spawn(async move {
+                        core.ssh
+                            .exec_on_session(
+                                &sid_exec,
+                                LINUX_STATUS_PROBE_CMD,
+                                Duration::from_secs(5),
+                            )
+                            .await
+                    })
+                    .await;
+
+                let alive = this.update(cx, |this, cx| {
+                    if let Some(tab) = this.tabs.iter_mut().find(|t| t.id == tid)
+                        && let Some(pane) = tab.pane_mut(&pid)
+                        && pane.session_id.as_deref() == Some(sid.as_str())
+                    {
+                        pane.server_status.in_flight = false;
+                        pane.server_status.last_polled = Some(Instant::now());
+                        if let Ok(Ok(out)) = probe_res {
+                            match parse_linux_status_output(&out.stdout, prev_cpu) {
+                                StatusProbeResult::UnsupportedOs => {
+                                    pane.server_status.unsupported_os = true;
+                                    pane.server_status.snapshot = None;
+                                }
+                                StatusProbeResult::Metrics {
+                                    snapshot,
+                                    cpu_sample,
+                                } => {
+                                    pane.server_status.last_cpu = cpu_sample;
+                                    pane.server_status.snapshot = Some(snapshot);
+                                }
+                                StatusProbeResult::ParseError(_) => {}
+                            }
+                        }
+                        cx.notify();
+                    }
+                });
+                if alive.is_err() {
                     break;
                 }
             }
@@ -638,6 +753,17 @@ impl TermivexApp {
             .is_some_and(|h| has_production_tag(&h.tags))
     }
 
+    fn host_status_bar_config(&self, host_id: &str) -> (bool, u32) {
+        if host_id.starts_with("sshcfg:") {
+            return (true, DEFAULT_STATUS_POLL_SECS);
+        }
+        self.hosts
+            .iter()
+            .find(|h| h.id == host_id)
+            .map(|h| (h.status_bar_enabled, clamp_poll_secs(h.status_poll_secs)))
+            .unwrap_or((true, DEFAULT_STATUS_POLL_SECS))
+    }
+
     pub fn focus_pane(
         &mut self,
         tab_id: &str,
@@ -811,6 +937,7 @@ impl TermivexApp {
                     cwd: cwd.clone(),
                     is_production: false,
                     mux_notice_shown: false,
+                    server_status: PaneServerStatus::disabled(),
                     reconnect_tx: None,
                     terminal,
                 };
@@ -853,6 +980,7 @@ impl TermivexApp {
         cx: &mut Context<Self>,
     ) {
         let is_production = self.is_host_production(&host_id);
+        let (status_enabled, status_poll) = self.host_status_bar_config(&host_id);
         let terminal =
             cx.new(|cx| TerminalView::new(self.core.clone(), self.rt.clone(), window, cx));
         terminal.update(cx, |t, cx| {
@@ -876,6 +1004,7 @@ impl TermivexApp {
             cwd: None,
             is_production,
             mux_notice_shown: false,
+            server_status: PaneServerStatus::for_ssh(status_enabled, status_poll),
             reconnect_tx: None,
             terminal,
         };
@@ -1217,6 +1346,7 @@ impl TermivexApp {
                     cwd,
                     is_production: false,
                     mux_notice_shown: false,
+                    server_status: PaneServerStatus::disabled(),
                     reconnect_tx: None,
                     terminal,
                 };
@@ -1252,6 +1382,7 @@ impl TermivexApp {
         let tab_id = Uuid::new_v4().to_string();
         let pane_id = Uuid::new_v4().to_string();
         let is_production = self.is_host_production(&host_id);
+        let (status_enabled, status_poll) = self.host_status_bar_config(&host_id);
         let terminal =
             cx.new(|cx| TerminalView::new(self.core.clone(), self.rt.clone(), window, cx));
         let files_panel = cx.new(|cx| {
@@ -1285,6 +1416,7 @@ impl TermivexApp {
             cwd: None,
             is_production,
             mux_notice_shown: false,
+            server_status: PaneServerStatus::for_ssh(status_enabled, status_poll),
             reconnect_tx: None,
             terminal,
         };
@@ -1528,6 +1660,9 @@ impl TermivexApp {
                                     pane.session_id = Some(new_sid.clone());
                                     pane.status = TabStatus::Connected;
                                     pane.reconnect_tx = None;
+                                    pane.server_status.in_flight = false;
+                                    pane.server_status.last_cpu = None;
+                                    pane.server_status.last_polled = None;
                                     hid_for_files = match &pane.kind {
                                         TabKind::Ssh { host_id } => Some(host_id.clone()),
                                         TabKind::SshConfig { alias } => {
@@ -2690,6 +2825,18 @@ impl TermivexApp {
         let term_paste = focused.map(|p| p.terminal.clone());
         let tab_id_reconn = tab_id.clone();
         let pane_id_reconn = focused_pane_id.clone();
+        let status_bar_state = focused
+            .filter(|p| {
+                is_ssh_pane
+                    && matches!(p.status, TabStatus::Connected)
+                    && p.server_status.enabled
+                    && !p.server_status.unsupported_os
+            })
+            .map(|p| (p.server_status.poll_secs, p.server_status.snapshot.clone()));
+        let tab_id_poll = tab_id.clone();
+        let pane_id_poll = focused_pane_id.clone();
+        let tab_id_hide_sb = tab_id.clone();
+        let pane_id_hide_sb = focused_pane_id.clone();
 
         let pane_tree_el = self.render_pane_node(tab_idx, &tab.layout, "root", cx);
 
@@ -3035,6 +3182,202 @@ impl TermivexApp {
                             .into_any_element()
                     }),
             )
+            // Compact Linux Server Status Bar (auto-hides on non-Linux / local / opt-out)
+            .when_some(status_bar_state, |d, (poll_secs, snap_opt)| {
+                let pct_color = |pct: f32| -> u32 {
+                    if pct >= 90.0 {
+                        theme::DANGER_SOFT
+                    } else if pct >= 70.0 {
+                        theme::WARN_SOFT
+                    } else {
+                        theme::OK_SOFT
+                    }
+                };
+                d.child(
+                    div()
+                        .h(px(26.))
+                        .flex_shrink_0()
+                        .px_3()
+                        .bg(theme::c(theme::CHROME))
+                        .border_t_1()
+                        .border_color(theme::c(theme::LINE_SUBTLE))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .child(if let Some(snap) = snap_opt {
+                            let cpu_text = match snap.cpu_pct {
+                                Some(c) => format!("{c:.0}%"),
+                                None => "…".into(),
+                            };
+                            let cpu_col = snap.cpu_pct.map(pct_color).unwrap_or(theme::MUTED);
+                            let mem_col = pct_color(snap.mem_pct);
+                            let disk_col = pct_color(snap.disk_pct);
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_3()
+                                .font_family(theme::mono_font())
+                                .text_xs()
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_1()
+                                        .child(
+                                            div().text_color(theme::c(theme::FAINT)).child("CPU"),
+                                        )
+                                        .child(
+                                            div()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme::c(cpu_col))
+                                                .child(cpu_text),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_1()
+                                        .child(
+                                            div().text_color(theme::c(theme::FAINT)).child("RAM"),
+                                        )
+                                        .child(div().text_color(theme::c(mem_col)).child(format!(
+                                            "{}/{} ({:.0}%)",
+                                            format_bytes_compact(snap.mem_used_bytes),
+                                            format_bytes_compact(snap.mem_total_bytes),
+                                            snap.mem_pct
+                                        ))),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .text_color(theme::c(theme::FAINT))
+                                                .child("DISK /"),
+                                        )
+                                        .child(div().text_color(theme::c(disk_col)).child(
+                                            format!(
+                                                "{}/{} ({:.0}%)",
+                                                format_bytes_compact(snap.disk_used_bytes),
+                                                format_bytes_compact(snap.disk_total_bytes),
+                                                snap.disk_pct
+                                            ),
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_1()
+                                        .child(
+                                            div().text_color(theme::c(theme::FAINT)).child("LOAD"),
+                                        )
+                                        .child(div().text_color(theme::c(theme::SOFT)).child(
+                                            format!(
+                                                "{:.2} {:.2} {:.2}",
+                                                snap.load_1m, snap.load_5m, snap.load_15m
+                                            ),
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_1()
+                                        .child(div().text_color(theme::c(theme::FAINT)).child("UP"))
+                                        .child(
+                                            div()
+                                                .text_color(theme::c(theme::SOFT))
+                                                .child(format_uptime_compact(snap.uptime_secs)),
+                                        ),
+                                )
+                                .into_any_element()
+                        } else {
+                            div()
+                                .text_xs()
+                                .text_color(theme::c(theme::FAINT))
+                                .child("Probing Linux server telemetry…")
+                                .into_any_element()
+                        })
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_1p5()
+                                .flex_shrink_0()
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!("sb-poll-{pane_id_poll}")))
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded_sm()
+                                        .bg(theme::c(theme::SURFACE))
+                                        .border_1()
+                                        .border_color(theme::c(theme::LINE_SUBTLE))
+                                        .cursor_pointer()
+                                        .font_family(theme::mono_font())
+                                        .text_xs()
+                                        .text_color(theme::c(theme::MUTED))
+                                        .hover(|s| s.text_color(theme::c(theme::FG)))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if let Some(t) =
+                                                this.tabs.iter_mut().find(|t| t.id == tab_id_poll)
+                                                && let Some(p) = t.pane_mut(&pane_id_poll)
+                                            {
+                                                p.server_status.poll_secs =
+                                                    match p.server_status.poll_secs {
+                                                        2 => 3,
+                                                        3 => 5,
+                                                        5 => 10,
+                                                        _ => 2,
+                                                    };
+                                                cx.notify();
+                                            }
+                                        }))
+                                        .child(format!("{poll_secs}s")),
+                                )
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!(
+                                            "sb-hide-{pane_id_hide_sb}"
+                                        )))
+                                        .w(px(18.))
+                                        .h(px(18.))
+                                        .rounded_sm()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(theme::c(theme::SURFACE)))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if let Some(t) = this
+                                                .tabs
+                                                .iter_mut()
+                                                .find(|t| t.id == tab_id_hide_sb)
+                                                && let Some(p) = t.pane_mut(&pane_id_hide_sb)
+                                            {
+                                                p.server_status.enabled = false;
+                                                cx.notify();
+                                            }
+                                        }))
+                                        .child(theme::icon(IconName::X, 10.0, theme::FAINT)),
+                                ),
+                        ),
+                )
+            })
     }
 }
 

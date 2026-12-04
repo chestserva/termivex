@@ -2,8 +2,10 @@ use crate::files_panel::FilesPanelView;
 use crate::terminal_view::{BroadcastSink, TerminalView};
 use gpui_kit::component::input::{InputState, TextareaState};
 use gpui_kit::{App, Entity};
+use std::time::Instant;
 use termivex_core::events::{AuthInputPrompt, HostKeyPrompt};
 use termivex_core::pane_tree::{BroadcastState, PaneNode, SplitAxis};
+use termivex_core::server_status::{CpuSample, DEFAULT_STATUS_POLL_SECS, ServerStatusSnapshot};
 use termivex_core::sftp_manager::SftpEntry;
 use termivex_core::sync::SyncBackendKind;
 use termivex_core::sync::merge::{ConflictResolution, MergePlan};
@@ -45,6 +47,43 @@ pub enum TabStatus {
     Error(String),
 }
 
+#[derive(Debug, Clone)]
+pub struct PaneServerStatus {
+    pub enabled: bool,
+    pub poll_secs: u32,
+    pub unsupported_os: bool,
+    pub in_flight: bool,
+    pub last_cpu: Option<CpuSample>,
+    pub snapshot: Option<ServerStatusSnapshot>,
+    pub last_polled: Option<Instant>,
+}
+
+impl PaneServerStatus {
+    pub fn disabled() -> Self {
+        Self {
+            enabled: false,
+            poll_secs: DEFAULT_STATUS_POLL_SECS,
+            unsupported_os: false,
+            in_flight: false,
+            last_cpu: None,
+            snapshot: None,
+            last_polled: None,
+        }
+    }
+
+    pub fn for_ssh(enabled: bool, poll_secs: u32) -> Self {
+        Self {
+            enabled,
+            poll_secs,
+            unsupported_os: false,
+            in_flight: false,
+            last_cpu: None,
+            snapshot: None,
+            last_polled: None,
+        }
+    }
+}
+
 pub struct TerminalPane {
     pub id: String,
     pub session_id: Option<String>,
@@ -55,6 +94,7 @@ pub struct TerminalPane {
     pub cwd: Option<String>,
     pub is_production: bool,
     pub mux_notice_shown: bool,
+    pub server_status: PaneServerStatus,
     pub reconnect_tx: Option<tokio::sync::watch::Sender<Option<ReconnectSignal>>>,
     pub terminal: Entity<TerminalView>,
 }
@@ -195,6 +235,8 @@ pub struct HostFormModal {
     pub keepalive_secs: Entity<InputState>,
     pub multiplexer: Option<String>,
     pub multiplexer_session: Entity<InputState>,
+    pub status_bar_enabled: bool,
+    pub status_poll_secs: Entity<InputState>,
 }
 
 pub struct GroupFormModal {

@@ -39,6 +39,11 @@ impl TermivexApp {
         let mux_session_val = existing
             .and_then(|h| h.multiplexer_session.clone())
             .unwrap_or_else(|| "main".into());
+        let status_bar_enabled = existing.map(|h| h.status_bar_enabled).unwrap_or(true);
+        let status_poll_val = existing
+            .and_then(|h| h.status_poll_secs)
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| "3".into());
 
         let modal = HostFormModal {
             editing_id: existing.map(|h| h.id.clone()),
@@ -103,6 +108,12 @@ impl TermivexApp {
                     .placeholder("main")
                     .default_value(mux_session_val)
             }),
+            status_bar_enabled,
+            status_poll_secs: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder("3")
+                    .default_value(status_poll_val)
+            }),
         };
         self.modal = Some(ActiveModal::HostForm(Box::new(modal)));
         cx.notify();
@@ -163,6 +174,8 @@ impl TermivexApp {
             keepalive_interval_secs: None,
             multiplexer: None,
             multiplexer_session: None,
+            status_bar_enabled: true,
+            status_poll_secs: None,
         };
         match self.core.db.save_host(input) {
             Ok(saved) => {
