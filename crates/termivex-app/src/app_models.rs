@@ -1,7 +1,8 @@
+use crate::docker_panel::DockerPanelView;
 use crate::files_panel::FilesPanelView;
 use crate::terminal_view::{BroadcastSink, TerminalView};
 use gpui_kit::component::input::{InputState, TextareaState};
-use gpui_kit::{App, Entity};
+use gpui_kit::{App, Entity, Subscription};
 use std::time::Instant;
 use termivex_core::events::{AuthInputPrompt, HostKeyPrompt};
 use termivex_core::pane_tree::{BroadcastState, PaneNode, SplitAxis};
@@ -26,6 +27,7 @@ pub enum TabKind {
     Local { shell: String },
     Ssh { host_id: String },
     SshConfig { alias: String },
+    ContainerExec { container_name: String },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -109,6 +111,9 @@ pub struct WorkspaceTab {
     pub broadcast: BroadcastState,
     pub files_open: bool,
     pub files_panel: Entity<FilesPanelView>,
+    pub docker_open: bool,
+    pub docker_panel: Entity<DockerPanelView>,
+    pub _docker_sub: Subscription,
 }
 
 impl WorkspaceTab {

@@ -2,6 +2,7 @@
 
 mod app_models;
 mod assets;
+mod docker_panel;
 mod files_panel;
 mod terminal_view;
 mod theme;
@@ -13,6 +14,7 @@ use app_models::{
     UnsavedCloseModal, UpdaterUiState, VaultTransferMode, WorkspaceTab,
 };
 use assets::TermivexAssets;
+use docker_panel::{DockerExecRequest, DockerPanelView};
 use files_panel::FilesPanelView;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -694,7 +696,7 @@ impl TermivexApp {
                                 }
                             }
                             TabKind::SshConfig { .. } => true,
-                            TabKind::Local { .. } => false,
+                            TabKind::Local { .. } | TabKind::ContainerExec { .. } => false,
                         };
 
                     if should_reconnect {
@@ -782,16 +784,19 @@ impl TermivexApp {
                 let hid = match &pane.kind {
                     TabKind::Ssh { host_id } => Some(host_id.clone()),
                     TabKind::SshConfig { alias } => Some(format!("sshcfg:{alias}")),
-                    TabKind::Local { .. } => None,
+                    TabKind::Local { .. } | TabKind::ContainerExec { .. } => None,
                 };
+                let title_for_docker = pane.title.clone();
                 term.update(cx, |tv, cx| tv.focus(window, cx));
                 if let Some(sid) = sid {
                     tab.files_panel.update(cx, |fp, cx| {
-                        fp.set_session(sid, hid);
+                        fp.set_session(sid.clone(), hid);
                         if let Some(c) = cwd {
                             fp.set_live_cwd(c, cx);
                         }
                     });
+                    tab.docker_panel
+                        .update(cx, |dp, _| dp.set_session(sid, title_for_docker));
                 }
             }
             cx.notify();
@@ -882,6 +887,9 @@ impl TermivexApp {
                     window,
                     cx,
                 );
+            }
+            TabKind::ContainerExec { .. } => {
+                self.split_pane_with_local(tab_id, axis, None, None, None, window, cx);
             }
         }
     }
@@ -1065,7 +1073,7 @@ impl TermivexApp {
                                 let hid = match &pane.kind {
                                     TabKind::Ssh { host_id } => Some(host_id.clone()),
                                     TabKind::SshConfig { alias } => Some(format!("sshcfg:{alias}")),
-                                    TabKind::Local { .. } => None,
+                                    TabKind::Local { .. } | TabKind::ContainerExec { .. } => None,
                                 };
                                 pane.terminal
                                     .update(cx, |t, cx| t.set_session_id(sid.clone(), cx));
@@ -1089,7 +1097,11 @@ impl TermivexApp {
                         }
                     }
                     if is_focused && let Some((sid, hid)) = connected_sid {
-                        tab.files_panel.update(cx, |fp, _| fp.set_session(sid, hid));
+                        let host_title = tab.title.clone();
+                        tab.files_panel
+                            .update(cx, |fp, _| fp.set_session(sid.clone(), hid));
+                        tab.docker_panel
+                            .update(cx, |dp, _| dp.set_session(sid, host_title));
                     }
                     tab.sync_broadcast_sinks(cx);
                 }
@@ -1149,7 +1161,7 @@ impl TermivexApp {
                         let hid = match &p.kind {
                             TabKind::Ssh { host_id } => Some(host_id.clone()),
                             TabKind::SshConfig { alias } => Some(format!("sshcfg:{alias}")),
-                            TabKind::Local { .. } => None,
+                            TabKind::Local { .. } | TabKind::ContainerExec { .. } => None,
                         };
                         tab.files_panel.update(cx, |fp, _| fp.set_session(sid, hid));
                     }
@@ -1285,6 +1297,165 @@ impl TermivexApp {
         cx.notify();
     }
 
+    fn make_docker_panel(
+        &self,
+        session_id: String,
+        host_label: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> (Entity<DockerPanelView>, Subscription) {
+        let panel = cx.new(|cx| {
+            DockerPanelView::new(
+                self.core.clone(),
+                self.rt.clone(),
+                session_id,
+                host_label,
+                window,
+                cx,
+            )
+        });
+        let sub = cx.subscribe_in(
+            &panel,
+            window,
+            |this, _, req: &DockerExecRequest, window, cx| {
+                this.open_container_exec_tab(req.clone(), window, cx);
+            },
+        );
+        (panel, sub)
+    }
+
+    pub fn open_container_exec_tab(
+        &mut self,
+        req: DockerExecRequest,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let cmd = match termivex_core::docker::build_exec_shell_cmd(req.runtime, &req.container_id)
+        {
+            Ok(c) => c,
+            Err(e) => {
+                self.banner_error = Some(e.to_string());
+                cx.notify();
+                return;
+            }
+        };
+
+        let tab_id = Uuid::new_v4().to_string();
+        let pane_id = Uuid::new_v4().to_string();
+        let terminal =
+            cx.new(|cx| TerminalView::new(self.core.clone(), self.rt.clone(), window, cx));
+        let files_panel = cx.new(|cx| {
+            FilesPanelView::new(
+                self.core.clone(),
+                self.rt.clone(),
+                String::new(),
+                None,
+                window,
+                cx,
+            )
+        });
+        let (docker_panel, docker_sub) =
+            self.make_docker_panel(String::new(), req.host_label.clone(), window, cx);
+
+        let title = req.container_name.clone();
+        let subtitle = format!("{} exec @ {}", req.runtime.binary(), req.host_label);
+
+        terminal.update(cx, |t, cx| {
+            t.feed_status_line(
+                &format!(
+                    "\x1b[38;5;209m● Attaching shell to container {title} ({subtitle})...\x1b[0m\r\n"
+                ),
+                cx,
+            );
+            t.focus(window, cx);
+        });
+
+        let pane = TerminalPane {
+            id: pane_id.clone(),
+            session_id: None,
+            title: title.clone(),
+            subtitle: subtitle.clone(),
+            kind: TabKind::ContainerExec {
+                container_name: req.container_name.clone(),
+            },
+            status: TabStatus::Connecting,
+            cwd: None,
+            is_production: false,
+            mux_notice_shown: false,
+            server_status: PaneServerStatus::disabled(),
+            reconnect_tx: None,
+            terminal,
+        };
+
+        self.tabs.push(WorkspaceTab {
+            id: tab_id.clone(),
+            title,
+            subtitle,
+            layout: PaneNode::leaf(pane_id.clone()),
+            panes: vec![pane],
+            focused_pane_id: pane_id.clone(),
+            broadcast: BroadcastState::default(),
+            files_open: false,
+            files_panel,
+            docker_open: false,
+            docker_panel,
+            _docker_sub: docker_sub,
+        });
+        self.active_tab_id = Some(tab_id.clone());
+        cx.notify();
+
+        let core = self.core.clone();
+        let rt = self.rt.clone();
+        let source_sid = req.source_session_id;
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn(async move {
+                    core.ssh
+                        .open_pty_command_on_session(
+                            core.events.clone(),
+                            &source_sid,
+                            &cmd,
+                            100,
+                            30,
+                            None,
+                        )
+                        .await
+                })
+                .await;
+
+            let _ = this.update(cx, |this, cx| {
+                if let Some(tab) = this.tabs.iter_mut().find(|t| t.id == tab_id)
+                    && let Some(pane) = tab.pane_mut(&pane_id)
+                {
+                    match res {
+                        Ok(Ok(sid)) => {
+                            pane.session_id = Some(sid.clone());
+                            pane.status = TabStatus::Connected;
+                            pane.terminal.update(cx, |t, cx| t.set_session_id(sid, cx));
+                        }
+                        Ok(Err(e)) => {
+                            let msg = e.to_string();
+                            pane.status = TabStatus::Error(msg.clone());
+                            pane.terminal.update(cx, |t, cx| {
+                                t.feed_status_line(
+                                    &format!(
+                                        "\r\n\x1b[31m✗ Container exec failed: {msg}\x1b[0m\r\n"
+                                    ),
+                                    cx,
+                                );
+                            });
+                        }
+                        Err(e) => {
+                            pane.status = TabStatus::Error(e.to_string());
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub fn open_local_shell_tab(
         &mut self,
         shell_type: Option<String>,
@@ -1350,6 +1521,8 @@ impl TermivexApp {
                     reconnect_tx: None,
                     terminal,
                 };
+                let (docker_panel, docker_sub) =
+                    self.make_docker_panel(String::new(), title.clone(), window, cx);
                 self.tabs.push(WorkspaceTab {
                     id: tab_id.clone(),
                     title,
@@ -1360,6 +1533,9 @@ impl TermivexApp {
                     broadcast: BroadcastState::default(),
                     files_open: false,
                     files_panel,
+                    docker_open: false,
+                    docker_panel,
+                    _docker_sub: docker_sub,
                 });
                 self.active_tab_id = Some(tab_id);
                 cx.notify();
@@ -1421,6 +1597,8 @@ impl TermivexApp {
             terminal,
         };
 
+        let (docker_panel, docker_sub) =
+            self.make_docker_panel(String::new(), title.clone(), window, cx);
         self.tabs.push(WorkspaceTab {
             id: tab_id.clone(),
             title,
@@ -1431,6 +1609,9 @@ impl TermivexApp {
             broadcast: BroadcastState::default(),
             files_open: false,
             files_panel,
+            docker_open: false,
+            docker_panel,
+            _docker_sub: docker_sub,
         });
         self.active_tab_id = Some(tab_id.clone());
         cx.notify();
@@ -1490,7 +1671,11 @@ impl TermivexApp {
                         }
                     }
                     if is_focused && let Some((sid, hid)) = connected_sid {
-                        tab.files_panel.update(cx, |fp, _| fp.set_session(sid, hid));
+                        let host_title = tab.title.clone();
+                        tab.files_panel
+                            .update(cx, |fp, _| fp.set_session(sid.clone(), hid));
+                        tab.docker_panel
+                            .update(cx, |dp, _| dp.set_session(sid, host_title));
                     }
                     tab.sync_broadcast_sinks(cx);
                 }
@@ -1557,7 +1742,7 @@ impl TermivexApp {
         let host_id = match &pane.kind {
             TabKind::Ssh { host_id } => host_id.clone(),
             TabKind::SshConfig { alias } => format!("sshcfg:{alias}"),
-            TabKind::Local { .. } => return,
+            TabKind::Local { .. } | TabKind::ContainerExec { .. } => return,
         };
 
         if let Some(prev_tx) = pane.reconnect_tx.take() {
@@ -1668,14 +1853,20 @@ impl TermivexApp {
                                         TabKind::SshConfig { alias } => {
                                             Some(format!("sshcfg:{alias}"))
                                         }
-                                        TabKind::Local { .. } => None,
+                                        TabKind::Local { .. } | TabKind::ContainerExec { .. } => {
+                                            None
+                                        }
                                     };
                                     pane.terminal
                                         .update(cx, |t, cx| t.set_session_id(new_sid.clone(), cx));
                                 }
                                 if is_focused {
+                                    let host_title = tab.title.clone();
                                     tab.files_panel.update(cx, |fp, _| {
                                         fp.set_session(new_sid.clone(), hid_for_files);
+                                    });
+                                    tab.docker_panel.update(cx, |dp, _| {
+                                        dp.set_session(new_sid.clone(), host_title);
                                     });
                                 }
                                 tab.sync_broadcast_sinks(cx);
@@ -2775,6 +2966,7 @@ impl TermivexApp {
         let tab = &self.tabs[tab_idx];
         let tab_id = tab.id.clone();
         let tab_id_files = tab.id.clone();
+        let tab_id_docker = tab.id.clone();
         let tab_id_proj = tab.id.clone();
         let tab_id_split_h = tab.id.clone();
         let tab_id_split_v = tab.id.clone();
@@ -2783,6 +2975,8 @@ impl TermivexApp {
         let tab_id_bcast_stop = tab.id.clone();
         let files_open = tab.files_open;
         let files_panel = tab.files_panel.clone();
+        let docker_open = tab.docker_open;
+        let docker_panel = tab.docker_panel.clone();
         let all_leaves = tab.layout.leaf_ids();
         let pane_count = tab.panes.len();
         let bcast_enabled = tab.broadcast.enabled;
@@ -3068,6 +3262,44 @@ impl TermivexApp {
                                         })),
                                 )
                             })
+                            .when(is_ssh_pane, |d| {
+                                d.child(
+                                    Button::new(SharedString::from(format!(
+                                        "ws-docker-{tab_id_docker}"
+                                    )))
+                                    .with_variant(if docker_open {
+                                        gpui_kit::component::button::ButtonVariant::Primary
+                                    } else {
+                                        gpui_kit::component::button::ButtonVariant::Secondary
+                                    })
+                                    .xsmall()
+                                    .icon(Icon::new(IconName::Box))
+                                    .label("Docker")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if let Some(t) =
+                                            this.tabs.iter_mut().find(|t| t.id == tab_id_docker)
+                                        {
+                                            t.docker_open = !t.docker_open;
+                                            if t.docker_open {
+                                                t.files_open = false;
+                                                if let Some(p) = t.focused_pane()
+                                                    && let Some(sid) = p.session_id.clone()
+                                                {
+                                                    let lbl = p.title.clone();
+                                                    t.docker_panel.update(cx, |dp, cx| {
+                                                        dp.set_session(sid, lbl);
+                                                        dp.refresh(cx);
+                                                    });
+                                                }
+                                            } else {
+                                                t.docker_panel
+                                                    .update(cx, |dp, cx| dp.stop_logs(cx));
+                                            }
+                                            cx.notify();
+                                        }
+                                    })),
+                                )
+                            })
                             .child(
                                 Button::new(SharedString::from(format!("ws-files-{tab_id}")))
                                     .with_variant(if files_open {
@@ -3084,6 +3316,11 @@ impl TermivexApp {
                                         {
                                             t.files_open = !t.files_open;
                                             if t.files_open {
+                                                if t.docker_open {
+                                                    t.docker_open = false;
+                                                    t.docker_panel
+                                                        .update(cx, |dp, cx| dp.stop_logs(cx));
+                                                }
                                                 t.files_panel
                                                     .update(cx, |fp, cx| fp.refresh_context(cx));
                                             }
@@ -3172,6 +3409,16 @@ impl TermivexApp {
                                 h_resizable("term-files-split")
                                     .child(resizable_panel().child(pane_tree_el))
                                     .child(resizable_panel().size(px(420.)).child(files_panel)),
+                            )
+                            .into_any_element()
+                    } else if docker_open {
+                        div()
+                            .size_full()
+                            .overflow_hidden()
+                            .child(
+                                h_resizable("term-docker-split")
+                                    .child(resizable_panel().child(pane_tree_el))
+                                    .child(resizable_panel().size(px(400.)).child(docker_panel)),
                             )
                             .into_any_element()
                     } else {
@@ -3488,6 +3735,7 @@ impl Render for TermivexApp {
                         let tab_icon = match tab.primary_kind() {
                             TabKind::Local { .. } => IconName::Terminal,
                             TabKind::Ssh { .. } | TabKind::SshConfig { .. } => IconName::Server,
+                            TabKind::ContainerExec { .. } => IconName::Box,
                         };
                         let pane_count = tab.panes.len();
                         let bcast_on = tab.broadcast.enabled;
