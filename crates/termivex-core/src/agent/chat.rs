@@ -90,116 +90,126 @@ pub struct HarnessModelOption {
     pub id: String,
     pub label: String,
     pub description: String,
+    #[serde(default)]
+    pub effort_levels: Vec<String>,
+    #[serde(default)]
+    pub is_default: bool,
 }
 
-/// Curated fast-start model catalog per harness (shown immediately before or alongside CLI probe).
-pub fn curated_models_for_harness(harness_id: &str) -> Vec<HarnessModelOption> {
-    match harness_id {
-        "claude-code" => vec![
-            HarnessModelOption {
-                id: String::new(),
-                label: "Default (CLI config)".into(),
-                description: "Use your Claude Code default model".into(),
-            },
-            HarnessModelOption {
-                id: "opus".into(),
-                label: "Claude Opus".into(),
-                description: "Most capable for complex work & architecture".into(),
-            },
-            HarnessModelOption {
-                id: "sonnet".into(),
-                label: "Claude Sonnet".into(),
-                description: "Balanced speed and reasoning for everyday tasks".into(),
-            },
-            HarnessModelOption {
-                id: "haiku".into(),
-                label: "Claude Haiku".into(),
-                description: "Fastest for quick answers and lookups".into(),
-            },
-        ],
-        "codex" => vec![
-            HarnessModelOption {
-                id: String::new(),
-                label: "Default (CLI config)".into(),
-                description: "Use your ~/.codex/config.toml default model".into(),
-            },
-            HarnessModelOption {
-                id: "gpt-5.4".into(),
-                label: "GPT-5.4".into(),
-                description: "Flagship coding & systems reasoning".into(),
-            },
-            HarnessModelOption {
-                id: "gpt-5.3-codex".into(),
-                label: "GPT-5.3 Codex".into(),
-                description: "Optimized for agentic code & shell workflows".into(),
-            },
-            HarnessModelOption {
-                id: "o4-mini".into(),
-                label: "o4-mini".into(),
-                description: "Fast reasoning for quick checks".into(),
-            },
-        ],
-        "antigravity-cli" => vec![
-            HarnessModelOption {
-                id: String::new(),
-                label: "Default (CLI config)".into(),
-                description: "Use your Antigravity CLI default model".into(),
-            },
-            HarnessModelOption {
-                id: "gemini-4-neon-high".into(),
-                label: "Gemini 4 Neon".into(),
-                description: "Flagship reasoning & deep engineering".into(),
-            },
-            HarnessModelOption {
-                id: "gemini-4-carbon-high".into(),
-                label: "Gemini 4 Carbon".into(),
-                description: "Balanced performance for everyday tasks".into(),
-            },
-            HarnessModelOption {
-                id: "claude-opus-5-5-high".into(),
-                label: "Claude Opus 5.5".into(),
-                description: "Anthropic Opus via Antigravity".into(),
-            },
-            HarnessModelOption {
-                id: "claude-sonnet-5-5-high".into(),
-                label: "Claude Sonnet 5.5".into(),
-                description: "Fast everyday coding via Antigravity".into(),
-            },
-        ],
-        _ => vec![HarnessModelOption {
-            id: String::new(),
-            label: "Default (CLI config)".into(),
-            description: "Use the harness's configured default model".into(),
-        }],
+/// Honest initial entry before live CLI model discovery completes (no hardcoded model names).
+pub fn default_model_entry(harness_id: &str) -> HarnessModelOption {
+    let desc = match harness_id {
+        "claude-code" => "Use your Claude Code default model",
+        "codex" => "Use your Codex CLI default model",
+        "opencode" => "Use your OpenCode default model",
+        "pi" => "Use your Pi default model",
+        "omp" => "Use your Oh My Pi default model",
+        "antigravity-cli" => "Use your Antigravity CLI default model",
+        _ => "Use the harness's configured default model",
+    };
+    HarnessModelOption {
+        id: String::new(),
+        label: "Default (CLI config)".into(),
+        description: desc.into(),
+        effort_levels: Vec::new(),
+        is_default: true,
     }
 }
 
-/// Probe live available models from harnesses that expose a fast `models` CLI subcommand
-/// (`agy models`, `opencode models`, `pi --list-models`). Falls back cleanly to curated models.
+/// Live-query available providers & models directly from the installed harness CLI
+/// (no hardcoded/hallucinated model lists).
 pub fn discover_harness_models(harness_id: &str, binary_path: &Path) -> Vec<HarnessModelOption> {
-    let mut base = curated_models_for_harness(harness_id);
-    let args: Option<&[&str]> = match harness_id {
-        "antigravity-cli" => Some(&["models"]),
-        "opencode" => Some(&["models"]),
-        "pi" => Some(&["--list-models"]),
-        _ => None,
+    let mut out = vec![default_model_entry(harness_id)];
+    let discovered = match harness_id {
+        "claude-code" => discover_claude_models(binary_path),
+        "codex" => discover_codex_models(binary_path),
+        "omp" => discover_omp_models(binary_path),
+        "antigravity-cli" => discover_line_models(binary_path, &["models"], harness_id),
+        "opencode" => discover_line_models(binary_path, &["models"], harness_id),
+        "pi" => discover_line_models(binary_path, &["--list-models"], harness_id),
+        _ => Vec::new(),
     };
 
-    let Some(cmd_args) = args else {
-        return base;
+    if !discovered.is_empty() {
+        // If the CLI itself tells us which real model is default, update our Default row description
+        if let Some(def) = discovered.iter().find(|m| m.is_default) {
+            out[0].description = format!("Resolves to {} on this CLI", def.label);
+        }
+        out.extend(discovered);
+    }
+    out
+}
+
+/// Query Claude Code's live picker via `stream-json` `control_request` (`list_models`) — zero API turn!
+fn discover_claude_models(binary_path: &Path) -> Vec<HarnessModelOption> {
+    let stdin_payload = "{\"type\":\"control_request\",\"request_id\":\"tvx-models\",\"request\":{\"subtype\":\"list_models\"}}\n";
+    let stdout = run_interactive_probe(
+        binary_path,
+        &[
+            "-p",
+            "--input-format",
+            "stream-json",
+            "--output-format",
+            "stream-json",
+            "--verbose",
+        ],
+        &[(0, stdin_payload)],
+        |line| line.contains("\"control_response\"") && line.contains("tvx-models"),
+        Duration::from_secs(6),
+    );
+    stdout
+        .as_deref()
+        .map(parse_claude_models_response)
+        .unwrap_or_default()
+}
+
+/// Query Codex CLI's live model catalog via `codex app-server` JSON-RPC `model/list`.
+fn discover_codex_models(binary_path: &Path) -> Vec<HarnessModelOption> {
+    let init = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"termivex\",\"version\":\"0.3.2\"}}}\n";
+    let req = "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"model/list\",\"params\":{\"limit\":60}}\n";
+    let stdout = run_interactive_probe(
+        binary_path,
+        &["app-server"],
+        &[(0, init), (200, req)],
+        |line| line.contains("\"id\":2") && line.contains("\"data\""),
+        Duration::from_secs(6),
+    );
+    stdout
+        .as_deref()
+        .map(parse_codex_models_response)
+        .unwrap_or_default()
+}
+
+/// Query Oh My Pi (`omp`) live model catalog via `omp --mode acp` JSON-RPC `session/new`.
+fn discover_omp_models(binary_path: &Path) -> Vec<HarnessModelOption> {
+    let cwd = std::env::temp_dir().to_string_lossy().to_string();
+    let init = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1,\"clientCapabilities\":{}}}\n";
+    let sess = format!(
+        "{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/new\",\"params\":{{\"cwd\":{},\"mcpServers\":[]}}}}\n",
+        serde_json::to_string(&cwd).unwrap_or_else(|_| "\"/tmp\"".into())
+    );
+    let stdout = run_interactive_probe(
+        binary_path,
+        &["--mode", "acp"],
+        &[(0, init), (250, &sess)],
+        |line| line.contains("\"id\":2") && line.contains("\"configOptions\""),
+        Duration::from_secs(6),
+    );
+    stdout
+        .as_deref()
+        .map(parse_omp_acp_models_response)
+        .unwrap_or_default()
+}
+
+fn discover_line_models(
+    binary_path: &Path,
+    args: &[&str],
+    harness_id: &str,
+) -> Vec<HarnessModelOption> {
+    let Some(stdout) = run_command_with_timeout(binary_path, args, Duration::from_secs(6)) else {
+        return Vec::new();
     };
-
-    let Some(stdout) = run_command_with_timeout(binary_path, cmd_args, Duration::from_secs(4))
-    else {
-        return base;
-    };
-
-    let mut parsed: Vec<HarnessModelOption> = vec![HarnessModelOption {
-        id: String::new(),
-        label: "Default (CLI config)".into(),
-        description: "Use the harness's configured default model".into(),
-    }];
-
+    let mut parsed = Vec::new();
     for raw_line in stdout.lines() {
         let line = raw_line.trim();
         if line.is_empty()
@@ -219,6 +229,8 @@ pub fn discover_harness_models(harness_id: &str, binary_path: &Path) -> Vec<Harn
                     id: id.to_string(),
                     label: label.to_string(),
                     description: id.to_string(),
+                    effort_levels: Vec::new(),
+                    is_default: false,
                 });
             }
         } else if harness_id == "opencode" {
@@ -228,6 +240,8 @@ pub fn discover_harness_models(harness_id: &str, binary_path: &Path) -> Vec<Harn
                     id: line.to_string(),
                     label: short.to_string(),
                     description: line.to_string(),
+                    effort_levels: Vec::new(),
+                    is_default: false,
                 });
             }
         } else if harness_id == "pi" {
@@ -238,20 +252,284 @@ pub fn discover_harness_models(harness_id: &str, binary_path: &Path) -> Vec<Harn
                     id: id.clone(),
                     label: cols[1].to_string(),
                     description: cols[0].to_string(),
+                    effort_levels: Vec::new(),
+                    is_default: false,
                 });
             }
         }
-        if parsed.len() >= 48 {
+        if parsed.len() >= 80 {
             break;
         }
     }
+    parsed
+}
 
-    if parsed.len() > 1 {
-        parsed
-    } else {
-        base.shrink_to_fit();
-        base
+pub fn parse_claude_models_response(stdout: &str) -> Vec<HarnessModelOption> {
+    for raw_line in stdout.lines() {
+        let line = raw_line.trim();
+        if !line.starts_with('{') || !line.contains("\"control_response\"") {
+            continue;
+        }
+        let Ok(val) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        let Some(models) = val
+            .pointer("/response/response/models")
+            .and_then(Value::as_array)
+        else {
+            continue;
+        };
+        let default_resolved = models
+            .iter()
+            .find(|m| m.get("value").and_then(Value::as_str) == Some("default"))
+            .and_then(|m| m.get("resolvedModel").and_then(Value::as_str))
+            .map(String::from);
+
+        let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for m in models {
+            if m.get("disabled").and_then(Value::as_bool) == Some(true) {
+                continue;
+            }
+            let raw_val = m.get("value").and_then(Value::as_str).unwrap_or("").trim();
+            if raw_val.is_empty() || raw_val == "default" {
+                continue;
+            }
+            let resolved = m
+                .get("resolvedModel")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let id = resolved.unwrap_or(raw_val).to_string();
+            if !seen.insert(id.clone()) {
+                continue;
+            }
+            let label = m
+                .get("displayName")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&id)
+                .to_string();
+            let description = m
+                .get("description")
+                .and_then(Value::as_str)
+                .unwrap_or(&id)
+                .to_string();
+            let effort_levels = m
+                .get("supportedEffortLevels")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(String::from)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let is_default = default_resolved.as_deref() == Some(id.as_str());
+            out.push(HarnessModelOption {
+                id,
+                label,
+                description,
+                effort_levels,
+                is_default,
+            });
+        }
+        if !out.is_empty() {
+            return out;
+        }
     }
+    Vec::new()
+}
+
+pub fn parse_codex_models_response(stdout: &str) -> Vec<HarnessModelOption> {
+    for raw_line in stdout.lines() {
+        let line = raw_line.trim();
+        if !line.starts_with('{') || !line.contains("\"data\"") {
+            continue;
+        }
+        let Ok(val) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        let Some(rows) = val.pointer("/result/data").and_then(Value::as_array) else {
+            continue;
+        };
+        let mut out = Vec::new();
+        for r in rows {
+            if r.get("hidden").and_then(Value::as_bool) == Some(true) {
+                continue;
+            }
+            let id = r
+                .get("model")
+                .or_else(|| r.get("id"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if id.is_empty() {
+                continue;
+            }
+            let label = r
+                .get("displayName")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&id)
+                .to_string();
+            let description = r
+                .get("description")
+                .and_then(Value::as_str)
+                .unwrap_or(&id)
+                .to_string();
+            let effort_levels = r
+                .get("supportedReasoningEfforts")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|e| e.get("reasoningEffort").and_then(Value::as_str))
+                        .map(String::from)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let is_default = r.get("isDefault").and_then(Value::as_bool) == Some(true);
+            out.push(HarnessModelOption {
+                id,
+                label,
+                description,
+                effort_levels,
+                is_default,
+            });
+        }
+        if !out.is_empty() {
+            return out;
+        }
+    }
+    Vec::new()
+}
+
+pub fn parse_omp_acp_models_response(stdout: &str) -> Vec<HarnessModelOption> {
+    for raw_line in stdout.lines() {
+        let line = raw_line.trim();
+        if !line.starts_with('{') || !line.contains("\"configOptions\"") {
+            continue;
+        }
+        let Ok(val) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        let Some(opts) = val
+            .pointer("/result/configOptions")
+            .and_then(Value::as_array)
+        else {
+            continue;
+        };
+        for opt in opts {
+            if opt.get("id").and_then(Value::as_str) != Some("model") {
+                continue;
+            }
+            let current = opt.get("currentValue").and_then(Value::as_str);
+            let Some(models) = opt.get("options").and_then(Value::as_array) else {
+                continue;
+            };
+            let mut out = Vec::new();
+            for m in models.iter().take(80) {
+                let id = m
+                    .get("value")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                if id.is_empty() {
+                    continue;
+                }
+                let label = m
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or(&id)
+                    .to_string();
+                let description = m
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .unwrap_or(&id)
+                    .to_string();
+                out.push(HarnessModelOption {
+                    is_default: current == Some(id.as_str()),
+                    id,
+                    label,
+                    description,
+                    effort_levels: Vec::new(),
+                });
+            }
+            if !out.is_empty() {
+                return out;
+            }
+        }
+    }
+    Vec::new()
+}
+
+/// Spawn a short-lived stdio JSON-RPC / stream-json probe, write staged stdin messages,
+/// stop as soon as a line satisfies `is_done`, and kill the child immediately.
+fn run_interactive_probe<F>(
+    bin: &Path,
+    args: &[&str],
+    writes: &[(u64, &str)],
+    is_done: F,
+    timeout: Duration,
+) -> Option<String>
+where
+    F: Fn(&str) -> bool + Send + 'static,
+{
+    use std::io::{BufRead, Write};
+
+    let mut child = StdCommand::new(bin)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+
+    let mut stdin = child.stdin.take()?;
+    let stdout = child.stdout.take()?;
+
+    let staged: Vec<(u64, String)> = writes
+        .iter()
+        .map(|(ms, s)| (*ms, (*s).to_string()))
+        .collect();
+    std::thread::spawn(move || {
+        for (delay_ms, payload) in staged {
+            if delay_ms > 0 {
+                std::thread::sleep(Duration::from_millis(delay_ms));
+            }
+            if stdin.write_all(payload.as_bytes()).is_err() {
+                break;
+            }
+            let _ = stdin.flush();
+        }
+        // Keep stdin open briefly so the CLI doesn't exit before flushing its response
+        std::thread::sleep(Duration::from_secs(5));
+    });
+
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        let mut collected = String::new();
+        let reader = std::io::BufReader::new(stdout);
+        for line_res in reader.lines() {
+            let Ok(line) = line_res else { break };
+            collected.push_str(&line);
+            collected.push('\n');
+            if is_done(&line) {
+                let _ = tx.send(collected);
+                return;
+            }
+        }
+        let _ = tx.send(collected);
+    });
+
+    let result = rx.recv_timeout(timeout).ok();
+    let _ = child.kill();
+    let _ = child.wait();
+    result
 }
 
 fn run_command_with_timeout(bin: &Path, args: &[&str], timeout: Duration) -> Option<String> {
@@ -1426,5 +1704,29 @@ mod tests {
             output_tokens: 100,
             context_window: 200_000,
         }));
+    }
+
+    #[test]
+    fn parses_live_model_catalogs_from_claude_codex_and_omp() {
+        let claude_json = r#"{"type":"control_response","response":{"subtype":"success","request_id":"tvx-models","response":{"models":[{"value":"default","resolvedModel":"claude-opus-5-5","displayName":"Default"},{"value":"opus","resolvedModel":"claude-opus-5-5","displayName":"Opus 5.5","description":"For complex work","supportedEffortLevels":["low","medium","high","max"]},{"value":"sonnet","resolvedModel":"claude-sonnet-5-5","displayName":"Sonnet 5.5","description":"Everyday tasks"}]}}}"#;
+        let cm = parse_claude_models_response(claude_json);
+        assert_eq!(cm.len(), 2);
+        assert_eq!(cm[0].id, "claude-opus-5-5");
+        assert_eq!(cm[0].label, "Opus 5.5");
+        assert!(cm[0].is_default);
+        assert_eq!(cm[0].effort_levels, vec!["low", "medium", "high", "max"]);
+
+        let codex_json = r#"{"id":2,"result":{"data":[{"id":"gpt-6.2-sol","model":"gpt-6.2-sol","displayName":"GPT-6.2-Sol","description":"Fast coding","isDefault":true,"supportedReasoningEfforts":[{"reasoningEffort":"low"},{"reasoningEffort":"high"}]}]}}"#;
+        let xm = parse_codex_models_response(codex_json);
+        assert_eq!(xm.len(), 1);
+        assert_eq!(xm[0].id, "gpt-6.2-sol");
+        assert_eq!(xm[0].label, "GPT-6.2-Sol");
+        assert!(xm[0].is_default);
+
+        let omp_json = r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s1","configOptions":[{"id":"model","currentValue":"ollama-cloud/beam","options":[{"value":"ollama-cloud/beam","name":"Beam 1.0","description":"ollama-cloud/beam"}]}]}}"#;
+        let om = parse_omp_acp_models_response(omp_json);
+        assert_eq!(om.len(), 1);
+        assert_eq!(om[0].id, "ollama-cloud/beam");
+        assert!(om[0].is_default);
     }
 }
