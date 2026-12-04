@@ -1,7 +1,7 @@
 use crate::TermivexApp;
 use crate::app_models::{ActiveModal, GroupFormModal, HostFormModal, NavSection};
 use crate::theme::{
-    self, ACCENT, ACCENT_SOFT, CANVAS, CHROME, FG, INFO_SOFT, LINE, MUTED, RAISED, SURFACE,
+    self, ACCENT, ACCENT_SOFT, CANVAS, CHROME, FAINT, FG, INFO_SOFT, LINE, MUTED, RAISED, SURFACE,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -353,78 +353,192 @@ impl TermivexApp {
                                 })),
                         )
                     })
-                    .child(
+                    .child({
+                        let all_selected = self.selected_group_id.is_none();
+                        let vault_selected = self.selected_group_id.as_deref() == Some("__vault__");
+                        let sshcfg_selected =
+                            self.selected_group_id.as_deref() == Some("__sshcfg__");
+                        let total_all = self.hosts.len() + self.ssh_config_hosts.len();
+
+                        let segment = |id: SharedString,
+                                       label: String,
+                                       count: Option<usize>,
+                                       dot_color: Option<u32>,
+                                       selected: bool| {
+                            div()
+                                .id(id)
+                                .h(px(28.))
+                                .px_2p5()
+                                .rounded_md()
+                                .border_1()
+                                .border_color(if selected {
+                                    theme::c(LINE)
+                                } else {
+                                    theme::c(CHROME)
+                                })
+                                .bg(if selected {
+                                    theme::c(SURFACE)
+                                } else {
+                                    theme::c(CHROME)
+                                })
+                                .cursor_pointer()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_1p5()
+                                .text_xs()
+                                .font_weight(if selected {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::MEDIUM
+                                })
+                                .text_color(if selected {
+                                    theme::c(FG)
+                                } else {
+                                    theme::c(MUTED)
+                                })
+                                .hover(|s| s.bg(theme::c(SURFACE)).text_color(theme::c(FG)))
+                                .when_some(dot_color, |d, color| {
+                                    d.child(
+                                        div()
+                                            .w(px(6.))
+                                            .h(px(6.))
+                                            .rounded_full()
+                                            .flex_shrink_0()
+                                            .bg(theme::c(color)),
+                                    )
+                                })
+                                .child(label)
+                                .when_some(count, |d, c| {
+                                    d.child(
+                                        div()
+                                            .px_1p5()
+                                            .py_0p5()
+                                            .rounded_sm()
+                                            .bg(if selected {
+                                                theme::hsla(ACCENT).opacity(0.20)
+                                            } else {
+                                                theme::hsla(SURFACE)
+                                            })
+                                            .text_xs()
+                                            .font_family(theme::mono_font())
+                                            .text_color(theme::c(if selected {
+                                                ACCENT_SOFT
+                                            } else {
+                                                FAINT
+                                            }))
+                                            .child(c.to_string()),
+                                    )
+                                })
+                        };
+
                         div()
                             .flex()
                             .flex_row()
                             .flex_wrap()
                             .items_center()
-                            .gap_1p5()
+                            .gap_2()
                             .child(
-                                Button::new("grp-all")
-                                    .with_variant(if self.selected_group_id.is_none() {
-                                        gpui_kit::component::button::ButtonVariant::Primary
-                                    } else {
-                                        gpui_kit::component::button::ButtonVariant::Secondary
+                                // Standard segmented control matching 34px search bar height
+                                div()
+                                    .min_h(px(34.))
+                                    .p_0p5()
+                                    .rounded_lg()
+                                    .bg(theme::c(CHROME))
+                                    .border_1()
+                                    .border_color(theme::c(LINE))
+                                    .flex()
+                                    .flex_row()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap_0p5()
+                                    .child(
+                                        segment(
+                                            "grp-all".into(),
+                                            "All".into(),
+                                            Some(total_all),
+                                            None,
+                                            all_selected,
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.selected_group_id = None;
+                                            cx.notify();
+                                        })),
+                                    )
+                                    .when(!self.hosts.is_empty(), |d| {
+                                        d.child(
+                                            segment(
+                                                "grp-vault".into(),
+                                                "Vault".into(),
+                                                Some(self.hosts.len()),
+                                                None,
+                                                vault_selected,
+                                            )
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.selected_group_id = Some("__vault__".into());
+                                                cx.notify();
+                                            })),
+                                        )
                                     })
-                                    .xsmall()
-                                    .label("All")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.selected_group_id = None;
-                                        cx.notify();
-                                    })),
+                                    .when(!self.ssh_config_hosts.is_empty(), |d| {
+                                        d.child(
+                                            segment(
+                                                "grp-sshcfg".into(),
+                                                "~/.ssh/config".into(),
+                                                Some(self.ssh_config_hosts.len()),
+                                                None,
+                                                sshcfg_selected,
+                                            )
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.selected_group_id = Some("__sshcfg__".into());
+                                                cx.notify();
+                                            })),
+                                        )
+                                    }),
                             )
-                            .when(!self.hosts.is_empty(), |d| {
-                                let selected = self.selected_group_id.as_deref() == Some("__vault__");
+                            .when(!self.groups.is_empty(), |d| {
                                 d.child(
-                                    Button::new("grp-vault")
-                                        .with_variant(if selected {
-                                            gpui_kit::component::button::ButtonVariant::Primary
-                                        } else {
-                                            gpui_kit::component::button::ButtonVariant::Secondary
-                                        })
-                                        .xsmall()
-                                        .label(format!("Vault ({})", self.hosts.len()))
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.selected_group_id = Some("__vault__".into());
-                                            cx.notify();
+                                    div()
+                                        .min_h(px(34.))
+                                        .p_0p5()
+                                        .rounded_lg()
+                                        .bg(theme::c(CHROME))
+                                        .border_1()
+                                        .border_color(theme::c(LINE))
+                                        .flex()
+                                        .flex_row()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap_0p5()
+                                        .children(self.groups.iter().map(|g| {
+                                            let gid = g.id.clone();
+                                            let selected =
+                                                self.selected_group_id.as_deref() == Some(&g.id);
+                                            let grp_count = self
+                                                .hosts
+                                                .iter()
+                                                .filter(|h| h.group_id.as_deref() == Some(&g.id))
+                                                .count();
+                                            let dot_hex = u32::from_str_radix(
+                                                g.color.trim_start_matches('#'),
+                                                16,
+                                            )
+                                            .unwrap_or(ACCENT);
+                                            segment(
+                                                SharedString::from(format!("grp-{}", g.id)),
+                                                g.name.clone(),
+                                                Some(grp_count),
+                                                Some(dot_hex),
+                                                selected,
+                                            )
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.selected_group_id = Some(gid.clone());
+                                                cx.notify();
+                                            }))
                                         })),
                                 )
                             })
-                            .when(!self.ssh_config_hosts.is_empty(), |d| {
-                                let selected = self.selected_group_id.as_deref() == Some("__sshcfg__");
-                                d.child(
-                                    Button::new("grp-sshcfg")
-                                        .with_variant(if selected {
-                                            gpui_kit::component::button::ButtonVariant::Primary
-                                        } else {
-                                            gpui_kit::component::button::ButtonVariant::Secondary
-                                        })
-                                        .xsmall()
-                                        .label(format!("~/.ssh/config ({})", self.ssh_config_hosts.len()))
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.selected_group_id = Some("__sshcfg__".into());
-                                            cx.notify();
-                                        })),
-                                )
-                            })
-                            .children(self.groups.iter().map(|g| {
-                                let gid = g.id.clone();
-                                let selected = self.selected_group_id.as_deref() == Some(&g.id);
-                                Button::new(SharedString::from(format!("grp-{}", g.id)))
-                                    .with_variant(if selected {
-                                        gpui_kit::component::button::ButtonVariant::Primary
-                                    } else {
-                                        gpui_kit::component::button::ButtonVariant::Secondary
-                                    })
-                                    .xsmall()
-                                    .label(g.name.clone())
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.selected_group_id = Some(gid.clone());
-                                        cx.notify();
-                                    }))
-                            })),
-                    ),
+                    }),
             )
             // Main Hosts List (Saved Vault Cards + ~/.ssh/config Structured List)
             .child(
