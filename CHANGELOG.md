@@ -5,6 +5,10 @@ All notable changes to **Termivex** will be documented in this file.
 ## [Unreleased]
 
 ### Added
+- **SSH Agent, Agent Forwarding & FIDO2 Hardware Keys**:
+  - Cross-platform local SSH Agent authentication (`SSH_AUTH_SOCK` + 1Password & Bitwarden socket auto-discovery on Linux/macOS; OpenSSH Agent named pipe & PuTTY Pageant on Windows) via new **SSH Agent** Auth Method in HostForm and automatic agent support for `~/.ssh/config` hosts.
+  - Per-host **SSH Agent Forwarding** (`forward_agent`, strictly **off by default** with an explicit security warning in HostForm; unsolicited server forwarding channels are explicitly rejected when disabled).
+  - Live **System SSH Agent** identity panel in Keychain highlighting **FIDO2 hardware security keys** (`sk-ssh-ed25519@openssh.com`, `sk-ecdsa-sha2-nistp256@openssh.com`) loaded in the agent, plus clear guidance when attempting to load raw `sk-*` key files without an agent.
 - **Docker & Podman Side Panel**:
   - Auto-detects `docker` or `podman` over an existing SSH connection, parses Docker NDJSON (`docker ps -a --format '{{json .}}'`) and Podman JSON output, and surfaces clear actionable errors when the user lacks `/var/run/docker.sock` permission or the daemon is stopped.
   - Live streaming container logs (`logs -f --tail 200`) over an independent cancellable SSH exec channel, start/stop/restart with inline confirmation and strict container ID validation, and one-click **Exec** opening an interactive container shell (`bash` → `sh` fallback) as a new terminal tab reusing the live SSH connection.
