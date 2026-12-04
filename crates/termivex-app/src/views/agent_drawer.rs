@@ -873,7 +873,8 @@ impl TermivexApp {
             .iter()
             .filter(|h| !h.agent_access.eq_ignore_ascii_case("none"))
             .count();
-        let label = format!("Termivex Vault · {allowed_count} host(s) allowed");
+        let hosts_word = if allowed_count == 1 { "host" } else { "hosts" };
+        let label = format!("Vault · {allowed_count} {hosts_word}");
         let system = format!(
             "You are running inside Termivex's AI Agent workspace.\n\
              {allowed_count} Vault host(s) currently have agent access enabled.\n\
@@ -2093,42 +2094,77 @@ impl TermivexApp {
                     ),
             );
 
-        // Context footer strip underneath composer (exactly like Orca's bottom workspace line)
+        // Clean Orca-style workspace context strip underneath composer (no noisy "tvx broker")
+        let allowed_count = self
+            .hosts
+            .iter()
+            .filter(|h| !h.agent_access.eq_ignore_ascii_case("none"))
+            .count();
+        let hosts_label = if allowed_count == 1 {
+            "1 host".to_string()
+        } else {
+            format!("{allowed_count} hosts")
+        };
+        let active_target_label: Option<String> = self
+            .active_tab_id
+            .as_ref()
+            .and_then(|tid| self.tabs.iter().find(|t| &t.id == tid))
+            .and_then(|tab| tab.focused_pane())
+            .map(|pane| pane.title.clone());
+
         let footer_strip = div()
             .w_full()
             .max_w(px(content_max_w))
             .mx_auto()
-            .pt_1p5()
+            .px_2()
+            .pt_2()
             .flex()
             .flex_row()
             .items_center()
-            .justify_between()
-            .gap_2()
+            .gap_3()
             .child(
                 div()
-                    .flex_1()
-                    .min_w_0()
+                    .id("composer-footer-vault")
                     .flex()
                     .flex_row()
                     .items_center()
                     .gap_1p5()
-                    .child(theme::icon(IconName::Server, 11.0, MUTED))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme::c(MUTED))
-                            .truncate()
-                            .child(context_label.to_string()),
-                    ),
+                    .text_xs()
+                    .text_color(theme::c(MUTED))
+                    .cursor_pointer()
+                    .hover(|h| h.text_color(theme::c(SOFT)))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.agent_drawer.full_screen = false;
+                        this.active_tab_id = None;
+                        this.active_section = crate::app_models::NavSection::Agents;
+                        this.agents_sub_tab = crate::app_models::AgentsSubTab::Permissions;
+                        cx.notify();
+                    }))
+                    .child(theme::icon(IconName::Server, 12.0, MUTED))
+                    .child(active_target_label.unwrap_or_else(|| "Vault".to_string())),
             )
             .child(
                 div()
-                    .flex_shrink_0()
-                    .font_family(theme::mono_font())
+                    .id("composer-footer-hosts")
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1p5()
                     .text_xs()
-                    .text_color(theme::c(OK_SOFT))
-                    .child("tvx broker"),
+                    .text_color(theme::c(MUTED))
+                    .cursor_pointer()
+                    .hover(|h| h.text_color(theme::c(SOFT)))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.agent_drawer.full_screen = false;
+                        this.active_tab_id = None;
+                        this.active_section = crate::app_models::NavSection::Agents;
+                        this.agents_sub_tab = crate::app_models::AgentsSubTab::Permissions;
+                        cx.notify();
+                    }))
+                    .child(theme::icon(IconName::Folder, 12.0, MUTED))
+                    .child(hosts_label),
             );
+        let _ = context_label;
 
         div()
             .relative()
