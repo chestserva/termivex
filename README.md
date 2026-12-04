@@ -40,6 +40,7 @@ There is no Electron, no WebView2/WebKitGTK, and no Node.js runtime — just a s
 
 ### Native SSH Client (`russh`) & `~/.ssh/config` Integration
 - **One-click connect** directly from full-width Vault Host cards or your automatically discovered **`~/.ssh/config`** hosts (with `Include`, wildcard inheritance, `ProxyJump`, and `ProxyCommand` support).
+- **Auto-Reconnect & tmux / zellij Integration**: Configurable SSH keepalives, cross-platform wake-from-sleep dead-session probing, exponential backoff (`1s → 30s`) with interactive passphrase/2FA prompts, non-blocking `"Reconnecting…"` overlay that preserves existing terminal scrollback, and per-host auto-attach to **`tmux`** (`tmux new-session -A -s <name>`) or **`zellij`** with seamless fallback and one-time notice if uninstalled.
 - **SSH Client Import Wizard**: Migrate existing hosts, folder groups, jump-host chains, and SSH keys from **OpenSSH (`~/.ssh/config`)**, **PuTTY** (Windows `.reg` exports & `~/.putty/sessions/`), **MobaXterm** (`.mxtsessions`), and **WindTerm** (`user.sessions`) with duplicate detection, key import or path-linking, dry-run preview, and a detailed summary report. *(Termius users can export via `termius export-ssh-config` and import with OpenSSH Config.)*
 - Multi-hop **ProxyJump** chains (up to 5 hops) and cross-platform **`ProxyCommand`** support, including **Cloudflare Tunnel (`cloudflared`)** on Linux, macOS, and Windows.
 - Quick-connect omnibar (`ssh user@host[:port]` or `~/.ssh/config` alias), host grouping, tags, password/key auth, and startup commands.

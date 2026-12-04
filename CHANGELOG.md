@@ -5,7 +5,12 @@ All notable changes to **Termivex** will be documented in this file.
 ## [Unreleased]
 
 ### Added
+- **Auto-Reconnect & tmux / zellij Integration**:
+  - Configurable per-host SSH keepalive interval (default `15s`) and cross-platform wake-from-sleep session probing.
+  - Exponential backoff auto-reconnect (`1s → 30s`) with interactive passphrase and keyboard-interactive 2FA prompting (`AuthPrompt` modal), preserving existing terminal scrollback behind a non-blocking `"Reconnecting… (attempt n)"` overlay with **Retry Now** and **Cancel** buttons.
+  - Per-host **Attach to tmux / zellij session** option (`tmux new-session -A -s <name>` / `zellij attach -c <name>`) with sanitized session names, clean fallback to plain shell, and a one-time notice when the multiplexer is missing on the server.
 - **SSH Client Import Wizard**: Import hosts, groups/folders, `ProxyJump` chains, and SSH keys from **OpenSSH Config** (`Include`, wildcards, negation, quoting, `ProxyJump`, `ProxyCommand`, `IdentityFile`), **PuTTY** (UTF-8 / UTF-16 LE `.reg` exports & `~/.putty/sessions/`), **MobaXterm** (`.mxtsessions`), and **WindTerm** (`user.sessions`). Includes duplicate detection by `(host, port, user)`, choice to import keys into Keychain (fingerprint-deduplicated) or link by filesystem path, dry-run mode, and a per-host summary report.
+- **Redesigned Sidebar Footer**: Replaced ambiguous sidebar Export/Import controls with clear **Backup Vault / Restore Vault (`.tvex`)** rows and a compact version/update status pill.
 - **Linked Identity Files & Vault `ProxyCommand`**: Backward-compatible SQLite migration adding nullable `identity_file_path` and `proxy_command` columns to `hosts`, preserving full compatibility with existing vaults and `.tvex`/`.tvault` backups.
 
 ## [0.3.1] - 2026-12-03
