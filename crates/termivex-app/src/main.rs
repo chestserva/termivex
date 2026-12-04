@@ -9,31 +9,39 @@ mod theme;
 mod views;
 
 use app_models::{
-    ActiveModal, AuthPromptModal, ConfirmBroadcastModal, ConfirmRecordingModal, HostFormModal,
-    NavSection, PaneServerStatus, ReconnectSignal, SftpUiState, SplitHostPickerModal, TabKind,
-    TabStatus, TerminalPane, UnsavedCloseModal, UpdaterUiState, VaultTransferMode, WorkspaceTab,
+    ActiveModal, AgentChatMessage, AgentChatThread, AgentDrawerState, AgentsSubTab,
+    AuthPromptModal, ConfirmBroadcastModal, ConfirmRecordingModal, HostFormModal, NavSection,
+    PaneServerStatus, ReconnectSignal, SftpUiState, SplitHostPickerModal, TabKind, TabStatus,
+    TerminalPane, UnsavedCloseModal, UpdaterUiState, VaultTransferMode, WorkspaceTab,
 };
 use assets::TermivexAssets;
 use docker_panel::{DockerExecRequest, DockerPanelView};
 use files_panel::FilesPanelView;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::InputState;
+use gpui_kit::component::input::{InputState, TextareaState};
 use gpui_kit::component::resizable::{h_resizable, resizable_panel, v_resizable};
 use gpui_kit::component::{Icon, Sizable as _, TitleBar};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use terminal_view::TerminalView;
+use termivex_core::agent::chat::{AgentEffortLevel, AgentPermissionMode};
+use termivex_core::agent::{
+    AcpRegistryAgent, AgentAccessLevel, AgentApprovalDecision, AgentApprovalPrompt,
+    AgentSessionInfo, ENV_AGENT_TOKEN, ENV_BROKER_ADDR, HubDetectionReport,
+    start_broker_rpc_server,
+};
 use termivex_core::cli_ipc::{
     CLI_USAGE, CliCommand, IpcAction, SshUriTarget, parse_cli_args, register_ssh_url_handler,
     start_ipc_server, try_send_ipc_to_running_instance,
 };
 use termivex_core::db::{
-    HostGroup, HostSummary, KnownHostRecord, PortForwardRule, ProjectRecord, SnippetRecord,
-    SshKeyRecord,
+    AgentAuditRecord, CustomAgentRecord, HostGroup, HostSummary, KnownHostRecord, PortForwardRule,
+    ProjectRecord, SnippetRecord, SshKeyRecord,
 };
 use termivex_core::events::{AuthInputPrompt, CoreEvent};
 use termivex_core::forward_manager::PortForwardStatus;
@@ -59,6 +67,10 @@ use termivex_updater::{
 };
 use theme::HdButtonExt as _;
 use uuid::Uuid;
+use views::agent_drawer::{
+    DEFAULT_AGENT_DRAWER_WIDTH, MAX_AGENT_DRAWER_WIDTH, MIN_AGENT_DRAWER_WIDTH,
+    SETTING_AGENT_DRAWER_WIDTH, SETTING_DEFAULT_AGENT_HARNESS, SETTING_DEFAULT_AGENT_PERMISSION,
+};
 
 pub struct TermivexApp {
     pub core: Arc<CoreState>,
@@ -89,7 +101,24 @@ pub struct TermivexApp {
     pub sftp_ui: SftpUiState,
     pub modal: Option<ActiveModal>,
     pub pending_auth_prompt: Option<AuthInputPrompt>,
+    pub pending_agent_approvals: VecDeque<AgentApprovalPrompt>,
     pub pending_ipc_actions: Vec<IpcAction>,
+    pub broker_endpoint: Option<PathBuf>,
+    pub agent_sessions: Vec<AgentSessionInfo>,
+    pub agent_audit_entries: Vec<AgentAuditRecord>,
+    pub custom_agents: Vec<CustomAgentRecord>,
+    pub agents_sub_tab: AgentsSubTab,
+    pub agent_hub_report: HubDetectionReport,
+    pub agent_hub_scanning: bool,
+    pub acp_registry_agents: Vec<AcpRegistryAgent>,
+    pub acp_registry_loading: bool,
+    pub acp_registry_error: Option<String>,
+    pub acp_registry_search: Entity<InputState>,
+    pub install_watch_tabs: HashSet<String>,
+    pub agent_bulk_tag_input: Entity<InputState>,
+    pub agent_bulk_level: AgentAccessLevel,
+    pub tab_agent_sessions: HashMap<String, String>,
+    pub agent_drawer: AgentDrawerState,
     pub updater_state: UpdaterUiState,
     pub agent_status: AgentStatus,
     pub sync_session_passphrase: Option<String>,
@@ -97,6 +126,7 @@ pub struct TermivexApp {
     pub banner_error: Option<String>,
     pub banner_info: Option<String>,
     _keystroke_sub: Subscription,
+    _window_active_sub: Subscription,
 }
 
 impl TermivexApp {
@@ -116,6 +146,67 @@ impl TermivexApp {
         let sftp_host_search = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Search saved & ~/.ssh/config hosts...")
         });
+        let agent_bulk_tag_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("e.g. staging, web"));
+        let agent_drawer_composer = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .placeholder("Ask anything, @ to mention files, / for commands")
+        });
+        let agent_model_search =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Search models..."));
+        let acp_registry_search =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Search ACP Registry agents..."));
+        let saved_default_harness = core
+            .db
+            .get_app_setting(SETTING_DEFAULT_AGENT_HARNESS)
+            .ok()
+            .flatten()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "claude-code".to_string());
+        let saved_default_permission = core
+            .db
+            .get_app_setting(SETTING_DEFAULT_AGENT_PERMISSION)
+            .ok()
+            .flatten()
+            .map(|s| AgentPermissionMode::from_str_lossy(&s))
+            .unwrap_or(AgentPermissionMode::Ask);
+        let saved_threads: Vec<AgentChatThread> = core
+            .db
+            .list_agent_chat_threads()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|r| {
+                let mut messages: Vec<AgentChatMessage> =
+                    serde_json::from_str(&r.messages_json).unwrap_or_default();
+                for m in &mut messages {
+                    m.streaming = false;
+                    for tc in &mut m.tools {
+                        tc.running = false;
+                    }
+                }
+                AgentChatThread {
+                    id: r.id,
+                    harness_id: r.harness_id,
+                    title: r.title,
+                    resume_session_id: r.resume_session_id,
+                    model: r.model,
+                    input_tokens: r.input_tokens,
+                    output_tokens: r.output_tokens,
+                    context_window: r.context_window,
+                    messages,
+                    streaming: false,
+                }
+            })
+            .collect();
+        let initial_thread_id = saved_threads.last().map(|t| t.id.clone());
+        let saved_drawer_width: f32 = core
+            .db
+            .get_app_setting(SETTING_AGENT_DRAWER_WIDTH)
+            .ok()
+            .flatten()
+            .and_then(|s| s.parse::<f32>().ok())
+            .map(|w| w.clamp(MIN_AGENT_DRAWER_WIDTH, MAX_AGENT_DRAWER_WIDTH))
+            .unwrap_or(DEFAULT_AGENT_DRAWER_WIDTH);
         let local_listing =
             sftp_manager::list_local_dir(None).unwrap_or(sftp_manager::DirListResponse {
                 current_path: sftp_manager::get_default_local_dir(),
@@ -135,6 +226,22 @@ impl TermivexApp {
 
             if ks.key.eq_ignore_ascii_case("escape") {
                 let handled = app.update(cx, |this, cx| {
+                    if this.dismiss_slash_picker_if_open(cx) {
+                        return true;
+                    }
+                    if this.dismiss_mention_picker_if_open(cx) {
+                        return true;
+                    }
+                    if this.agent_drawer.mcp_panel_open {
+                        this.agent_drawer.mcp_panel_open = false;
+                        cx.notify();
+                        return true;
+                    }
+                    if this.agent_drawer.open_popover.is_some() {
+                        this.agent_drawer.open_popover = None;
+                        cx.notify();
+                        return true;
+                    }
                     if this.modal.is_some() {
                         this.close_modal(cx);
                         return true;
@@ -151,6 +258,120 @@ impl TermivexApp {
                     cx.stop_propagation();
                 }
                 return;
+            }
+
+            // Global AI Agent Kill Switch (Ctrl+Shift+K / Cmd+Shift+K) — works from anywhere, even over modals!
+            if (ctrl && shift && ks.key.eq_ignore_ascii_case("k"))
+                || (cmd && shift && ks.key.eq_ignore_ascii_case("k"))
+            {
+                app.update(cx, |this, cx| {
+                    this.trigger_agent_kill_switch(cx);
+                });
+                cx.stop_propagation();
+                return;
+            }
+
+            // Toggle Right Agent Sidebar (Ctrl+Shift+A / Cmd+Shift+A)
+            if (ctrl && shift && ks.key.eq_ignore_ascii_case("a"))
+                || (cmd && shift && ks.key.eq_ignore_ascii_case("a"))
+            {
+                app.update(cx, |this, cx| {
+                    this.toggle_agent_drawer(cx);
+                });
+                cx.stop_propagation();
+                return;
+            }
+
+            // Agent Chat Composer: Slash Command Picker navigation (Up/Down/Tab/Enter) & Enter to send
+            {
+                let drawer_composer_focused = {
+                    let st = app.read(cx);
+                    (st.agent_drawer.open || st.agent_drawer.full_screen)
+                        && st.modal.is_none()
+                        && st.agent_drawer.open_popover.is_none()
+                        && st.agent_drawer.composer.focus_handle(cx).is_focused(window)
+                };
+                if drawer_composer_focused && !ctrl && !cmd && !ks.modifiers.alt {
+                    let slash_open = app.read(cx).is_slash_picker_open(cx);
+                    let mention_open = !slash_open && app.read(cx).is_mention_picker_open(cx);
+                    if (slash_open || mention_open) && !shift && ks.key.eq_ignore_ascii_case("up") {
+                        app.update(cx, |this, cx| {
+                            if slash_open {
+                                this.move_slash_picker_selection(-1, cx);
+                            } else {
+                                this.move_mention_picker_selection(-1, cx);
+                            }
+                        });
+                        cx.stop_propagation();
+                        return;
+                    } else if (slash_open || mention_open)
+                        && !shift
+                        && ks.key.eq_ignore_ascii_case("down")
+                    {
+                        app.update(cx, |this, cx| {
+                            if slash_open {
+                                this.move_slash_picker_selection(1, cx);
+                            } else {
+                                this.move_mention_picker_selection(1, cx);
+                            }
+                        });
+                        cx.stop_propagation();
+                        return;
+                    } else if (slash_open || mention_open)
+                        && !shift
+                        && ks.key.eq_ignore_ascii_case("tab")
+                    {
+                        app.update(cx, |this, cx| {
+                            if slash_open {
+                                this.complete_slash_picker_selection(window, cx);
+                            } else {
+                                this.accept_mention_picker_selection(window, cx);
+                            }
+                        });
+                        cx.stop_propagation();
+                        return;
+                    } else if ks.key.eq_ignore_ascii_case("enter") && !shift {
+                        app.update(cx, |this, cx| {
+                            if this.is_slash_picker_open(cx) {
+                                this.accept_slash_picker_selection(window, cx);
+                            } else if this.is_mention_picker_open(cx) {
+                                this.accept_mention_picker_selection(window, cx);
+                            } else {
+                                this.submit_agent_drawer_composer(window, cx);
+                            }
+                        });
+                        cx.stop_propagation();
+                        return;
+                    }
+                }
+            }
+
+            // Agent Chat Composer: Ctrl+V / Cmd+V pastes clipboard screenshots or files as attachments!
+            if ((ctrl && !shift) || (cmd && !shift)) && ks.key.eq_ignore_ascii_case("v") {
+                let drawer_composer_focused = {
+                    let st = app.read(cx);
+                    (st.agent_drawer.open || st.agent_drawer.full_screen)
+                        && st.modal.is_none()
+                        && st.agent_drawer.composer.focus_handle(cx).is_focused(window)
+                };
+                if drawer_composer_focused
+                    && let Ok(payload) =
+                        termivex_core::clipboard_manager::read_clipboard_with_timeout(
+                            Duration::from_millis(350),
+                        )
+                    && matches!(payload.kind.as_str(), "image" | "files")
+                    && let Some(path_str) = payload.saved_path
+                {
+                    let path = PathBuf::from(path_str);
+                    app.update(cx, |this, cx| {
+                        if !this.agent_drawer.attachments.iter().any(|p| p == &path) {
+                            this.agent_drawer.attachments.push(path);
+                        }
+                        cx.notify();
+                    });
+                    cx.stop_propagation();
+                    return;
+                }
             }
 
             // Command Palette toggle (Ctrl+K / Cmd+K) — works from anywhere unless another modal is open
@@ -280,6 +501,15 @@ impl TermivexApp {
             }
         });
 
+        let window_active_sub = cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active()
+                && (this.agent_drawer.open || this.agent_drawer.full_screen)
+            {
+                let hid = this.resolve_active_drawer_harness_id();
+                this.ensure_harness_commands_loaded(&hid, cx);
+            }
+        });
+
         let mut app = Self {
             core,
             rt,
@@ -316,7 +546,66 @@ impl TermivexApp {
             },
             modal: None,
             pending_auth_prompt: None,
+            pending_agent_approvals: VecDeque::new(),
             pending_ipc_actions: startup_action.into_iter().collect(),
+            broker_endpoint: None,
+            agent_sessions: Vec::new(),
+            agent_audit_entries: Vec::new(),
+            custom_agents: Vec::new(),
+            agents_sub_tab: AgentsSubTab::Hub,
+            agent_hub_report: HubDetectionReport::default(),
+            agent_hub_scanning: false,
+            acp_registry_agents: Vec::new(),
+            acp_registry_loading: false,
+            acp_registry_error: None,
+            acp_registry_search,
+            install_watch_tabs: HashSet::new(),
+            agent_bulk_tag_input,
+            agent_bulk_level: AgentAccessLevel::ReadOnly,
+            tab_agent_sessions: HashMap::new(),
+            agent_drawer: AgentDrawerState {
+                open: false,
+                full_screen: false,
+                drawer_width: saved_drawer_width,
+                resizing_drawer: false,
+                default_harness_id: saved_default_harness.clone(),
+                active_harness_id: saved_default_harness,
+                permission_mode: saved_default_permission,
+                effort: AgentEffortLevel::High,
+                selected_models: HashMap::new(),
+                model_catalogs: HashMap::new(),
+                model_loading: HashSet::new(),
+                model_search: agent_model_search,
+                command_catalogs: HashMap::new(),
+                command_loading: HashSet::new(),
+                command_cache: termivex_core::agent::commands::probe::CatalogCache::new(),
+                slash_picker_dismissed_for: None,
+                slash_picker_selected: 0,
+                slash_picker_scroll: ScrollHandle::new(),
+                mention_picker_dismissed_for: None,
+                mention_picker_selected: 0,
+                mention_picker_scroll: ScrollHandle::new(),
+                mention_files_cache_cwd: None,
+                mention_files_cache: Vec::new(),
+                mcp_panel_open: false,
+                mcp_servers: Vec::new(),
+                mcp_loading: false,
+                mcp_scroll: ScrollHandle::new(),
+                attachments: Vec::new(),
+                open_popover: None,
+                threads: saved_threads,
+                active_thread_id: initial_thread_id,
+                chat_scroll_handle: ScrollHandle::new(),
+                copied_message_id: None,
+                copied_code_key: None,
+                expanded_activity_msgs: HashSet::new(),
+                composer: agent_drawer_composer,
+                broker_session_id: None,
+                broker_token: None,
+                active_cancel_tx: None,
+                pending_permissions: Vec::new(),
+                active_permission_tx: None,
+            },
             updater_state: UpdaterUiState::Idle,
             agent_status: AgentStatus::default(),
             sync_session_passphrase: None,
@@ -324,6 +613,7 @@ impl TermivexApp {
             banner_error: None,
             banner_info: None,
             _keystroke_sub: keystroke_sub,
+            _window_active_sub: window_active_sub,
         };
 
         cleanup_stale_update_files();
@@ -331,6 +621,9 @@ impl TermivexApp {
         app.refresh_recordings(cx);
         app.refresh_sync_status();
         app.refresh_agent_status(cx);
+        app.broker_endpoint = start_broker_rpc_server(&app.rt, app.core.broker.clone(), None).ok();
+        app.refresh_agent_broker_state(cx);
+        app.refresh_agent_hub(cx);
         app.start_event_loop(cx);
         app.start_ipc_listener(cx);
         app.start_wake_monitor();
@@ -527,6 +820,7 @@ impl TermivexApp {
             status_bar_enabled: true,
             status_poll_secs: cx.new(|cx| InputState::new(window, cx).default_value("3")),
             forward_agent: false,
+            agent_access: "none".into(),
         })));
         self.banner_info = Some(format!(
             "Opened ssh://{}:{} — choose authentication and save to connect.",
@@ -820,6 +1114,291 @@ impl TermivexApp {
         }
     }
 
+    pub fn resolve_agent_approval(
+        &mut self,
+        request_id: &str,
+        decision: AgentApprovalDecision,
+        cx: &mut Context<Self>,
+    ) {
+        self.core.agent_approvals.resolve(request_id, decision);
+        if matches!(
+            self.modal,
+            Some(ActiveModal::AgentApproval(ref p)) if p.request_id == request_id
+        ) {
+            self.modal = self
+                .pending_agent_approvals
+                .pop_front()
+                .map(ActiveModal::AgentApproval);
+        }
+        self.refresh_agent_broker_state(cx);
+    }
+
+    /// Opens a local terminal tab and types `command` WITHOUT pressing Enter so the user can
+    /// review it first. Auto-rechecks Agent Hub when the tab closes.
+    pub fn open_guided_install_terminal(
+        &mut self,
+        title: String,
+        command: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_local_shell_tab(None, None, Some(title), window, cx);
+        if let Some(tab) = self.tabs.last() {
+            let tid = tab.id.clone();
+            self.install_watch_tabs.insert(tid);
+            if let Some(pane) = tab.focused_pane() {
+                pane.terminal.update(cx, |t, cx| {
+                    t.feed_status_line(
+                        "\x1b[38;5;214m⚠ Review the command below, then press Enter to run. Termivex never runs installs silently.\x1b[0m\r\n\r\n",
+                        cx,
+                    );
+                });
+                // Type the exact command WITHOUT '\n' (user must review and press Enter!)
+                let term = pane.terminal.clone();
+                let cmd_bytes = command.into_bytes();
+                cx.spawn(async move |_this, cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(350))
+                        .await;
+                    term.update(cx, |t, _| {
+                        t.send_bytes(cmd_bytes);
+                    });
+                })
+                .detach();
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn open_agent_harness_shell_tab(
+        &mut self,
+        harness_name: String,
+        binary: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (agent_sid, token) = self.core.broker.create_session(harness_name.clone());
+        let mut extra_env = HashMap::new();
+        extra_env.insert(ENV_AGENT_TOKEN.to_string(), token);
+        if let Some(ep) = &self.broker_endpoint {
+            extra_env.insert(
+                ENV_BROKER_ADDR.to_string(),
+                ep.to_string_lossy().to_string(),
+            );
+        }
+        if let Ok(exe) = std::env::current_exe()
+            && let Some(dir) = exe.parent()
+        {
+            let sep = if cfg!(windows) { ";" } else { ":" };
+            let existing = std::env::var("PATH").unwrap_or_default();
+            let new_path = if existing.is_empty() {
+                dir.to_string_lossy().to_string()
+            } else {
+                format!("{}{sep}{existing}", dir.display())
+            };
+            extra_env.insert("PATH".to_string(), new_path);
+        }
+
+        let tab_id = Uuid::new_v4().to_string();
+        let pane_id = Uuid::new_v4().to_string();
+        let terminal =
+            cx.new(|cx| TerminalView::new(self.core.clone(), self.rt.clone(), window, cx));
+        let files_panel = cx.new(|cx| {
+            FilesPanelView::new(
+                self.core.clone(),
+                self.rt.clone(),
+                String::new(),
+                None,
+                window,
+                cx,
+            )
+        });
+
+        match self.core.pty.spawn_local_shell_with_env(
+            self.core.events.clone(),
+            None,
+            None,
+            100,
+            30,
+            extra_env,
+        ) {
+            Ok(session_id) => {
+                terminal.update(cx, |t, cx| {
+                    t.set_session_id(session_id.clone(), cx);
+                    t.feed_status_line(
+                        &format!(
+                            "\x1b[38;5;209m● Agent Tab: {harness_name} (TERMIVEX_AGENT_TOKEN injected · tvx ready)\x1b[0m\r\n\
+                             \x1b[38;5;245m  Press Enter to launch `{binary}` or run `tvx hosts`. Closing this tab or Ctrl+Shift+K revokes the token.\x1b[0m\r\n\r\n"
+                        ),
+                        cx,
+                    );
+                    t.focus(window, cx);
+                });
+                files_panel.update(cx, |fp, _| fp.set_session(session_id.clone(), None));
+                let title = harness_name;
+                let subtitle = format!("Broker token · {agent_sid}");
+                let pane = TerminalPane {
+                    id: pane_id.clone(),
+                    session_id: Some(session_id),
+                    title: title.clone(),
+                    subtitle: subtitle.clone(),
+                    kind: TabKind::Local {
+                        shell: "agent-shell".into(),
+                    },
+                    status: TabStatus::Connected,
+                    cwd: None,
+                    is_production: false,
+                    mux_notice_shown: false,
+                    server_status: PaneServerStatus::disabled(),
+                    reconnect_tx: None,
+                    recorder: None,
+                    terminal: terminal.clone(),
+                };
+                let (docker_panel, docker_sub) =
+                    self.make_docker_panel(String::new(), title.clone(), window, cx);
+                self.tabs.push(WorkspaceTab {
+                    id: tab_id.clone(),
+                    title,
+                    subtitle,
+                    layout: PaneNode::leaf(pane_id.clone()),
+                    panes: vec![pane],
+                    focused_pane_id: pane_id,
+                    broadcast: BroadcastState::default(),
+                    files_open: false,
+                    files_panel,
+                    docker_open: false,
+                    docker_panel,
+                    _docker_sub: docker_sub,
+                });
+                self.tab_agent_sessions.insert(tab_id.clone(), agent_sid);
+                self.active_tab_id = Some(tab_id);
+                // Pre-fill binary command without forcing Enter
+                let bin_bytes = binary.into_bytes();
+                cx.spawn(async move |_this, cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(350))
+                        .await;
+                    terminal.update(cx, |t, _| {
+                        t.send_bytes(bin_bytes);
+                    });
+                })
+                .detach();
+                self.refresh_agent_broker_state(cx);
+            }
+            Err(e) => {
+                self.core.broker.revoke_session(&agent_sid);
+                self.banner_error = Some(e.to_string());
+                cx.notify();
+            }
+        }
+    }
+
+    pub fn open_agent_test_shell_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (agent_sid, token) = self.core.broker.create_session("Test Agent Shell (tvx)");
+        let mut extra_env = HashMap::new();
+        extra_env.insert(ENV_AGENT_TOKEN.to_string(), token);
+        if let Some(ep) = &self.broker_endpoint {
+            extra_env.insert(
+                ENV_BROKER_ADDR.to_string(),
+                ep.to_string_lossy().to_string(),
+            );
+        }
+        // Prepend the directory containing `termivex` / `tvx` to PATH so `tvx` works immediately
+        if let Ok(exe) = std::env::current_exe()
+            && let Some(dir) = exe.parent()
+        {
+            let sep = if cfg!(windows) { ";" } else { ":" };
+            let existing = std::env::var("PATH").unwrap_or_default();
+            let new_path = if existing.is_empty() {
+                dir.to_string_lossy().to_string()
+            } else {
+                format!("{}{sep}{existing}", dir.display())
+            };
+            extra_env.insert("PATH".to_string(), new_path);
+        }
+
+        let tab_id = Uuid::new_v4().to_string();
+        let pane_id = Uuid::new_v4().to_string();
+        let terminal =
+            cx.new(|cx| TerminalView::new(self.core.clone(), self.rt.clone(), window, cx));
+        let files_panel = cx.new(|cx| {
+            FilesPanelView::new(
+                self.core.clone(),
+                self.rt.clone(),
+                String::new(),
+                None,
+                window,
+                cx,
+            )
+        });
+
+        match self.core.pty.spawn_local_shell_with_env(
+            self.core.events.clone(),
+            None,
+            None,
+            100,
+            30,
+            extra_env,
+        ) {
+            Ok(session_id) => {
+                terminal.update(cx, |t, cx| {
+                    t.set_session_id(session_id.clone(), cx);
+                    t.feed_status_line(
+                        "\x1b[38;5;209m● Termivex Agent Broker Shell active (TERMIVEX_AGENT_TOKEN injected · tvx in PATH)\x1b[0m\r\n\
+                         \x1b[38;5;245m  Try: `tvx hosts`, `tvx check <host>`, `tvx status <host>`, `tvx run <host> -- uptime`, `tvx audit`\x1b[0m\r\n\
+                         \x1b[38;5;245m  Closing this tab or pressing Ctrl+Shift+K immediately revokes this session's token.\x1b[0m\r\n\r\n",
+                        cx,
+                    );
+                    t.focus(window, cx);
+                });
+                files_panel.update(cx, |fp, _| fp.set_session(session_id.clone(), None));
+                let title = "Agent Shell (tvx)".to_string();
+                let subtitle = format!("Broker token · {agent_sid}");
+                let pane = TerminalPane {
+                    id: pane_id.clone(),
+                    session_id: Some(session_id),
+                    title: title.clone(),
+                    subtitle: subtitle.clone(),
+                    kind: TabKind::Local {
+                        shell: "agent-shell".into(),
+                    },
+                    status: TabStatus::Connected,
+                    cwd: None,
+                    is_production: false,
+                    mux_notice_shown: false,
+                    server_status: PaneServerStatus::disabled(),
+                    reconnect_tx: None,
+                    recorder: None,
+                    terminal,
+                };
+                let (docker_panel, docker_sub) =
+                    self.make_docker_panel(String::new(), title.clone(), window, cx);
+                self.tabs.push(WorkspaceTab {
+                    id: tab_id.clone(),
+                    title,
+                    subtitle,
+                    layout: PaneNode::leaf(pane_id.clone()),
+                    panes: vec![pane],
+                    focused_pane_id: pane_id,
+                    broadcast: BroadcastState::default(),
+                    files_open: false,
+                    files_panel,
+                    docker_open: false,
+                    docker_panel,
+                    _docker_sub: docker_sub,
+                });
+                self.tab_agent_sessions.insert(tab_id.clone(), agent_sid);
+                self.active_tab_id = Some(tab_id);
+                self.refresh_agent_broker_state(cx);
+            }
+            Err(e) => {
+                self.core.broker.revoke_session(&agent_sid);
+                self.banner_error = Some(e.to_string());
+                cx.notify();
+            }
+        }
+    }
+
     /// Cross-platform system wake-from-sleep monitor (wall-clock jump detection).
     /// Immediately probes active SSH sessions upon wake so dead sockets trigger fast reconnect.
     fn start_wake_monitor(&self) {
@@ -848,6 +1427,14 @@ impl TermivexApp {
             }
             Some(ActiveModal::AuthPrompt(ap)) => {
                 self.core.auth_prompts.resolve(&ap.prompt.request_id, None);
+            }
+            Some(ActiveModal::AgentApproval(prompt)) => {
+                self.core
+                    .agent_approvals
+                    .resolve(&prompt.request_id, AgentApprovalDecision::Deny);
+                if let Some(next) = self.pending_agent_approvals.pop_front() {
+                    self.modal = Some(ActiveModal::AgentApproval(next));
+                }
             }
             _ => {}
         }
@@ -1299,6 +1886,14 @@ impl TermivexApp {
             CoreEvent::AuthInputPrompt(prompt) => {
                 self.pending_auth_prompt = Some(prompt);
                 cx.notify();
+            }
+            CoreEvent::AgentApprovalPrompt(prompt) => {
+                if self.modal.is_none() {
+                    self.modal = Some(ActiveModal::AgentApproval(prompt));
+                } else {
+                    self.pending_agent_approvals.push_back(prompt);
+                }
+                self.refresh_agent_broker_state(cx);
             }
             CoreEvent::SystemWake => {}
         }
@@ -2574,6 +3169,13 @@ impl TermivexApp {
     pub fn force_close_tab(&mut self, tab_id: String, cx: &mut Context<Self>) {
         if let Some(pos) = self.tabs.iter().position(|t| t.id == tab_id) {
             let removed = self.tabs.remove(pos);
+            if self.install_watch_tabs.remove(&tab_id) {
+                self.refresh_agent_hub(cx);
+            }
+            if let Some(agent_sid) = self.tab_agent_sessions.remove(&tab_id) {
+                self.core.broker.revoke_session(&agent_sid);
+                self.refresh_agent_broker_state(cx);
+            }
             let mut saved_any_recording = false;
             for pane in removed.panes {
                 if let Some(rec) = pane.recorder
@@ -2640,7 +3242,8 @@ impl TermivexApp {
     }
 
     fn render_sidebar(&self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let nav_items: [(NavSection, &str, IconName, Option<usize>); 7] = [
+        let active_agent_sessions = self.core.broker.active_session_count();
+        let nav_items: [(NavSection, &str, IconName, Option<usize>); 8] = [
             (
                 NavSection::Hosts,
                 "Hosts",
@@ -2677,6 +3280,12 @@ impl TermivexApp {
                 "Recordings",
                 IconName::Video,
                 Some(self.recordings.len()),
+            ),
+            (
+                NavSection::Agents,
+                "Agents",
+                IconName::Bot,
+                Some(active_agent_sessions),
             ),
         ];
 
@@ -2761,18 +3370,29 @@ impl TermivexApp {
                                 )
                             })
                             .child(
-                                Button::new("toggle-sidebar")
-                                    .ghost()
-                                    .xsmall()
-                                    .icon(Icon::new(if self.sidebar_collapsed {
-                                        IconName::PanelLeftOpen
-                                    } else {
-                                        IconName::PanelLeftClose
-                                    }))
+                                div()
+                                    .id("toggle-sidebar")
+                                    .w(px(26.))
+                                    .h(px(26.))
+                                    .rounded_md()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .hover(|d| d.bg(theme::c(theme::RAISED)))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.sidebar_collapsed = !this.sidebar_collapsed;
                                         cx.notify();
-                                    })),
+                                    }))
+                                    .child(theme::icon(
+                                        if self.sidebar_collapsed {
+                                            IconName::PanelLeftOpen
+                                        } else {
+                                            IconName::PanelLeftClose
+                                        },
+                                        15.0,
+                                        theme::MUTED,
+                                    )),
                             ),
                     )
                     .children(nav_items.into_iter().map(|(sec, label, icon_name, count)| {
@@ -2823,6 +3443,9 @@ impl TermivexApp {
                                 this.active_tab_id = None;
                                 if sec == NavSection::Recordings {
                                     this.refresh_recordings(cx);
+                                } else if sec == NavSection::Agents {
+                                    this.refresh_agent_broker_state(cx);
+                                    this.refresh_agent_hub(cx);
                                 }
                                 cx.notify();
                             }))
@@ -4347,6 +4970,7 @@ impl Render for TermivexApp {
                             })
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.active_tab_id = None;
+                                this.agent_drawer.full_screen = false;
                                 cx.notify();
                             }))
                             .child(
@@ -4410,6 +5034,7 @@ impl Render for TermivexApp {
                             .hover(|d| d.bg(theme::c(theme::SURFACE)))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.active_tab_id = Some(id_sel.clone());
+                                this.agent_drawer.full_screen = false;
                                 if let Some(t) = this.tabs.iter().find(|x| x.id == id_sel)
                                     && let Some(pane) = t.focused_pane()
                                 {
@@ -4465,6 +5090,132 @@ impl Render for TermivexApp {
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.open_local_shell_tab(None, None, None, window, cx);
                             })),
+                    )
+                    // Right-aligned titlebar controls: Emergency Stop (only when an agent is actively running/open) + Agents Mode + Right Sidebar icon
+                    .child(
+                        div()
+                            .ml_auto()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_1p5()
+                            .flex_shrink_0()
+                            .when(
+                                self.agent_drawer.threads.iter().any(|t| t.streaming)
+                                    || !self.tab_agent_sessions.is_empty(),
+                                |d| {
+                                    d.child(
+                                        Button::new("top-agent-kill-switch")
+                                            .danger()
+                                            .hd_compact()
+                                            .icon(Icon::new(IconName::OctagonX))
+                                            .label("Stop Agents")
+                                            .tooltip("Emergency Kill Switch (Ctrl+Shift+K): cancel running agents & revoke broker tokens")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.trigger_agent_kill_switch(cx);
+                                            })),
+                                    )
+                                },
+                            )
+                            .child({
+                                let fs_active = self.agent_drawer.full_screen;
+                                div()
+                                    .id("top-toggle-agents-fullscreen")
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .h(px(28.))
+                                    .px_2p5()
+                                    .rounded_lg()
+                                    .border_1()
+                                    .border_color(if fs_active {
+                                        theme::hsla(theme::ACCENT).opacity(0.6)
+                                    } else {
+                                        theme::hsla(theme::LINE)
+                                    })
+                                    .bg(if fs_active {
+                                        theme::hsla(theme::ACCENT).opacity(0.16)
+                                    } else {
+                                        theme::hsla(theme::SURFACE)
+                                    })
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(if fs_active {
+                                        theme::c(theme::FG)
+                                    } else {
+                                        theme::c(theme::SOFT)
+                                    })
+                                    .hover(|d| {
+                                        d.bg(theme::c(theme::RAISED))
+                                            .text_color(theme::c(theme::FG))
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if this.agent_drawer.full_screen {
+                                            this.agent_drawer.full_screen = false;
+                                            cx.notify();
+                                        } else {
+                                            this.open_agents_fullscreen_mode(cx);
+                                        }
+                                    }))
+                                    .child(theme::icon(
+                                        IconName::Bot,
+                                        13.0,
+                                        if fs_active {
+                                            theme::ACCENT_SOFT
+                                        } else {
+                                            theme::SOFT
+                                        },
+                                    ))
+                                    .child("Agents Mode")
+                            })
+                            .child({
+                                let drawer_open =
+                                    self.agent_drawer.open && !self.agent_drawer.full_screen;
+                                let any_streaming =
+                                    self.agent_drawer.threads.iter().any(|t| t.streaming);
+                                div()
+                                    .id("top-toggle-agent-drawer")
+                                    .relative()
+                                    .w(px(28.))
+                                    .h(px(28.))
+                                    .rounded_md()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .bg(if drawer_open {
+                                        theme::hsla(theme::RAISED)
+                                    } else {
+                                        theme::hsla(theme::CHROME).opacity(0.0)
+                                    })
+                                    .hover(|d| d.bg(theme::c(theme::RAISED)))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.toggle_agent_drawer(cx);
+                                    }))
+                                    .child(theme::icon(
+                                        if drawer_open {
+                                            IconName::PanelRight
+                                        } else {
+                                            IconName::PanelRightOpen
+                                        },
+                                        16.0,
+                                        if drawer_open { theme::FG } else { theme::MUTED },
+                                    ))
+                                    .when(any_streaming, |d| {
+                                        d.child(
+                                            div()
+                                                .absolute()
+                                                .top(px(3.))
+                                                .right(px(3.))
+                                                .w(px(6.))
+                                                .h(px(6.))
+                                                .rounded_full()
+                                                .bg(theme::c(theme::WARN)),
+                                        )
+                                    })
+                            }),
                     ),
             );
 
@@ -4483,6 +5234,7 @@ impl Render for TermivexApp {
                 NavSection::Recordings => {
                     self.render_recordings_view(window, cx).into_any_element()
                 }
+                NavSection::Agents => self.render_agents_view(window, cx).into_any_element(),
             };
             div()
                 .flex_1()
@@ -4511,6 +5263,29 @@ impl Render for TermivexApp {
             .font_family(theme::ui_font())
             .bg(theme::c(theme::CHROME))
             .text_color(theme::c(theme::FG))
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, window, cx| {
+                if this.agent_drawer.resizing_drawer {
+                    let win_w: f32 = window.viewport_size().width.into();
+                    let mouse_x: f32 = ev.position.x.into();
+                    let max_w = (win_w - 260.0).clamp(380.0, MAX_AGENT_DRAWER_WIDTH);
+                    this.agent_drawer.drawer_width =
+                        (win_w - mouse_x).clamp(MIN_AGENT_DRAWER_WIDTH, max_w);
+                    cx.notify();
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if this.agent_drawer.resizing_drawer {
+                        this.agent_drawer.resizing_drawer = false;
+                        let _ = this.core.db.set_app_setting(
+                            SETTING_AGENT_DRAWER_WIDTH,
+                            &format!("{:.0}", this.agent_drawer.drawer_width),
+                        );
+                        cx.notify();
+                    }
+                }),
+            )
             .child(title_bar)
             // Global Error / Info Banner
             .when_some(self.banner_error.clone(), |d, err| {
@@ -4565,12 +5340,44 @@ impl Render for TermivexApp {
                         ),
                 )
             })
-            .child(main_body)
+            .child(if self.agent_drawer.full_screen {
+                self.render_agents_fullscreen_view(window, cx)
+                    .into_any_element()
+            } else {
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .flex()
+                    .flex_row()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .flex()
+                            .flex_col()
+                            .overflow_hidden()
+                            .child(main_body),
+                    )
+                    .when(self.agent_drawer.open, |d| {
+                        d.child(self.render_agent_drawer(window, cx))
+                    })
+                    .into_any_element()
+            })
             .children(self.render_active_modal(window, cx))
     }
 }
 
 fn main() {
+    // Drop another agent host's session identity (e.g. Orca hook ports/tokens inherited when
+    // Termivex is launched from an Orca terminal) so harnesses, probes and PTY shells that
+    // Termivex spawns don't report to that host. Must run before any thread is spawned.
+    for key in termivex_core::agent::host_env::foreign_agent_host_vars() {
+        // SAFETY: first statement of `main`, still single-threaded.
+        unsafe { std::env::remove_var(&key) };
+    }
     let cli_args: Vec<String> = std::env::args().skip(1).collect();
     let startup_action = match parse_cli_args(&cli_args) {
         Ok(CliCommand::Help) => {

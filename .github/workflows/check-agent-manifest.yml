@@ -1,0 +1,127 @@
+name: Check Agent Manifest
+
+on:
+  schedule:
+    # Run every Monday at 06:00 UTC
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  verify-manifest:
+    name: Validate agents/harnesses.toml URLs & npm packages
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Validate manifest schema & generated docs
+        run: |
+          cargo test -p termivex-core -- agent::manifest
+          cargo xtask gen-agent-docs --check
+
+      - name: Check install URLs, docs links, and npm packages
+        id: check
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import json
+          import re
+          import sys
+          import tomllib
+          import urllib.error
+          import urllib.request
+          from pathlib import Path
+
+          data = tomllib.loads(Path("agents/harnesses.toml").read_text(encoding="utf-8"))
+          failures = []
+
+          def check_url(harness_id: str, label: str, url: str) -> None:
+              req = urllib.request.Request(
+                  url,
+                  method="HEAD",
+                  headers={"User-Agent": "termivex-manifest-check/1.0"},
+              )
+              try:
+                  with urllib.request.urlopen(req, timeout=15) as resp:
+                      code = resp.getcode()
+                      if code >= 400:
+                          failures.append(f"- `{harness_id}` ({label}): `{url}` returned HTTP {code}")
+              except urllib.error.HTTPError as e:
+                  # Some endpoints reject HEAD (405) or block bots (403) on HEAD; retry with GET range
+                  if e.code in (403, 405):
+                      try:
+                          req_get = urllib.request.Request(
+                              url,
+                              method="GET",
+                              headers={"User-Agent": "termivex-manifest-check/1.0"},
+                          )
+                          with urllib.request.urlopen(req_get, timeout=15) as resp:
+                              if resp.getcode() >= 400:
+                                  failures.append(
+                                      f"- `{harness_id}` ({label}): `{url}` returned HTTP {resp.getcode()}"
+                                  )
+                      except Exception as e2:
+                          failures.append(f"- `{harness_id}` ({label}): `{url}` failed ({e2})")
+                  else:
+                      failures.append(f"- `{harness_id}` ({label}): `{url}` returned HTTP {e.code}")
+              except Exception as e:
+                  failures.append(f"- `{harness_id}` ({label}): `{url}` failed ({e})")
+
+          npm_pattern = re.compile(r"(?:npm|bun)\s+(?:install|i|add)\s+-g\s+([^\s;|&]+)")
+
+          for h in data.get("harnesses", []):
+              hid = h["id"]
+              for key in ("homepage", "docs"):
+                  if h.get(key):
+                      check_url(hid, key, h[key])
+              for p in h.get("prerequisites", []):
+                  if p.get("install_url"):
+                      check_url(hid, f"prereq:{p['id']}", p["install_url"])
+              checked_pkgs = set()
+              for m in h.get("install_methods", []):
+                  if m.get("script_url"):
+                      check_url(hid, f"script:{m['id']}", m["script_url"])
+                  for match in npm_pattern.finditer(m.get("command", "")):
+                      pkg = match.group(1).strip("'\"")
+                      # Strip @latest or @version suffix while keeping @scope/name
+                      if pkg.startswith("@"):
+                          parts = pkg.split("@")
+                          pkg_name = "@" + parts[1]
+                      else:
+                          pkg_name = pkg.split("@")[0]
+                      if pkg_name not in checked_pkgs:
+                          checked_pkgs.add(pkg_name)
+                          encoded = pkg_name.replace("/", "%2F")
+                          check_url(hid, f"npm:{pkg_name}", f"https://registry.npmjs.org/{encoded}")
+
+          if failures:
+              report = "\n".join(failures)
+              Path("/tmp/manifest_failures.md").write_text(report, encoding="utf-8")
+              print("Manifest check found failures:\n" + report, file=sys.stderr)
+              sys.exit(1)
+          else:
+              print(f"All URLs and npm packages across {len(data.get('harnesses', []))} harnesses succeeded.")
+          PY
+
+      - name: Open or update GitHub issue on failure
+        if: failure() && github.event_name == 'schedule'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          BODY="The weekly check of \`agents/harnesses.toml\` detected broken or unreachable URLs/packages:\n\n$(cat /tmp/manifest_failures.md)\n\nRun: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          gh label create "agent-manifest" --description "Automated checks for agents/harnesses.toml" --color "d97757" || true
+          EXISTING=$(gh issue list --label "agent-manifest" --state open --json number --jq '.[0].number // empty')
+          if [ -n "$EXISTING" ]; then
+            gh issue comment "$EXISTING" --body "$(printf '%b' "$BODY")"
+          else
+            gh issue create \
+              --title "Agent manifest check failed (agents/harnesses.toml)" \
+              --label "agent-manifest" \
+              --body "$(printf '%b' "$BODY")"
+          fi

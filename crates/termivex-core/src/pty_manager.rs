@@ -61,6 +61,18 @@ impl PtyManager {
         cols: u16,
         rows: u16,
     ) -> AppResult<String> {
+        self.spawn_local_shell_with_env(events, shell_type, cwd, cols, rows, HashMap::new())
+    }
+
+    pub fn spawn_local_shell_with_env(
+        &self,
+        events: EventBus,
+        shell_type: Option<String>,
+        cwd: Option<String>,
+        cols: u16,
+        rows: u16,
+        extra_env: HashMap<String, String>,
+    ) -> AppResult<String> {
         let requested_cwd = cwd.map(|c| c.trim().to_string()).filter(|c| !c.is_empty());
         let is_wsl = cfg!(windows) && shell_type.as_deref() == Some("wsl");
         if let Some(dir) = &requested_cwd
@@ -116,6 +128,9 @@ impl PtyManager {
         if !cfg!(windows) {
             cmd.env("TERM", "xterm-256color");
             cmd.env("COLORTERM", "truecolor");
+        }
+        for (k, v) in extra_env {
+            cmd.env(k, v);
         }
         let shell_name = if cfg!(windows) {
             program.trim_end_matches(".exe").to_string()

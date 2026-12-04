@@ -4,11 +4,13 @@ members = [
     "crates/termivex-core",
     "crates/termivex-terminal",
     "crates/termivex-updater",
+    "crates/termivex-cli",
     "crates/termivex-app",
+    "crates/xtask",
 ]
 
 [workspace.package]
-version = "0.3.2"
+version = "0.3.3"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/chestserva/termivex"
@@ -22,6 +24,7 @@ termivex-updater = { path = "crates/termivex-updater" }
 tokio = { version = "1.53.3", features = ["full"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
+toml = "0.8.23"
 thiserror = "2.0.21"
 anyhow = "1.0.104"
 async-trait = "0.1.92"

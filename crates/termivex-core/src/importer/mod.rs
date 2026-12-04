@@ -454,6 +454,7 @@ pub fn execute_import(
             status_bar_enabled: true,
             status_poll_secs: None,
             forward_agent: false,
+            agent_access: "none".into(),
         };
 
         match db.save_host(input) {

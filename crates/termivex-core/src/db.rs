@@ -22,6 +22,77 @@ fn default_true() -> bool {
     true
 }
 
+fn default_agent_access() -> String {
+    "none".to_string()
+}
+
+/// Encrypted local audit record for every AI Agent Broker tool call.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentAuditRecord {
+    pub id: String,
+    pub session_id: String,
+    pub session_label: String,
+    pub tool: String,
+    pub host_id: Option<String>,
+    pub host_label: Option<String>,
+    pub command_or_path: String,
+    pub policy_decision: String,
+    pub approval_outcome: Option<String>,
+    pub risk_flags: Vec<String>,
+    pub output_sha256: Option<String>,
+    pub redacted_count: usize,
+    pub exit_code: Option<i32>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CustomAgentRecord {
+    pub id: String,
+    pub name: String,
+    pub binary_path: String,
+    pub adapter: String, // "cli" | "mcp"
+    pub context_file: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentChatThreadRecord {
+    pub id: String,
+    pub harness_id: String,
+    pub title: String,
+    pub resume_session_id: Option<String>,
+    pub model: Option<String>,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub context_window: u64,
+    pub messages_json: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct CustomAgentInput {
+    pub name: String,
+    pub binary_path: String,
+    pub adapter: String,
+    pub context_file: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct AgentAuditInput {
+    pub session_id: String,
+    pub session_label: String,
+    pub tool: String,
+    pub host_id: Option<String>,
+    pub host_label: Option<String>,
+    pub command_or_path: String,
+    pub policy_decision: String,
+    pub approval_outcome: Option<String>,
+    pub risk_flags: Vec<String>,
+    pub output_sha256: Option<String>,
+    pub redacted_count: usize,
+    pub exit_code: Option<i32>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HostConfig {
     pub id: String,
@@ -54,6 +125,8 @@ pub struct HostConfig {
     pub status_poll_secs: Option<u32>,
     #[serde(default)]
     pub forward_agent: bool,
+    #[serde(default = "default_agent_access")]
+    pub agent_access: String,
     pub created_at: String,
     pub last_connected_at: Option<String>,
 }
@@ -91,6 +164,8 @@ pub struct HostSummary {
     pub status_poll_secs: Option<u32>,
     #[serde(default)]
     pub forward_agent: bool,
+    #[serde(default = "default_agent_access")]
+    pub agent_access: String,
     pub created_at: String,
     pub last_connected_at: Option<String>,
 }
@@ -127,6 +202,8 @@ pub struct HostInput {
     pub status_poll_secs: Option<u32>,
     #[serde(default)]
     pub forward_agent: bool,
+    #[serde(default = "default_agent_access")]
+    pub agent_access: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -348,6 +425,7 @@ impl VaultDb {
                 status_bar_enabled INTEGER NOT NULL DEFAULT 1,
                 status_poll_secs INTEGER,
                 forward_agent INTEGER NOT NULL DEFAULT 0,
+                agent_access TEXT NOT NULL DEFAULT 'none',
                 created_at TEXT NOT NULL,
                 last_connected_at TEXT
             );
@@ -405,6 +483,50 @@ impl VaultDb {
                 base_snapshot_enc TEXT NOT NULL DEFAULT '',
                 updated_at TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS agent_audit_log (
+                id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL,
+                session_label TEXT NOT NULL,
+                tool TEXT NOT NULL,
+                host_id TEXT,
+                host_label TEXT,
+                command_or_path_enc TEXT NOT NULL DEFAULT '',
+                policy_decision TEXT NOT NULL,
+                approval_outcome TEXT,
+                risk_flags_json TEXT NOT NULL DEFAULT '[]',
+                output_sha256 TEXT,
+                redacted_count INTEGER NOT NULL DEFAULT 0,
+                exit_code INTEGER,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS custom_agents (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                binary_path TEXT NOT NULL,
+                adapter TEXT NOT NULL DEFAULT 'cli',
+                context_file TEXT NOT NULL DEFAULT 'AGENTS.md',
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS app_settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS agent_chat_threads (
+                id TEXT PRIMARY KEY,
+                harness_id TEXT NOT NULL,
+                title TEXT NOT NULL,
+                resume_session_id TEXT,
+                model TEXT,
+                input_tokens INTEGER NOT NULL DEFAULT 0,
+                output_tokens INTEGER NOT NULL DEFAULT 0,
+                context_window INTEGER NOT NULL DEFAULT 0,
+                messages_json TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
             ",
         )?;
 
@@ -432,6 +554,12 @@ impl VaultDb {
             "hosts",
             "forward_agent",
             "INTEGER NOT NULL DEFAULT 0",
+        )?;
+        ensure_column(
+            &conn,
+            "hosts",
+            "agent_access",
+            "TEXT NOT NULL DEFAULT 'none'",
         )?;
 
         let snippet_count: i64 =
@@ -661,7 +789,7 @@ impl VaultDb {
                     ssh_key_id, identity_file_path, jump_host_id, proxy_command, group_id,
                     tags_json, startup_command, auto_reconnect, keepalive_interval_secs,
                     multiplexer, multiplexer_session, status_bar_enabled, status_poll_secs,
-                    forward_agent, created_at, last_connected_at
+                    forward_agent, agent_access, created_at, last_connected_at
              FROM hosts ORDER BY label COLLATE NOCASE ASC",
         )?;
         let rows = stmt.query_map([], |row| {
@@ -671,6 +799,9 @@ impl VaultDb {
             let auto_reconnect: i64 = row.get::<_, Option<i64>>(14)?.unwrap_or(1);
             let status_bar_enabled: i64 = row.get::<_, Option<i64>>(18)?.unwrap_or(1);
             let forward_agent: i64 = row.get::<_, Option<i64>>(20)?.unwrap_or(0);
+            let agent_access: String = row
+                .get::<_, Option<String>>(21)?
+                .unwrap_or_else(|| "none".into());
             Ok(HostSummary {
                 id: row.get(0)?,
                 label: row.get(1)?,
@@ -693,8 +824,9 @@ impl VaultDb {
                 status_bar_enabled: status_bar_enabled != 0,
                 status_poll_secs: row.get(19)?,
                 forward_agent: forward_agent != 0,
-                created_at: row.get(21)?,
-                last_connected_at: row.get(22)?,
+                agent_access,
+                created_at: row.get(22)?,
+                last_connected_at: row.get(23)?,
             })
         })?;
         let mut out = Vec::new();
@@ -714,7 +846,7 @@ impl VaultDb {
                     ssh_key_id, identity_file_path, jump_host_id, proxy_command, group_id,
                     tags_json, startup_command, auto_reconnect, keepalive_interval_secs,
                     multiplexer, multiplexer_session, status_bar_enabled, status_poll_secs,
-                    forward_agent, created_at, last_connected_at
+                    forward_agent, agent_access, created_at, last_connected_at
              FROM hosts ORDER BY label COLLATE NOCASE ASC",
         )?;
         let rows = stmt.query_map([], |row| {
@@ -724,6 +856,9 @@ impl VaultDb {
             let auto_reconnect: i64 = row.get::<_, Option<i64>>(14)?.unwrap_or(1);
             let status_bar_enabled: i64 = row.get::<_, Option<i64>>(18)?.unwrap_or(1);
             let forward_agent: i64 = row.get::<_, Option<i64>>(20)?.unwrap_or(0);
+            let agent_access: String = row
+                .get::<_, Option<String>>(21)?
+                .unwrap_or_else(|| "none".into());
             Ok((
                 HostConfig {
                     id: row.get(0)?,
@@ -747,8 +882,9 @@ impl VaultDb {
                     status_bar_enabled: status_bar_enabled != 0,
                     status_poll_secs: row.get(19)?,
                     forward_agent: forward_agent != 0,
-                    created_at: row.get(21)?,
-                    last_connected_at: row.get(22)?,
+                    agent_access,
+                    created_at: row.get(22)?,
+                    last_connected_at: row.get(23)?,
                 },
                 password_enc,
             ))
@@ -779,7 +915,7 @@ impl VaultDb {
                         ssh_key_id, identity_file_path, jump_host_id, proxy_command, group_id,
                         tags_json, startup_command, auto_reconnect, keepalive_interval_secs,
                         multiplexer, multiplexer_session, status_bar_enabled, status_poll_secs,
-                        forward_agent, created_at, last_connected_at
+                        forward_agent, agent_access, created_at, last_connected_at
                  FROM hosts WHERE id = ?1",
                 params![id],
                 |row| {
@@ -789,6 +925,9 @@ impl VaultDb {
                     let auto_reconnect: i64 = row.get::<_, Option<i64>>(14)?.unwrap_or(1);
                     let status_bar_enabled: i64 = row.get::<_, Option<i64>>(18)?.unwrap_or(1);
                     let forward_agent: i64 = row.get::<_, Option<i64>>(20)?.unwrap_or(0);
+                    let agent_access: String = row
+                        .get::<_, Option<String>>(21)?
+                        .unwrap_or_else(|| "none".into());
                     Ok((
                         HostConfig {
                             id: row.get(0)?,
@@ -812,8 +951,9 @@ impl VaultDb {
                             status_bar_enabled: status_bar_enabled != 0,
                             status_poll_secs: row.get(19)?,
                             forward_agent: forward_agent != 0,
-                            created_at: row.get(21)?,
-                            last_connected_at: row.get(22)?,
+                            agent_access,
+                            created_at: row.get(22)?,
+                            last_connected_at: row.get(23)?,
                         },
                         password_enc,
                     ))
@@ -863,6 +1003,9 @@ impl VaultDb {
         let status_bar_int: i64 = if input.status_bar_enabled { 1 } else { 0 };
         let status_poll_secs = input.status_poll_secs.map(|v| v.clamp(2, 60));
         let forward_agent_int: i64 = if input.forward_agent { 1 } else { 0 };
+        let agent_access_level = crate::agent::AgentAccessLevel::parse(&input.agent_access)
+            .effective_for_tags(&input.tags);
+        let agent_access_str = agent_access_level.as_str();
 
         let conn = self
             .conn
@@ -874,8 +1017,8 @@ impl VaultDb {
                 ssh_key_id, identity_file_path, jump_host_id, proxy_command, group_id,
                 tags_json, startup_command, auto_reconnect, keepalive_interval_secs,
                 multiplexer, multiplexer_session, status_bar_enabled, status_poll_secs,
-                forward_agent, created_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)
+                forward_agent, agent_access, created_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)
             ON CONFLICT(id) DO UPDATE SET
                 label = excluded.label,
                 address = excluded.address,
@@ -896,7 +1039,8 @@ impl VaultDb {
                 multiplexer_session = excluded.multiplexer_session,
                 status_bar_enabled = excluded.status_bar_enabled,
                 status_poll_secs = excluded.status_poll_secs,
-                forward_agent = excluded.forward_agent",
+                forward_agent = excluded.forward_agent,
+                agent_access = excluded.agent_access",
             params![
                 &id,
                 input.label.trim(),
@@ -919,11 +1063,352 @@ impl VaultDb {
                 status_bar_int,
                 status_poll_secs,
                 forward_agent_int,
+                agent_access_str,
                 &now
             ],
         )?;
         drop(conn);
         self.get_host(&id)
+    }
+
+    pub fn set_host_agent_access(
+        &self,
+        host_id: &str,
+        level: crate::agent::AgentAccessLevel,
+    ) -> AppResult<crate::agent::AgentAccessLevel> {
+        let host = self.get_host(host_id)?;
+        let effective = level.effective_for_tags(&host.tags);
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::Crypto("Database mutex poisoned".into()))?;
+        conn.execute(
+            "UPDATE hosts SET agent_access = ?1 WHERE id = ?2",
+            params![effective.as_str(), host_id],
+        )?;
+        Ok(effective)
+    }
+
+    pub fn set_hosts_agent_access_by_tag(
+        &self,
+        tag: &str,
+        level: crate::agent::AgentAccessLevel,
+    ) -> AppResult<usize> {
+        let needle = tag.trim().to_ascii_lowercase();
+        if needle.is_empty() {
+            return Ok(0);
+        }
+        let hosts = self.list_host_summaries()?;
+        let mut updated = 0usize;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::Crypto("Database mutex poisoned".into()))?;
+        for h in hosts {
+            if h.tags
+                .iter()
+                .any(|t| t.trim().eq_ignore_ascii_case(&needle))
+            {
+                let effective = level.effective_for_tags(&h.tags);
+                conn.execute(
+                    "UPDATE hosts SET agent_access = ?1 WHERE id = ?2",
+                    params![effective.as_str(), &h.id],
+                )?;
+                updated += 1;
+            }
+        }
+        Ok(updated)
+    }
+
+    // --- AGENT AUDIT LOG (ENCRYPTED IN VAULT SQLITE) ---
+    pub fn append_agent_audit(&self, entry: AgentAuditInput) -> AppResult<AgentAuditRecord> {
+        let id = Uuid::new_v4().to_string();
+        let now = Utc::now().to_rfc3339();
+        let cmd_enc = self.crypto.encrypt(&entry.command_or_path)?;
+        let risk_json = serde_json::to_string(&entry.risk_flags).unwrap_or_else(|_| "[]".into());
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::Crypto("Database mutex poisoned".into()))?;
+        conn.execute(
+            "INSERT INTO agent_audit_log (
+                id, session_id, session_label, tool, host_id, host_label,
+                command_or_path_enc, policy_decision, approval_outcome, risk_flags_json,
+                output_sha256, redacted_count, exit_code, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+            params![
+                &id,
+                &entry.session_id,
+                &entry.session_label,
+                &entry.tool,
+                &entry.host_id,
+                &entry.host_label,
+                &cmd_enc,
+                &entry.policy_decision,
+                &entry.approval_outcome,
+                &risk_json,
+                &entry.output_sha256,
+                entry.redacted_count as i64,
+                entry.exit_code,
+                &now
+            ],
+        )?;
+        Ok(AgentAuditRecord {
+            id,
+            session_id: entry.session_id,
+            session_label: entry.session_label,
+            tool: entry.tool,
+            host_id: entry.host_id,
+            host_label: entry.host_label,
+            command_or_path: entry.command_or_path,
+            policy_decision: entry.policy_decision,
+            approval_outcome: entry.approval_outcome,
+            risk_flags: entry.risk_flags,
+            output_sha256: entry.output_sha256,
+            redacted_count: entry.redacted_count,
+            exit_code: entry.exit_code,
+            created_at: now,
+        })
+    }
+
+    pub fn list_agent_audit(
+        &self,
+        limit: usize,
+        session_id: Option<&str>,
+    ) -> AppResult<Vec<AgentAuditRecord>> {
+        let lim = limit.clamp(1, 500) as i64;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::Crypto("Database mutex poisoned".into()))?;
+
+        let mut rows_raw: Vec<(AgentAuditRecord, String)> = Vec::new();
+        if let Some(sid) = session_id {
+            let mut stmt = conn.prepare(
+                "SELECT id, session_id, session_label, tool, host_id, host_label,
+                        command_or_path_enc, policy_decision, approval_outcome, risk_flags_json,
+                        output_sha256, redacted_count, exit_code, created_at
+                 FROM agent_audit_log WHERE session_id = ?1
+                 ORDER BY created_at DESC LIMIT ?2",
+            )?;
+            let iter = stmt.query_map(params![sid, lim], map_audit_row)?;
+            for r in iter {
+                rows_raw.push(r?);
+            }
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT id, session_id, session_label, tool, host_id, host_label,
+                        command_or_path_enc, policy_decision, approval_outcome, risk_flags_json,
+                        output_sha256, redacted_count, exit_code, created_at
+                 FROM agent_audit_log
+                 ORDER BY created_at DESC LIMIT ?1",
+            )?;
+            let iter = stmt.query_map(params![lim], map_audit_row)?;
+            for r in iter {
+                rows_raw.push(r?);
+            }
+        }
+
+        let mut out = Vec::with_capacity(rows_raw.len());
+        for (mut rec, cmd_enc) in rows_raw {
+            rec.command_or_path = if cmd_enc.is_empty() {
+                String::new()
+            } else {
+                self.crypto.decrypt(&cmd_enc).unwrap_or_default()
+            };
+            out.push(rec);
+        }
+        Ok(out)
+    }
+
+    pub fn clear_agent_audit(&self) -> AppResult<()> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::Crypto("Database mutex poisoned".into()))?;
+        conn.execute("DELETE FROM agent_audit_log", [])?;
+        Ok(())
+    }
+
+    // --- CUSTOM CLI AGENTS ---
+    pub fn list_custom_agents(&self) -> AppResult<Vec<CustomAgentRecord>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::Crypto("Database mutex poisoned".into()))?;
+        let mut stmt = conn.prepare(
+            "SELECT id, name, binary_path, adapter, context_file, created_at
+             FROM custom_agents ORDER BY name COLLATE NOCASE ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(CustomAgentRecord {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                binary_path: r.get(2)?,
+                adapter: r.get(3)?,
+                context_file: r.get(4)?,
+                created_at: r.get(5)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn save_custom_agent(&self, input: CustomAgentInput) -> AppResult<CustomAgentRecord> {
+        let name = input.name.trim();
+        let binary_path = input.binary_path.trim();
+        if name.is_empty() || binary_path.is_empty() {
+            return Err(AppError::InvalidInput(
+                "Custom agent name and binary path are required.".into(),
+            ));
+        }
+        let adapter = if input.adapter.eq_ignore_ascii_case("mcp") {
+            "mcp".to_string()
+        } else {
+            "cli".to_string()
+        };
+        let context_file = {
+            let cf = input.context_file.trim();
+            if cf.is_empty() {
+                "AGENTS.md".to_string()
+            } else {
+                cf.to_string()
+            }
+        };
+        let id = Uuid::new_v4().to_string();
+        let now = Utc::now().to_rfc3339();
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::Crypto("Database mutex poisoned".into()))?;
+        conn.execute(
+            "INSERT INTO custom_agents (id, name, binary_path, adapter, context_file, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![&id, name, binary_path, &adapter, &context_file, &now],
+        )?;
+        Ok(CustomAgentRecord {
+            id,
+            name: name.to_string(),
+            binary_path: binary_path.to_string(),
+            adapter,
+            context_file,
+            created_at: now,
+        })
+    }
+
+    pub fn delete_custom_agent(&self, id: &str) -> AppResult<()> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::Crypto("Database mutex poisoned".into()))?;
+        conn.execute("DELETE FROM custom_agents WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    pub fn get_app_setting(&self, key: &str) -> AppResult<Option<String>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::Crypto("Database mutex poisoned".into()))?;
+        let val = conn
+            .query_row(
+                "SELECT value FROM app_settings WHERE key = ?1",
+                params![key],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?;
+        Ok(val)
+    }
+
+    pub fn set_app_setting(&self, key: &str, value: &str) -> AppResult<()> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::Crypto("Database mutex poisoned".into()))?;
+        conn.execute(
+            "INSERT INTO app_settings (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_agent_chat_threads(&self) -> AppResult<Vec<AgentChatThreadRecord>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::Crypto("Database mutex poisoned".into()))?;
+        let mut stmt = conn.prepare(
+            "SELECT id, harness_id, title, resume_session_id, model,
+                    input_tokens, output_tokens, context_window, messages_json, updated_at
+             FROM agent_chat_threads
+             ORDER BY updated_at ASC",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(AgentChatThreadRecord {
+                    id: r.get(0)?,
+                    harness_id: r.get(1)?,
+                    title: r.get(2)?,
+                    resume_session_id: r.get(3)?,
+                    model: r.get(4)?,
+                    input_tokens: r.get::<_, i64>(5)?.max(0) as u64,
+                    output_tokens: r.get::<_, i64>(6)?.max(0) as u64,
+                    context_window: r.get::<_, i64>(7)?.max(0) as u64,
+                    messages_json: r.get(8)?,
+                    updated_at: r.get(9)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn save_agent_chat_thread(&self, rec: &AgentChatThreadRecord) -> AppResult<()> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::Crypto("Database mutex poisoned".into()))?;
+        conn.execute(
+            "INSERT INTO agent_chat_threads (
+                id, harness_id, title, resume_session_id, model,
+                input_tokens, output_tokens, context_window, messages_json, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             ON CONFLICT(id) DO UPDATE SET
+                harness_id = excluded.harness_id,
+                title = excluded.title,
+                resume_session_id = excluded.resume_session_id,
+                model = excluded.model,
+                input_tokens = excluded.input_tokens,
+                output_tokens = excluded.output_tokens,
+                context_window = excluded.context_window,
+                messages_json = excluded.messages_json,
+                updated_at = excluded.updated_at",
+            params![
+                rec.id,
+                rec.harness_id,
+                rec.title,
+                rec.resume_session_id,
+                rec.model,
+                rec.input_tokens as i64,
+                rec.output_tokens as i64,
+                rec.context_window as i64,
+                rec.messages_json,
+                rec.updated_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_agent_chat_thread(&self, id: &str) -> AppResult<()> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::Crypto("Database mutex poisoned".into()))?;
+        conn.execute("DELETE FROM agent_chat_threads WHERE id = ?1", params![id])?;
+        Ok(())
     }
 
     pub fn set_host_jump(&self, host_id: &str, jump_host_id: Option<&str>) -> AppResult<()> {
@@ -1518,8 +2003,8 @@ impl VaultDb {
                     identity_file_path, jump_host_id, proxy_command, group_id, tags_json,
                     startup_command, auto_reconnect, keepalive_interval_secs, multiplexer,
                     multiplexer_session, status_bar_enabled, status_poll_secs, forward_agent,
-                    created_at, last_connected_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)",
+                    agent_access, created_at, last_connected_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)",
                 params![
                     h.id,
                     h.label,
@@ -1542,6 +2027,9 @@ impl VaultDb {
                     if h.status_bar_enabled { 1i64 } else { 0i64 },
                     h.status_poll_secs,
                     if h.forward_agent { 1i64 } else { 0i64 },
+                    crate::agent::AgentAccessLevel::parse(&h.agent_access)
+                        .effective_for_tags(&h.tags)
+                        .as_str(),
                     h.created_at,
                     h.last_connected_at
                 ],
@@ -1803,8 +2291,8 @@ impl VaultDb {
                     identity_file_path, jump_host_id, proxy_command, group_id, tags_json,
                     startup_command, auto_reconnect, keepalive_interval_secs, multiplexer,
                     multiplexer_session, status_bar_enabled, status_poll_secs, forward_agent,
-                    created_at, last_connected_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)",
+                    agent_access, created_at, last_connected_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)",
                 params![
                     h.id,
                     h.label,
@@ -1827,6 +2315,9 @@ impl VaultDb {
                     if h.status_bar_enabled { 1i64 } else { 0i64 },
                     h.status_poll_secs,
                     if h.forward_agent { 1i64 } else { 0i64 },
+                    crate::agent::AgentAccessLevel::parse(&h.agent_access)
+                        .effective_for_tags(&h.tags)
+                        .as_str(),
                     h.created_at,
                     h.last_connected_at
                 ],
@@ -1868,6 +2359,32 @@ impl VaultDb {
         tx.commit()?;
         Ok(())
     }
+}
+
+fn map_audit_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<(AgentAuditRecord, String)> {
+    let cmd_enc: String = row.get(6)?;
+    let risk_json: String = row.get(9)?;
+    let risk_flags: Vec<String> = serde_json::from_str(&risk_json).unwrap_or_default();
+    let redacted_count: i64 = row.get::<_, Option<i64>>(11)?.unwrap_or(0);
+    Ok((
+        AgentAuditRecord {
+            id: row.get(0)?,
+            session_id: row.get(1)?,
+            session_label: row.get(2)?,
+            tool: row.get(3)?,
+            host_id: row.get(4)?,
+            host_label: row.get(5)?,
+            command_or_path: String::new(),
+            policy_decision: row.get(7)?,
+            approval_outcome: row.get(8)?,
+            risk_flags,
+            output_sha256: row.get(10)?,
+            redacted_count: redacted_count.max(0) as usize,
+            exit_code: row.get(12)?,
+            created_at: row.get(13)?,
+        },
+        cmd_enc,
+    ))
 }
 
 fn ensure_column(conn: &Connection, table: &str, column: &str, sql_type: &str) -> AppResult<()> {
@@ -1985,6 +2502,7 @@ mod tests {
                 status_bar_enabled: true,
                 status_poll_secs: None,
                 forward_agent: false,
+                agent_access: "none".into(),
             })
             .unwrap();
         let summaries = db.list_host_summaries().unwrap();
@@ -2063,6 +2581,7 @@ mod tests {
                 status_bar_enabled: false,
                 status_poll_secs: Some(5),
                 forward_agent: false,
+                agent_access: "read-only".into(),
             })
             .unwrap();
         assert_eq!(

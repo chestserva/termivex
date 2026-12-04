@@ -46,6 +46,9 @@ impl TermivexApp {
             .map(|s| s.to_string())
             .unwrap_or_else(|| "3".into());
         let forward_agent = existing.map(|h| h.forward_agent).unwrap_or(false);
+        let agent_access = existing
+            .map(|h| h.agent_access.clone())
+            .unwrap_or_else(|| "none".into());
         self.refresh_agent_status(cx);
 
         let modal = HostFormModal {
@@ -118,6 +121,7 @@ impl TermivexApp {
                     .default_value(status_poll_val)
             }),
             forward_agent,
+            agent_access,
         };
         self.modal = Some(ActiveModal::HostForm(Box::new(modal)));
         cx.notify();
@@ -181,6 +185,7 @@ impl TermivexApp {
             status_bar_enabled: true,
             status_poll_secs: None,
             forward_agent: false,
+            agent_access: "none".into(),
         };
         match self.core.db.save_host(input) {
             Ok(saved) => {

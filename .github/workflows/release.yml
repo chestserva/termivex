@@ -27,8 +27,8 @@ jobs:
             libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libxcb-render0-dev \
             libxcb-shape0-dev libxcb-xfixes0-dev libwayland-dev libfontconfig1-dev \
             libfreetype-dev libasound2-dev pkg-config libvulkan-dev libdbus-1-dev
-      - name: Build release binary
-        run: cargo build --release --bin termivex
+      - name: Build release binaries
+        run: cargo build --release --bin termivex --bin tvx
       - name: Package Linux tarball
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
@@ -38,6 +38,7 @@ jobs:
           STAGE="termivex-${VERSION}-linux-x86_64"
           mkdir -p "$STAGE/icons"
           cp target/release/termivex "$STAGE/"
+          cp target/release/tvx "$STAGE/"
           cp packaging/arch/termivex.desktop "$STAGE/"
           cp assets/icons/32x32.png "$STAGE/icons/32x32.png"
           cp assets/icons/64x64.png "$STAGE/icons/64x64.png"
@@ -78,8 +79,8 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Build release binary
-        run: cargo build --release --bin termivex
+      - name: Build release binaries
+        run: cargo build --release --bin termivex --bin tvx
       - name: Build Windows NSIS installer
         shell: pwsh
         run: |
@@ -100,6 +101,7 @@ jobs:
           & $makensis `
             "/DAPP_VERSION=$version" `
             "/DBIN_PATH=$(Join-Path $root 'target\release\termivex.exe')" `
+            "/DTVX_PATH=$(Join-Path $root 'target\release\tvx.exe')" `
             "/DICON_PATH=$(Join-Path $root 'assets\icons\icon.ico')" `
             "/DLICENSE_PATH=$(Join-Path $root 'LICENSE')" `
             "/DREADME_PATH=$(Join-Path $root 'README.md')" `
@@ -124,8 +126,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Build macOS release binaries
         run: |
-          cargo build --release --target aarch64-apple-darwin --bin termivex
-          cargo build --release --target x86_64-apple-darwin --bin termivex
+          cargo build --release --target aarch64-apple-darwin --bin termivex --bin tvx
+          cargo build --release --target x86_64-apple-darwin --bin termivex --bin tvx
       - name: Bundle .app, .dmg & .tar.gz
         run: |
           set -euo pipefail
@@ -153,7 +155,8 @@ jobs:
             rm -rf "$WORK"
             mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
             cp "target/${TARGET}/release/termivex" "$APP/Contents/MacOS/termivex"
-            chmod +x "$APP/Contents/MacOS/termivex"
+            cp "target/${TARGET}/release/tvx" "$APP/Contents/MacOS/tvx"
+            chmod +x "$APP/Contents/MacOS/termivex" "$APP/Contents/MacOS/tvx"
             if [ -f termivex.icns ]; then
               cp termivex.icns "$APP/Contents/Resources/termivex.icns"
             fi
@@ -222,17 +225,26 @@ jobs:
           body: |
             ## Termivex ${{ github.ref_name }}
 
-            Native, 100% pure Rust + GPU-accelerated SSH client, SFTP browser, encrypted keychain vault, port forwarding manager, snippets library, and terminal emulator.
+            Native, 100% pure Rust + GPU-accelerated SSH/SFTP client, terminal emulator, and **Zero-Trust AI Agent Harness & Broker** (`termivex` + `tvx` / `tvx mcp`).
+
+            ### Highlights
+            - **Bring-Your-Own AI Agent Harnesses & Native Chat UI**: Claude Code, OpenAI Codex CLI, OpenCode, Pi, Oh My Pi (`omp`), Antigravity CLI, custom CLIs, and official ACP Registry discovery — in a resizable right sidebar (`Ctrl+Shift+A`) or full-screen **Agents Mode**.
+            - **Zero-Trust Agent Broker (`tvx` & `tvx mcp`)**: Per-host access matrix (`None` / `ReadOnly` / `Propose` / `Ask` / `Auto`), Hard Read-Only enforcement, Direct-SSH Guard shims, Risk Guard & interactive ACP/Codex approval cards, secret redaction, encrypted audit log, and Global Kill Switch (`Ctrl+Shift+K`).
+            - **Universal Slash Commands (`/` & `$`), Live `/mcp` Panel & `@` Mentions**: Zero-cost live command catalogs across all harnesses, interactive MCP toggle panel, and `@` file/host mention picker.
+            - **True 1-Click Arch Linux / Omarchy Updater**: Native `pkexec` Polkit elevation + automatic detached relaunch on Arch/Linux, macOS, and Windows.
 
             ### Downloads & Installation
 
-            - **Arch Linux / CachyOS / EndeavourOS (`x86_64`)**:
+            Every release package bundles both **`termivex`** (desktop app) and **`tvx`** (Agent Broker CLI & MCP stdio server).
+
+            - **Arch Linux / Omarchy / CachyOS / EndeavourOS (`x86_64`)**:
               Download `termivex-*-x86_64.pkg.tar.zst` and install with:
               ```bash
               sudo pacman -U termivex-*-x86_64.pkg.tar.zst
               ```
+              *(Future updates install in 1 click inside Termivex via your desktop Polkit dialog!)*
             - **Linux (`x86_64` generic)**:
-              Download `termivex-*-linux-x86_64.tar.gz`, extract, and run `./termivex` (or move to `~/.local/bin/termivex`).
+              Download `termivex-*-linux-x86_64.tar.gz`, extract, and move `termivex` and `tvx` into `~/.local/bin/` (or run `./termivex`).
             - **macOS (Apple Silicon `aarch64` / Intel `x86_64`)**:
               Download `Termivex-*-macos-aarch64.dmg` (M1/M2/M3/M4) or `Termivex-*-macos-x86_64.dmg` (Intel), open it, and drag **Termivex.app** to **Applications**.
               > If macOS shows an unsigned app warning, run: `xattr -cr /Applications/Termivex.app`

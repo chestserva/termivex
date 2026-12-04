@@ -3,7 +3,7 @@
 pkgname=termivex
 pkgver=$(sed -n 's/^version = "\(.*\)"$/\1/p' ../../Cargo.toml | head -n 1)
 pkgrel=1
-pkgdesc="Native GPU-accelerated SSH, SFTP, Keychain, Port Forwarding & Terminal Manager"
+pkgdesc="Native GPU-accelerated SSH/SFTP client, terminal & zero-trust AI agent broker in pure Rust"
 arch=('x86_64')
 url="https://github.com/chestserva/termivex"
 license=('MIT')
@@ -15,7 +15,7 @@ _root="$(realpath "$startdir/../..")"
 
 build() {
   cd "$_root"
-  cargo build --release --bin termivex
+  cargo build --release --bin termivex --bin tvx
 }
 
 check() {
@@ -26,6 +26,7 @@ check() {
 package() {
   cd "$_root"
   install -Dm755 target/release/termivex "$pkgdir/usr/bin/termivex"
+  install -Dm755 target/release/tvx "$pkgdir/usr/bin/tvx"
   install -Dm644 packaging/arch/termivex.desktop "$pkgdir/usr/share/applications/termivex.desktop"
   install -Dm644 assets/icons/32x32.png "$pkgdir/usr/share/icons/hicolor/32x32/apps/termivex.png"
   install -Dm644 assets/icons/64x64.png "$pkgdir/usr/share/icons/hicolor/64x64/apps/termivex.png"

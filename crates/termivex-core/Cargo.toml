@@ -10,6 +10,7 @@ description = "UI-agnostic core engine for Termivex (Vault, SSH, SFTP, PTY, Port
 tokio.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+toml.workspace = true
 thiserror.workspace = true
 anyhow.workspace = true
 async-trait.workspace = true
@@ -33,6 +34,9 @@ arboard.workspace = true
 png.workspace = true
 trash.workspace = true
 notify.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Diagnostics_ToolHelp"] }

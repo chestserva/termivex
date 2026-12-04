@@ -2,9 +2,15 @@ use crate::docker_panel::DockerPanelView;
 use crate::files_panel::FilesPanelView;
 use crate::terminal_view::{BroadcastSink, TerminalView};
 use gpui_kit::component::input::{InputState, TextareaState};
-use gpui_kit::{App, Entity, Subscription};
+use gpui_kit::{App, Entity, ScrollHandle, Subscription};
+use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::time::Instant;
+use termivex_core::agent::AgentApprovalPrompt;
+use termivex_core::agent::chat::{AgentEffortLevel, AgentPermissionMode, HarnessModelOption};
+use termivex_core::agent::commands::CommandCatalog;
+use termivex_core::agent::commands::mcp::McpServerInfo;
+use termivex_core::agent::commands::probe::CatalogCache;
 use termivex_core::events::{AuthInputPrompt, HostKeyPrompt};
 use termivex_core::pane_tree::{BroadcastState, PaneNode, SplitAxis};
 use termivex_core::recording::SessionRecorder;
@@ -23,6 +29,7 @@ pub enum NavSection {
     PortForward,
     Snippets,
     Recordings,
+    Agents,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -248,6 +255,7 @@ pub struct HostFormModal {
     pub status_bar_enabled: bool,
     pub status_poll_secs: Entity<InputState>,
     pub forward_agent: bool,
+    pub agent_access: String,
 }
 
 pub struct GroupFormModal {
@@ -341,6 +349,36 @@ pub struct ImportHostsModal {
 pub struct AuthPromptModal {
     pub prompt: AuthInputPrompt,
     pub input: Entity<InputState>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentsSubTab {
+    Hub,
+    Permissions,
+    Audit,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InstallGuideMode {
+    Install,
+    Update,
+    Uninstall,
+}
+
+pub struct AgentInstallGuideModal {
+    pub harness_id: String,
+    pub mode: InstallGuideMode,
+    pub selected_method_id: String,
+    pub script_preview: Option<String>,
+    pub script_loading: bool,
+    pub script_error: Option<String>,
+}
+
+pub struct CustomAgentFormModal {
+    pub name: Entity<InputState>,
+    pub binary_path: Entity<InputState>,
+    pub adapter: String,
+    pub context_file: Entity<InputState>,
 }
 
 pub struct ConfirmBroadcastModal {
@@ -437,6 +475,9 @@ pub enum ActiveModal {
     ImportHosts(ImportHostsModal),
     HostKeyVerify(HostKeyPrompt),
     AuthPrompt(AuthPromptModal),
+    AgentApproval(AgentApprovalPrompt),
+    AgentInstallGuide(Box<AgentInstallGuideModal>),
+    CustomAgentForm(CustomAgentFormModal),
     ConfirmBroadcast(ConfirmBroadcastModal),
     ConfirmRecording(ConfirmRecordingModal),
     CommandPalette(CommandPaletteModal),
@@ -483,4 +524,128 @@ pub struct SftpUiState {
     pub status: Option<String>,
     pub new_dir_input: Entity<InputState>,
     pub host_search_input: Entity<InputState>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentDrawerPopover {
+    Harness,
+    Permission,
+    ModelEffort,
+    ContextInfo,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AgentChatRole {
+    User,
+    Assistant,
+    Error,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentChatToolCall {
+    pub id: String,
+    pub name: String,
+    pub summary: String,
+    pub output_preview: String,
+    pub running: bool,
+    pub is_error: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentChatMessage {
+    pub id: String,
+    pub role: AgentChatRole,
+    pub harness_id: String,
+    pub model: Option<String>,
+    pub text: String,
+    pub thinking: String,
+    pub tools: Vec<AgentChatToolCall>,
+    #[serde(default)]
+    pub attachments: Vec<String>,
+    #[serde(default)]
+    pub created_at: String,
+    #[serde(default)]
+    pub started_at_ms: i64,
+    #[serde(default)]
+    pub worked_seconds: Option<u64>,
+    #[serde(default)]
+    pub streaming: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct AgentChatThread {
+    pub id: String,
+    pub harness_id: String,
+    pub title: String,
+    pub resume_session_id: Option<String>,
+    pub model: Option<String>,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub context_window: u64,
+    pub messages: Vec<AgentChatMessage>,
+    pub streaming: bool,
+}
+
+impl AgentChatThread {
+    pub fn new(id: String, harness_id: String) -> Self {
+        Self {
+            id,
+            harness_id,
+            title: "New Chat".into(),
+            resume_session_id: None,
+            model: None,
+            input_tokens: 0,
+            output_tokens: 0,
+            context_window: 0,
+            messages: Vec::new(),
+            streaming: false,
+        }
+    }
+}
+
+pub struct AgentDrawerState {
+    pub open: bool,
+    pub full_screen: bool,
+    pub drawer_width: f32,
+    pub resizing_drawer: bool,
+    pub default_harness_id: String,
+    pub active_harness_id: String,
+    pub permission_mode: AgentPermissionMode,
+    pub effort: AgentEffortLevel,
+    pub selected_models: std::collections::HashMap<String, String>,
+    pub model_catalogs: std::collections::HashMap<String, Vec<HarnessModelOption>>,
+    pub model_loading: HashSet<String>,
+    pub model_search: Entity<InputState>,
+    pub command_catalogs: std::collections::HashMap<String, CommandCatalog>,
+    pub command_loading: HashSet<String>,
+    pub command_cache: CatalogCache,
+    pub slash_picker_dismissed_for: Option<String>,
+    pub slash_picker_selected: usize,
+    pub slash_picker_scroll: ScrollHandle,
+    pub mention_picker_dismissed_for: Option<String>,
+    pub mention_picker_selected: usize,
+    pub mention_picker_scroll: ScrollHandle,
+    pub mention_files_cache_cwd: Option<std::path::PathBuf>,
+    pub mention_files_cache: Vec<std::path::PathBuf>,
+    pub mcp_panel_open: bool,
+    pub mcp_servers: Vec<McpServerInfo>,
+    pub mcp_loading: bool,
+    pub mcp_scroll: ScrollHandle,
+    pub attachments: Vec<std::path::PathBuf>,
+    pub open_popover: Option<AgentDrawerPopover>,
+    pub threads: Vec<AgentChatThread>,
+    pub active_thread_id: Option<String>,
+    pub chat_scroll_handle: ScrollHandle,
+    pub copied_message_id: Option<String>,
+    /// `<message id>:<code hash>` of the code block whose copy button shows a check mark.
+    pub copied_code_key: Option<String>,
+    pub expanded_activity_msgs: HashSet<String>,
+    pub composer: Entity<TextareaState>,
+    pub broker_session_id: Option<String>,
+    pub broker_token: Option<String>,
+    pub active_cancel_tx: Option<tokio::sync::oneshot::Sender<()>>,
+    /// Approval prompts the running harness is blocked on, as `(thread_id, prompt)`.
+    pub pending_permissions: Vec<(String, termivex_core::agent::chat::PermissionPrompt)>,
+    pub active_permission_tx:
+        Option<tokio::sync::mpsc::UnboundedSender<termivex_core::agent::chat::PermissionDecision>>,
 }

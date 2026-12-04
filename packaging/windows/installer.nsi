@@ -6,10 +6,13 @@ Unicode True
 !include "LogicLib.nsh"
 
 !ifndef APP_VERSION
-  !define APP_VERSION "0.3.2"
+  !define APP_VERSION "0.3.3"
 !endif
 !ifndef BIN_PATH
   !define BIN_PATH "..\..\target\release\termivex.exe"
+!endif
+!ifndef TVX_PATH
+  !define TVX_PATH "..\..\target\release\tvx.exe"
 !endif
 !ifndef ICON_PATH
   !define ICON_PATH "..\..\assets\icons\icon.ico"
@@ -75,6 +78,7 @@ Section "Install"
     File "/oname=termivex.exe" "${BIN_PATH}"
   ${EndIf}
 
+  File "/oname=tvx.exe" "${TVX_PATH}"
   File "/oname=icon.ico" "${ICON_PATH}"
   File "/oname=LICENSE" "${LICENSE_PATH}"
   File "/oname=README.md" "${README_PATH}"
@@ -122,6 +126,7 @@ Section "Uninstall"
 
   Delete "$INSTDIR\termivex.exe"
   Delete "$INSTDIR\termivex.exe.old"
+  Delete "$INSTDIR\tvx.exe"
   Delete "$INSTDIR\icon.ico"
   Delete "$INSTDIR\LICENSE"
   Delete "$INSTDIR\README.md"
