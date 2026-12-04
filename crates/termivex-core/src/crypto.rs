@@ -116,6 +116,41 @@ fn keyring_account_for(db_path: &Path) -> String {
     format!("vault-key-{}", BASE64.encode(&digest[..12]))
 }
 
+fn sync_passphrase_account_for(db_path: &Path) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"sync-passphrase:");
+    hasher.update(db_path.to_string_lossy().as_bytes());
+    let digest = hasher.finalize();
+    format!("sync-pass-{}", BASE64.encode(&digest[..12]))
+}
+
+/// Optional opt-in: store the user's sync passphrase in the native OS keyring under
+/// a dedicated account completely separate from the local vault DB encryption key.
+pub fn save_sync_passphrase_to_keyring(db_path: &Path, passphrase: &str) -> AppResult<()> {
+    let account = sync_passphrase_account_for(db_path);
+    let entry = keyring::Entry::new(KEYRING_SERVICE, &account)
+        .map_err(|e| AppError::Crypto(format!("OS keyring unavailable: {e}")))?;
+    entry
+        .set_password(passphrase)
+        .map_err(|e| AppError::Crypto(format!("Could not save sync passphrase to keyring: {e}")))?;
+    Ok(())
+}
+
+/// Read an optionally remembered sync passphrase from the native OS keyring.
+pub fn load_sync_passphrase_from_keyring(db_path: &Path) -> Option<String> {
+    let account = sync_passphrase_account_for(db_path);
+    let entry = keyring::Entry::new(KEYRING_SERVICE, &account).ok()?;
+    entry.get_password().ok().filter(|s| !s.is_empty())
+}
+
+/// Remove any remembered sync passphrase from the native OS keyring.
+pub fn clear_sync_passphrase_from_keyring(db_path: &Path) {
+    let account = sync_passphrase_account_for(db_path);
+    if let Ok(entry) = keyring::Entry::new(KEYRING_SERVICE, &account) {
+        let _ = entry.delete_credential();
+    }
+}
+
 fn keyfile_path_for(db_path: &Path) -> PathBuf {
     let mut os = db_path.as_os_str().to_owned();
     os.push(".key");

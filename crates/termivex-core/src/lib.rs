@@ -14,6 +14,7 @@ pub mod pty_manager;
 pub mod reconnect;
 pub mod sftp_manager;
 pub mod ssh_manager;
+pub mod sync;
 pub mod utf8_stream;
 pub mod vault_transfer;
 

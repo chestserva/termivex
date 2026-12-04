@@ -210,7 +210,7 @@ pub struct PortableKey {
     pub created_at: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct VaultData {
     pub groups: Vec<HostGroup>,
     pub hosts: Vec<HostConfig>,
@@ -218,6 +218,16 @@ pub struct VaultData {
     pub port_forwards: Vec<PortForwardRule>,
     pub snippets: Vec<SnippetRecord>,
     pub projects: Vec<ProjectRecord>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoredSyncConfig {
+    pub backend_type: String,
+    pub config_json: String,
+    pub secret_json: String,
+    pub remember_passphrase: bool,
+    pub last_synced_at: Option<String>,
+    pub last_etag: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -232,11 +242,15 @@ pub struct TransferSummary {
 }
 
 pub struct VaultDb {
+    db_path: PathBuf,
     conn: Mutex<Connection>,
     crypto: VaultCrypto,
 }
 
 impl VaultDb {
+    pub fn db_path(&self) -> &std::path::Path {
+        &self.db_path
+    }
     /// Opens the production application vault, storing its 256-bit key in the OS Keyring
     /// (falling back to a user-only restricted keyfile when headless).
     pub fn open(db_path: PathBuf) -> AppResult<Self> {
@@ -257,6 +271,7 @@ impl VaultDb {
         let crypto = VaultCrypto::from_raw_key(key);
 
         let db = Self {
+            db_path,
             conn: Mutex::new(conn),
             crypto,
         };
@@ -352,6 +367,22 @@ impl VaultDb {
                 fingerprint TEXT NOT NULL,
                 first_seen_at TEXT NOT NULL,
                 PRIMARY KEY (host, port, algorithm)
+            );
+
+            CREATE TABLE IF NOT EXISTS sync_config (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                backend_type TEXT NOT NULL,
+                config_json TEXT NOT NULL,
+                secret_enc TEXT NOT NULL DEFAULT '',
+                remember_passphrase INTEGER NOT NULL DEFAULT 0,
+                last_synced_at TEXT,
+                last_etag TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS sync_state (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                base_snapshot_enc TEXT NOT NULL DEFAULT '',
+                updated_at TEXT NOT NULL
             );
             ",
         )?;
@@ -1509,6 +1540,264 @@ impl VaultDb {
         tx.commit()?;
         Ok(summary)
     }
+
+    // --- E2E ENCRYPTED SYNC LOCAL STATE & ATOMIC APPLY ---
+
+    pub fn get_sync_config_raw(&self) -> AppResult<Option<StoredSyncConfig>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::Crypto("Database mutex poisoned".into()))?;
+        let row = conn
+            .query_row(
+                "SELECT backend_type, config_json, secret_enc, remember_passphrase, last_synced_at, last_etag
+                 FROM sync_config WHERE id = 1",
+                [],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, i64>(3)? != 0,
+                        r.get::<_, Option<String>>(4)?,
+                        r.get::<_, Option<String>>(5)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((
+            backend_type,
+            config_json,
+            secret_enc,
+            remember_passphrase,
+            last_synced_at,
+            last_etag,
+        )) = row
+        else {
+            return Ok(None);
+        };
+        let secret_json = if secret_enc.is_empty() {
+            String::new()
+        } else {
+            self.crypto.decrypt(&secret_enc)?
+        };
+        Ok(Some(StoredSyncConfig {
+            backend_type,
+            config_json,
+            secret_json,
+            remember_passphrase,
+            last_synced_at,
+            last_etag,
+        }))
+    }
+
+    pub fn save_sync_config_raw(&self, cfg: &StoredSyncConfig) -> AppResult<()> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::Crypto("Database mutex poisoned".into()))?;
+        let secret_enc = if cfg.secret_json.is_empty() {
+            String::new()
+        } else {
+            self.crypto.encrypt(&cfg.secret_json)?
+        };
+        conn.execute(
+            "INSERT INTO sync_config (id, backend_type, config_json, secret_enc, remember_passphrase, last_synced_at, last_etag)
+             VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(id) DO UPDATE SET
+               backend_type = excluded.backend_type,
+               config_json = excluded.config_json,
+               secret_enc = excluded.secret_enc,
+               remember_passphrase = excluded.remember_passphrase,
+               last_synced_at = COALESCE(excluded.last_synced_at, sync_config.last_synced_at),
+               last_etag = COALESCE(excluded.last_etag, sync_config.last_etag)",
+            params![
+                cfg.backend_type,
+                cfg.config_json,
+                secret_enc,
+                if cfg.remember_passphrase { 1i64 } else { 0i64 },
+                cfg.last_synced_at,
+                cfg.last_etag
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_sync_metadata(
+        &self,
+        last_synced_at: &str,
+        last_etag: Option<&str>,
+    ) -> AppResult<()> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::Crypto("Database mutex poisoned".into()))?;
+        conn.execute(
+            "UPDATE sync_config SET last_synced_at = ?1, last_etag = ?2 WHERE id = 1",
+            params![last_synced_at, last_etag],
+        )?;
+        Ok(())
+    }
+
+    pub fn clear_sync_config(&self) -> AppResult<()> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::Crypto("Database mutex poisoned".into()))?;
+        conn.execute("DELETE FROM sync_config", [])?;
+        conn.execute("DELETE FROM sync_state", [])?;
+        Ok(())
+    }
+
+    pub fn get_sync_base_snapshot(&self) -> AppResult<Option<VaultData>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::Crypto("Database mutex poisoned".into()))?;
+        let enc: Option<String> = conn
+            .query_row(
+                "SELECT base_snapshot_enc FROM sync_state WHERE id = 1",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(enc) = enc.filter(|s| !s.is_empty()) else {
+            return Ok(None);
+        };
+        let raw_json = self.crypto.decrypt(&enc)?;
+        let data: VaultData = serde_json::from_str(&raw_json)
+            .map_err(|e| AppError::Crypto(format!("Corrupt local sync baseline snapshot: {e}")))?;
+        Ok(Some(data))
+    }
+
+    pub fn save_sync_base_snapshot(&self, data: &VaultData) -> AppResult<()> {
+        let json = serde_json::to_string(data)
+            .map_err(|e| AppError::Crypto(format!("Could not serialize sync baseline: {e}")))?;
+        let enc = self.crypto.encrypt(&json)?;
+        let now = Utc::now().to_rfc3339();
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::Crypto("Database mutex poisoned".into()))?;
+        conn.execute(
+            "INSERT INTO sync_state (id, base_snapshot_enc, updated_at)
+             VALUES (1, ?1, ?2)
+             ON CONFLICT(id) DO UPDATE SET
+               base_snapshot_enc = excluded.base_snapshot_enc,
+               updated_at = excluded.updated_at",
+            params![enc, now],
+        )?;
+        Ok(())
+    }
+
+    /// Atomically replace the 6 synced vault collections with merged `VaultData`.
+    /// Preserves `known_hosts`, `sync_config`, and `sync_state`.
+    pub fn apply_synced_vault_data(&self, data: &VaultData) -> AppResult<()> {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::Crypto("Database mutex poisoned".into()))?;
+        let tx = conn.transaction()?;
+
+        tx.execute("DELETE FROM port_forwards", [])?;
+        tx.execute("DELETE FROM hosts", [])?;
+        tx.execute("DELETE FROM ssh_keys", [])?;
+        tx.execute("DELETE FROM groups", [])?;
+        tx.execute("DELETE FROM snippets", [])?;
+        tx.execute("DELETE FROM projects", [])?;
+
+        for g in &data.groups {
+            tx.execute(
+                "INSERT INTO groups (id, name, icon, color, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![g.id, g.name, g.icon, g.color, g.created_at],
+            )?;
+        }
+
+        for k in &data.ssh_keys {
+            tx.execute(
+                "INSERT INTO ssh_keys (id, label, algorithm, public_key, private_key_enc, passphrase_enc, fingerprint, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    k.id,
+                    k.label,
+                    k.algorithm,
+                    k.public_key,
+                    self.crypto.encrypt(&k.private_key_pem)?,
+                    self.crypto.encrypt(k.passphrase.as_deref().unwrap_or(""))?,
+                    k.fingerprint,
+                    k.created_at
+                ],
+            )?;
+        }
+
+        for h in &data.hosts {
+            tx.execute(
+                "INSERT INTO hosts (
+                    id, label, address, port, username, auth_method, password_enc, ssh_key_id,
+                    identity_file_path, jump_host_id, proxy_command, group_id, tags_json,
+                    startup_command, auto_reconnect, keepalive_interval_secs, multiplexer,
+                    multiplexer_session, created_at, last_connected_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
+                params![
+                    h.id,
+                    h.label,
+                    h.address,
+                    h.port,
+                    h.username,
+                    h.auth_method,
+                    self.crypto.encrypt(h.password.as_deref().unwrap_or(""))?,
+                    h.ssh_key_id,
+                    h.identity_file_path,
+                    h.jump_host_id,
+                    h.proxy_command,
+                    h.group_id,
+                    serde_json::to_string(&h.tags).unwrap_or_else(|_| "[]".into()),
+                    h.startup_command,
+                    if h.auto_reconnect { 1i64 } else { 0i64 },
+                    h.keepalive_interval_secs,
+                    h.multiplexer,
+                    h.multiplexer_session,
+                    h.created_at,
+                    h.last_connected_at
+                ],
+            )?;
+        }
+
+        for f in &data.port_forwards {
+            tx.execute(
+                "INSERT INTO port_forwards (id, label, host_id, forward_type, bind_address, bind_port, target_address, target_port, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![
+                    f.id,
+                    f.label,
+                    f.host_id,
+                    f.forward_type,
+                    f.bind_address,
+                    f.bind_port,
+                    f.target_address,
+                    f.target_port,
+                    f.created_at
+                ],
+            )?;
+        }
+
+        for s in &data.snippets {
+            tx.execute(
+                "INSERT INTO snippets (id, label, command, category, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![s.id, s.label, s.command, s.category, s.created_at],
+            )?;
+        }
+
+        for p in &data.projects {
+            tx.execute(
+                "INSERT INTO projects (id, name, path, shell, created_at, last_opened_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![p.id, p.name, p.path, p.shell, p.created_at, p.last_opened_at],
+            )?;
+        }
+
+        tx.commit()?;
+        Ok(())
+    }
 }
 
 fn ensure_column(conn: &Connection, table: &str, column: &str, sql_type: &str) -> AppResult<()> {
@@ -1711,6 +2000,10 @@ mod tests {
         assert_eq!(updated.keepalive_interval_secs, Some(20));
         assert_eq!(updated.multiplexer.as_deref(), Some("tmux"));
         assert_eq!(updated.multiplexer_session.as_deref(), Some("work"));
+
+        // Local sync_config & sync_state tables also migrate cleanly on legacy DBs
+        assert!(db.get_sync_config_raw().unwrap().is_none());
+        assert!(db.get_sync_base_snapshot().unwrap().is_none());
         let _ = std::fs::remove_dir_all(dir);
     }
 
