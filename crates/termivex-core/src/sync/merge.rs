@@ -135,6 +135,8 @@ fn host_eq(a: &HostConfig, b: &HostConfig) -> bool {
         && a.keepalive_interval_secs == b.keepalive_interval_secs
         && a.multiplexer == b.multiplexer
         && a.multiplexer_session == b.multiplexer_session
+        && a.status_bar_enabled == b.status_bar_enabled
+        && a.status_poll_secs == b.status_poll_secs
 }
 
 fn forward_eq(a: &PortForwardRule, b: &PortForwardRule) -> bool {
@@ -647,6 +649,8 @@ mod tests {
             keepalive_interval_secs: None,
             multiplexer: None,
             multiplexer_session: None,
+            status_bar_enabled: true,
+            status_poll_secs: None,
             created_at: "2026-01-01T00:00:00Z".into(),
             last_connected_at: None,
         }

@@ -12,6 +12,7 @@ pub mod key_export;
 pub mod pane_tree;
 pub mod pty_manager;
 pub mod reconnect;
+pub mod server_status;
 pub mod sftp_manager;
 pub mod ssh_manager;
 pub mod sync;

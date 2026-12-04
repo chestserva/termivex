@@ -451,6 +451,8 @@ pub fn execute_import(
             keepalive_interval_secs: None,
             multiplexer: None,
             multiplexer_session: None,
+            status_bar_enabled: true,
+            status_poll_secs: None,
         };
 
         match db.save_host(input) {

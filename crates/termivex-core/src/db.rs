@@ -48,6 +48,10 @@ pub struct HostConfig {
     pub multiplexer: Option<String>, // None | Some("tmux") | Some("zellij")
     #[serde(default)]
     pub multiplexer_session: Option<String>,
+    #[serde(default = "default_true")]
+    pub status_bar_enabled: bool,
+    #[serde(default)]
+    pub status_poll_secs: Option<u32>,
     pub created_at: String,
     pub last_connected_at: Option<String>,
 }
@@ -79,6 +83,10 @@ pub struct HostSummary {
     pub multiplexer: Option<String>,
     #[serde(default)]
     pub multiplexer_session: Option<String>,
+    #[serde(default = "default_true")]
+    pub status_bar_enabled: bool,
+    #[serde(default)]
+    pub status_poll_secs: Option<u32>,
     pub created_at: String,
     pub last_connected_at: Option<String>,
 }
@@ -109,6 +117,10 @@ pub struct HostInput {
     pub multiplexer: Option<String>,
     #[serde(default)]
     pub multiplexer_session: Option<String>,
+    #[serde(default = "default_true")]
+    pub status_bar_enabled: bool,
+    #[serde(default)]
+    pub status_poll_secs: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -327,6 +339,8 @@ impl VaultDb {
                 keepalive_interval_secs INTEGER,
                 multiplexer TEXT,
                 multiplexer_session TEXT,
+                status_bar_enabled INTEGER NOT NULL DEFAULT 1,
+                status_poll_secs INTEGER,
                 created_at TEXT NOT NULL,
                 last_connected_at TEXT
             );
@@ -399,6 +413,13 @@ impl VaultDb {
         ensure_column(&conn, "hosts", "keepalive_interval_secs", "INTEGER")?;
         ensure_column(&conn, "hosts", "multiplexer", "TEXT")?;
         ensure_column(&conn, "hosts", "multiplexer_session", "TEXT")?;
+        ensure_column(
+            &conn,
+            "hosts",
+            "status_bar_enabled",
+            "INTEGER NOT NULL DEFAULT 1",
+        )?;
+        ensure_column(&conn, "hosts", "status_poll_secs", "INTEGER")?;
 
         let snippet_count: i64 =
             conn.query_row("SELECT COUNT(*) FROM snippets", [], |r| r.get(0))?;
@@ -626,7 +647,8 @@ impl VaultDb {
             "SELECT id, label, address, port, username, auth_method, password_enc,
                     ssh_key_id, identity_file_path, jump_host_id, proxy_command, group_id,
                     tags_json, startup_command, auto_reconnect, keepalive_interval_secs,
-                    multiplexer, multiplexer_session, created_at, last_connected_at
+                    multiplexer, multiplexer_session, status_bar_enabled, status_poll_secs,
+                    created_at, last_connected_at
              FROM hosts ORDER BY label COLLATE NOCASE ASC",
         )?;
         let rows = stmt.query_map([], |row| {
@@ -634,6 +656,7 @@ impl VaultDb {
             let tags_json: String = row.get(12)?;
             let tags: Vec<String> = serde_json::from_str(&tags_json).unwrap_or_default();
             let auto_reconnect: i64 = row.get::<_, Option<i64>>(14)?.unwrap_or(1);
+            let status_bar_enabled: i64 = row.get::<_, Option<i64>>(18)?.unwrap_or(1);
             Ok(HostSummary {
                 id: row.get(0)?,
                 label: row.get(1)?,
@@ -653,8 +676,10 @@ impl VaultDb {
                 keepalive_interval_secs: row.get(15)?,
                 multiplexer: row.get(16)?,
                 multiplexer_session: row.get(17)?,
-                created_at: row.get(18)?,
-                last_connected_at: row.get(19)?,
+                status_bar_enabled: status_bar_enabled != 0,
+                status_poll_secs: row.get(19)?,
+                created_at: row.get(20)?,
+                last_connected_at: row.get(21)?,
             })
         })?;
         let mut out = Vec::new();
@@ -673,7 +698,8 @@ impl VaultDb {
             "SELECT id, label, address, port, username, auth_method, password_enc,
                     ssh_key_id, identity_file_path, jump_host_id, proxy_command, group_id,
                     tags_json, startup_command, auto_reconnect, keepalive_interval_secs,
-                    multiplexer, multiplexer_session, created_at, last_connected_at
+                    multiplexer, multiplexer_session, status_bar_enabled, status_poll_secs,
+                    created_at, last_connected_at
              FROM hosts ORDER BY label COLLATE NOCASE ASC",
         )?;
         let rows = stmt.query_map([], |row| {
@@ -681,6 +707,7 @@ impl VaultDb {
             let tags_json: String = row.get(12)?;
             let tags: Vec<String> = serde_json::from_str(&tags_json).unwrap_or_default();
             let auto_reconnect: i64 = row.get::<_, Option<i64>>(14)?.unwrap_or(1);
+            let status_bar_enabled: i64 = row.get::<_, Option<i64>>(18)?.unwrap_or(1);
             Ok((
                 HostConfig {
                     id: row.get(0)?,
@@ -701,8 +728,10 @@ impl VaultDb {
                     keepalive_interval_secs: row.get(15)?,
                     multiplexer: row.get(16)?,
                     multiplexer_session: row.get(17)?,
-                    created_at: row.get(18)?,
-                    last_connected_at: row.get(19)?,
+                    status_bar_enabled: status_bar_enabled != 0,
+                    status_poll_secs: row.get(19)?,
+                    created_at: row.get(20)?,
+                    last_connected_at: row.get(21)?,
                 },
                 password_enc,
             ))
@@ -732,7 +761,8 @@ impl VaultDb {
                 "SELECT id, label, address, port, username, auth_method, password_enc,
                         ssh_key_id, identity_file_path, jump_host_id, proxy_command, group_id,
                         tags_json, startup_command, auto_reconnect, keepalive_interval_secs,
-                        multiplexer, multiplexer_session, created_at, last_connected_at
+                        multiplexer, multiplexer_session, status_bar_enabled, status_poll_secs,
+                        created_at, last_connected_at
                  FROM hosts WHERE id = ?1",
                 params![id],
                 |row| {
@@ -740,6 +770,7 @@ impl VaultDb {
                     let tags_json: String = row.get(12)?;
                     let tags: Vec<String> = serde_json::from_str(&tags_json).unwrap_or_default();
                     let auto_reconnect: i64 = row.get::<_, Option<i64>>(14)?.unwrap_or(1);
+                    let status_bar_enabled: i64 = row.get::<_, Option<i64>>(18)?.unwrap_or(1);
                     Ok((
                         HostConfig {
                             id: row.get(0)?,
@@ -760,8 +791,10 @@ impl VaultDb {
                             keepalive_interval_secs: row.get(15)?,
                             multiplexer: row.get(16)?,
                             multiplexer_session: row.get(17)?,
-                            created_at: row.get(18)?,
-                            last_connected_at: row.get(19)?,
+                            status_bar_enabled: status_bar_enabled != 0,
+                            status_poll_secs: row.get(19)?,
+                            created_at: row.get(20)?,
+                            last_connected_at: row.get(21)?,
                         },
                         password_enc,
                     ))
@@ -808,6 +841,8 @@ impl VaultDb {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
+        let status_bar_int: i64 = if input.status_bar_enabled { 1 } else { 0 };
+        let status_poll_secs = input.status_poll_secs.map(|v| v.clamp(2, 60));
 
         let conn = self
             .conn
@@ -818,8 +853,8 @@ impl VaultDb {
                 id, label, address, port, username, auth_method, password_enc,
                 ssh_key_id, identity_file_path, jump_host_id, proxy_command, group_id,
                 tags_json, startup_command, auto_reconnect, keepalive_interval_secs,
-                multiplexer, multiplexer_session, created_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
+                multiplexer, multiplexer_session, status_bar_enabled, status_poll_secs, created_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)
             ON CONFLICT(id) DO UPDATE SET
                 label = excluded.label,
                 address = excluded.address,
@@ -837,7 +872,9 @@ impl VaultDb {
                 auto_reconnect = excluded.auto_reconnect,
                 keepalive_interval_secs = excluded.keepalive_interval_secs,
                 multiplexer = excluded.multiplexer,
-                multiplexer_session = excluded.multiplexer_session",
+                multiplexer_session = excluded.multiplexer_session,
+                status_bar_enabled = excluded.status_bar_enabled,
+                status_poll_secs = excluded.status_poll_secs",
             params![
                 &id,
                 input.label.trim(),
@@ -857,6 +894,8 @@ impl VaultDb {
                 keepalive,
                 &multiplexer,
                 &multiplexer_session,
+                status_bar_int,
+                status_poll_secs,
                 &now
             ],
         )?;
@@ -1455,8 +1494,9 @@ impl VaultDb {
                     id, label, address, port, username, auth_method, password_enc, ssh_key_id,
                     identity_file_path, jump_host_id, proxy_command, group_id, tags_json,
                     startup_command, auto_reconnect, keepalive_interval_secs, multiplexer,
-                    multiplexer_session, created_at, last_connected_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
+                    multiplexer_session, status_bar_enabled, status_poll_secs, created_at,
+                    last_connected_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)",
                 params![
                     h.id,
                     h.label,
@@ -1476,6 +1516,8 @@ impl VaultDb {
                     h.keepalive_interval_secs,
                     h.multiplexer,
                     h.multiplexer_session,
+                    if h.status_bar_enabled { 1i64 } else { 0i64 },
+                    h.status_poll_secs,
                     h.created_at,
                     h.last_connected_at
                 ],
@@ -1736,8 +1778,9 @@ impl VaultDb {
                     id, label, address, port, username, auth_method, password_enc, ssh_key_id,
                     identity_file_path, jump_host_id, proxy_command, group_id, tags_json,
                     startup_command, auto_reconnect, keepalive_interval_secs, multiplexer,
-                    multiplexer_session, created_at, last_connected_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
+                    multiplexer_session, status_bar_enabled, status_poll_secs, created_at,
+                    last_connected_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)",
                 params![
                     h.id,
                     h.label,
@@ -1757,6 +1800,8 @@ impl VaultDb {
                     h.keepalive_interval_secs,
                     h.multiplexer,
                     h.multiplexer_session,
+                    if h.status_bar_enabled { 1i64 } else { 0i64 },
+                    h.status_poll_secs,
                     h.created_at,
                     h.last_connected_at
                 ],
@@ -1912,6 +1957,8 @@ mod tests {
                 keepalive_interval_secs: None,
                 multiplexer: None,
                 multiplexer_session: None,
+                status_bar_enabled: true,
+                status_poll_secs: None,
             })
             .unwrap();
         let summaries = db.list_host_summaries().unwrap();
@@ -1987,6 +2034,8 @@ mod tests {
                 keepalive_interval_secs: Some(20),
                 multiplexer: Some("tmux".into()),
                 multiplexer_session: Some("work".into()),
+                status_bar_enabled: false,
+                status_poll_secs: Some(5),
             })
             .unwrap();
         assert_eq!(

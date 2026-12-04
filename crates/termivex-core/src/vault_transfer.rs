@@ -230,6 +230,8 @@ mod tests {
                 keepalive_interval_secs: None,
                 multiplexer: None,
                 multiplexer_session: None,
+                status_bar_enabled: true,
+                status_poll_secs: None,
             })
             .unwrap();
         let host = db
@@ -252,6 +254,8 @@ mod tests {
                 keepalive_interval_secs: Some(15),
                 multiplexer: Some("tmux".into()),
                 multiplexer_session: Some("dev".into()),
+                status_bar_enabled: true,
+                status_poll_secs: None,
             })
             .unwrap();
         db.save_port_forward(PortForwardInput {

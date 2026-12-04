@@ -119,6 +119,14 @@ struct ActiveSshSession {
     user_closed: Arc<AtomicBool>,
 }
 
+/// Result of running a non-interactive exec command over a separate channel of a live SSH session.
+#[derive(Debug, Clone)]
+pub struct ExecOutput {
+    pub stdout: String,
+    pub stderr: String,
+    pub exit_code: Option<u32>,
+}
+
 /// Shared handle of a live SSH terminal session (Files panel opens SFTP/exec on it).
 pub type SessionHandle = Arc<tokio::sync::Mutex<Handle<ClientHandler>>>;
 
@@ -506,6 +514,70 @@ impl SshManager {
             .await
             .map_err(|e| AppError::Ssh(format!("Failed to resize SSH PTY: {e}")))?;
         Ok(())
+    }
+
+    /// Run a non-interactive command over an independent exec channel on an existing live SSH session.
+    /// Does not interfere with the interactive PTY channel or scrollback.
+    pub async fn exec_on_session(
+        &self,
+        session_id: &str,
+        command: &str,
+        timeout: Duration,
+    ) -> AppResult<ExecOutput> {
+        let handle = {
+            let guard = self
+                .sessions
+                .lock()
+                .map_err(|_| AppError::Ssh("SSH session table lock poisoned".into()))?;
+            guard
+                .get(session_id)
+                .map(|s| s.handle.clone())
+                .ok_or_else(|| AppError::NotFound(format!("SSH session {session_id} not found")))?
+        };
+
+        let mut ch = tokio::time::timeout(timeout, async {
+            let h = handle.lock().await;
+            h.channel_open_session().await
+        })
+        .await
+        .map_err(|_| AppError::Ssh("Timed out opening SSH exec channel".into()))?
+        .map_err(|e| AppError::Ssh(format!("Could not open SSH exec channel: {e}")))?;
+
+        let exec_res = tokio::time::timeout(timeout, async {
+            ch.exec(true, command)
+                .await
+                .map_err(|e| AppError::Ssh(format!("SSH exec failed: {e}")))?;
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            let mut exit_code: Option<u32> = None;
+            while let Some(msg) = ch.wait().await {
+                match msg {
+                    ChannelMsg::Data { data } => {
+                        if stdout.len() < 1024 * 1024 {
+                            stdout.extend_from_slice(&data);
+                        }
+                    }
+                    ChannelMsg::ExtendedData { data, ext } => {
+                        if ext == 1 && stderr.len() < 256 * 1024 {
+                            stderr.extend_from_slice(&data);
+                        }
+                    }
+                    ChannelMsg::ExitStatus { exit_status } => exit_code = Some(exit_status),
+                    ChannelMsg::Close => break,
+                    _ => {}
+                }
+            }
+            let _ = ch.close().await;
+            Ok::<ExecOutput, AppError>(ExecOutput {
+                stdout: String::from_utf8_lossy(&stdout).to_string(),
+                stderr: String::from_utf8_lossy(&stderr).to_string(),
+                exit_code,
+            })
+        })
+        .await
+        .map_err(|_| AppError::Ssh("SSH exec command timed out".into()))??;
+
+        Ok(exec_res)
     }
 
     pub async fn close_session(&self, session_id: &str) -> AppResult<()> {
