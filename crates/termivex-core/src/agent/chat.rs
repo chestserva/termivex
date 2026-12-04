@@ -1552,6 +1552,23 @@ fn build_effective_structured_prompt(req: &AgentChatTurnRequest) -> String {
     prompt
 }
 
+/// Events from an ACP `session/update` that belong to the current turn.
+///
+/// `session/load` makes the agent replay the entire conversation as `session/update`
+/// notifications *before* it answers the load request (ACP spec; verified on omp 19.4.3).
+/// Until our prompt has been sent, that replay is history the UI already shows, so only
+/// catalog updates (slash commands) are kept.
+pub fn acp_turn_events(val: &Value, prompt_sent: bool) -> Vec<AgentChatEvent> {
+    let events = parse_acp_session_update(val);
+    if prompt_sent {
+        return events;
+    }
+    events
+        .into_iter()
+        .filter(|e| matches!(e, AgentChatEvent::CommandsUpdate(_)))
+        .collect()
+}
+
 /// Parse a single ACP JSON-RPC notification (`session/update`) into `AgentChatEvent`s.
 pub fn parse_acp_session_update(val: &Value) -> Vec<AgentChatEvent> {
     let mut out = Vec::new();
@@ -1861,7 +1878,7 @@ async fn run_acp_chat_turn(
                 }
 
                 if val.get("method").and_then(Value::as_str) == Some("session/update") {
-                    for ev in parse_acp_session_update(&val) {
+                    for ev in acp_turn_events(&val, prompt_sent) {
                         let _ = ev_tx.send(ev);
                     }
                     continue;
@@ -3632,6 +3649,35 @@ mod tests {
         assert!(matches!(
             acp_permission_route(&exec, AgentPermissionMode::FullAccess),
             PermissionRoute::Reply(_)
+        ));
+    }
+
+    #[test]
+    fn acp_session_load_history_replay_is_not_shown_as_the_new_answer() {
+        // Shapes captured from `omp --mode acp` session/load replay (omp 19.4.3).
+        let old_answer: Value = serde_json::from_str(
+            r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"10 host, semuanya read-only"}}}}"#,
+        )
+        .unwrap();
+        let old_thought: Value = serde_json::from_str(
+            r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"User wants tvx hosts"}}}}"#,
+        )
+        .unwrap();
+        let commands: Value = serde_json::from_str(
+            r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"available_commands_update","availableCommands":[{"name":"compact","description":"Compact"}]}}}"#,
+        )
+        .unwrap();
+
+        assert!(acp_turn_events(&old_answer, false).is_empty());
+        assert!(acp_turn_events(&old_thought, false).is_empty());
+        assert!(matches!(
+            acp_turn_events(&commands, false).as_slice(),
+            [AgentChatEvent::CommandsUpdate(_)]
+        ));
+        // After our prompt is sent the same chunks are the live answer.
+        assert!(matches!(
+            acp_turn_events(&old_answer, true).as_slice(),
+            [AgentChatEvent::TextDelta(t)] if t.contains("10 host")
         ));
     }
 }
