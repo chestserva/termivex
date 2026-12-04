@@ -24,12 +24,12 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Textarea;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::text::{TextView, TextViewStyle};
-use gpui_kit::component::{Disableable as _, Icon, Sizable as _};
+use gpui_kit::component::{Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     AnyElement, App, Context, FontWeight, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, PathPromptOptions, SharedString, StatefulInteractiveElement, StyleRefinement,
-    Styled, Window, div, img, px,
+    ParentElement, PathBuilder, PathPromptOptions, SharedString, StatefulInteractiveElement,
+    StyleRefinement, Styled, Window, canvas, div, img, point, px,
 };
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -37,6 +37,9 @@ use std::time::Duration;
 use termivex_core::agent::chat::{
     AgentChatEvent, AgentChatTurnRequest, AgentEffortLevel, AgentPermissionMode,
     HarnessModelOption, default_model_entry, discover_harness_models, spawn_chat_turn,
+};
+use termivex_core::agent::commands::mcp::{
+    McpServerStatus, discover_mcp_servers, toggle_mcp_server,
 };
 use termivex_core::agent::commands::probe::{
     CatalogCacheKey, DEFAULT_PROBE_TIMEOUT, ProbeRequest, discover_command_catalog,
@@ -642,6 +645,9 @@ impl TermivexApp {
             HostAction::NewChat | HostAction::ClearChat => {
                 self.start_new_agent_thread(cx);
             }
+            HostAction::OpenMcpPanel => {
+                self.open_mcp_servers_panel(cx);
+            }
             HostAction::StopTurn => {
                 self.cancel_active_agent_chat_turn(cx);
             }
@@ -782,6 +788,96 @@ impl TermivexApp {
                 cx.notify();
             }
         }
+    }
+
+    pub fn open_mcp_servers_panel(&mut self, cx: &mut Context<Self>) {
+        self.agent_drawer.open_popover = None;
+        self.agent_drawer.mcp_panel_open = true;
+        self.agent_drawer.mcp_loading = true;
+        let hid = self.resolve_active_drawer_harness_id();
+        let bin_path = self
+            .available_agent_harnesses()
+            .into_iter()
+            .find(|(id, _, _)| id == &hid)
+            .map(|(_, _, b)| PathBuf::from(b));
+        let cwd = self.active_local_cwd().map(PathBuf::from);
+        let rt = self.rt.clone();
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn_blocking(move || {
+                    discover_mcp_servers(
+                        &hid,
+                        bin_path.as_deref(),
+                        cwd.as_deref(),
+                        DEFAULT_PROBE_TIMEOUT,
+                    )
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.agent_drawer.mcp_loading = false;
+                if let Ok(servers) = res {
+                    this.agent_drawer.mcp_servers = servers;
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn toggle_mcp_server_entry(
+        &mut self,
+        server_name: String,
+        new_enabled: bool,
+        cx: &mut Context<Self>,
+    ) {
+        // Optimistic immediate UI update for crisp switch feedback
+        if let Some(srv) = self
+            .agent_drawer
+            .mcp_servers
+            .iter_mut()
+            .find(|s| s.name == server_name)
+        {
+            srv.enabled = new_enabled;
+            srv.status = if new_enabled {
+                McpServerStatus::Pending
+            } else {
+                McpServerStatus::Disabled
+            };
+        }
+        cx.notify();
+
+        let hid = self.resolve_active_drawer_harness_id();
+        let bin_path = self
+            .available_agent_harnesses()
+            .into_iter()
+            .find(|(id, _, _)| id == &hid)
+            .map(|(_, _, b)| PathBuf::from(b));
+        let cwd = self.active_local_cwd().map(PathBuf::from);
+        let rt = self.rt.clone();
+
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn_blocking(move || {
+                    toggle_mcp_server(
+                        &hid,
+                        bin_path.as_deref(),
+                        cwd.as_deref(),
+                        &server_name,
+                        new_enabled,
+                        DEFAULT_PROBE_TIMEOUT,
+                    )
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if let Ok(Some(servers)) = res {
+                    this.agent_drawer.mcp_servers = servers;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     pub fn cancel_active_agent_chat_turn(&mut self, cx: &mut Context<Self>) {
@@ -2433,30 +2529,28 @@ impl TermivexApp {
                                     )
                             }),
                     )
-                    // Right group: Model + Effort pill, Context % pill, Send/Stop round button
+                    // Right group: sleek borderless Model + Effort, generous spacing, Orca circular Context ring, and round Send/Stop button
                     .child(
                         div()
                             .flex()
                             .flex_row()
                             .items_center()
-                            .gap_1p5()
+                            .gap_2p5()
                             .child(
                                 div()
                                     .id("composer-model-effort-btn")
                                     .flex()
                                     .flex_row()
                                     .items_center()
-                                    .gap_1()
+                                    .gap_1p5()
                                     .h(px(28.))
-                                    .px_2p5()
+                                    .px_2()
                                     .rounded_md()
                                     .bg(if open_popover == Some(AgentDrawerPopover::ModelEffort) {
                                         theme::c(RAISED)
                                     } else {
-                                        theme::c(CHROME)
+                                        theme::c(SURFACE)
                                     })
-                                    .border_1()
-                                    .border_color(theme::c(LINE))
                                     .cursor_pointer()
                                     .hover(|d| d.bg(theme::c(RAISED)))
                                     .on_click(cx.listener(|this, _, _, cx| {
@@ -2474,7 +2568,7 @@ impl TermivexApp {
                                     }))
                                     .child(
                                         div()
-                                            .max_w(px(120.))
+                                            .max_w(px(136.))
                                             .text_xs()
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(theme::c(FG))
@@ -2489,24 +2583,21 @@ impl TermivexApp {
                                     )
                                     .child(theme::icon(IconName::ChevronDown, 12.0, MUTED)),
                             )
-                            // Context Meter Pill
+                            // Orca-style Circular Progress Ring Context Indicator (no text percentage!)
                             .child(
                                 div()
                                     .id("composer-context-btn")
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap_1()
+                                    .w(px(28.))
                                     .h(px(28.))
-                                    .px_2()
-                                    .rounded_md()
+                                    .rounded_full()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
                                     .bg(if open_popover == Some(AgentDrawerPopover::ContextInfo) {
                                         theme::c(RAISED)
                                     } else {
-                                        theme::c(CHROME)
+                                        theme::c(SURFACE)
                                     })
-                                    .border_1()
-                                    .border_color(theme::c(LINE))
                                     .cursor_pointer()
                                     .hover(|d| d.bg(theme::c(RAISED)))
                                     .on_click(cx.listener(|this, _, _, cx| {
@@ -2520,51 +2611,54 @@ impl TermivexApp {
                                             };
                                         cx.notify();
                                     }))
-                                    .child(div().w(px(7.)).h(px(7.)).rounded_full().bg(theme::c(
-                                        if context_window == 0 {
-                                            MUTED
-                                        } else if ctx_pct >= 80 {
-                                            DANGER
-                                        } else if ctx_pct >= 50 {
-                                            WARN
-                                        } else {
-                                            OK
-                                        },
-                                    )))
-                                    .child(
-                                        div()
-                                            .font_family(theme::mono_font())
-                                            .text_xs()
-                                            .text_color(theme::c(SOFT))
-                                            .child(if context_window > 0 {
-                                                format!("{ctx_pct}%")
-                                            } else if input_tokens > 0 {
-                                                format_compact_tokens(input_tokens)
-                                            } else {
-                                                "--".to_string()
-                                            }),
-                                    ),
+                                    .child(render_context_ring(
+                                        ctx_pct,
+                                        context_window > 0 && input_tokens > 0,
+                                    )),
                             )
-                            // Primary Send / Stop Button
+                            // Orca-style Round Circular Send / Stop Button (adapted to Termivex accent palette)
                             .child(if is_streaming {
-                                Button::new("drawer-stop-turn")
-                                    .danger()
-                                    .hd_icon()
-                                    .icon(Icon::new(IconName::Square))
-                                    .tooltip("Stop generation")
+                                div()
+                                    .id("drawer-stop-turn")
+                                    .w(px(30.))
+                                    .h(px(30.))
+                                    .rounded_full()
+                                    .bg(theme::c(DANGER))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .hover(|d| d.bg(theme::c(DANGER_SOFT)))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.cancel_active_agent_chat_turn(cx);
                                     }))
+                                    .child(theme::icon(IconName::Square, 11.0, FG))
                             } else {
-                                Button::new("drawer-send-turn")
-                                    .primary()
-                                    .hd_icon()
-                                    .disabled(!has_binary)
-                                    .icon(Icon::new(IconName::ArrowUp))
-                                    .tooltip("Send message")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.submit_agent_drawer_composer(window, cx);
-                                    }))
+                                div()
+                                    .id("drawer-send-turn")
+                                    .w(px(30.))
+                                    .h(px(30.))
+                                    .rounded_full()
+                                    .bg(if has_binary {
+                                        theme::c(ACCENT)
+                                    } else {
+                                        theme::c(RAISED)
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .when(has_binary, |d| {
+                                        d.cursor_pointer()
+                                            .hover(|h| h.bg(theme::c(ACCENT_SOFT)))
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.submit_agent_drawer_composer(window, cx);
+                                            }))
+                                    })
+                                    .child(theme::icon(
+                                        IconName::ArrowUp,
+                                        15.0,
+                                        if has_binary { FG } else { MUTED },
+                                    ))
                             }),
                     ),
             );
@@ -2642,6 +2736,7 @@ impl TermivexApp {
         let _ = context_label;
 
         let slash_picker = self.render_slash_command_picker(harness_name, content_max_w, cx);
+        let mcp_panel = self.render_mcp_servers_panel(content_max_w, cx);
 
         div()
             .relative()
@@ -2659,10 +2754,367 @@ impl TermivexApp {
                     .px_3p5()
                     .pb_3()
                     .pt_1()
+                    .children(mcp_panel)
                     .children(slash_picker)
                     .child(composer_card)
                     .child(footer_strip),
             )
+    }
+
+    /// Orca-style `/mcp` Live MCP Servers Panel anchored right above the composer card.
+    fn render_mcp_servers_panel(
+        &self,
+        content_max_w: f32,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if !self.agent_drawer.mcp_panel_open {
+            return None;
+        }
+        let servers = &self.agent_drawer.mcp_servers;
+        let loading = self.agent_drawer.mcp_loading;
+
+        let connected_n = servers
+            .iter()
+            .filter(|s| s.status == McpServerStatus::Connected)
+            .count();
+        let needs_auth_n = servers
+            .iter()
+            .filter(|s| s.status == McpServerStatus::NeedsAuth)
+            .count();
+        let failed_n = servers
+            .iter()
+            .filter(|s| s.status == McpServerStatus::Failed)
+            .count();
+        let configured_n = servers
+            .iter()
+            .filter(|s| s.status == McpServerStatus::Configured)
+            .count();
+
+        let mut rows: Vec<AnyElement> = Vec::new();
+        let mut last_scope: Option<String> = None;
+
+        for (idx, srv) in servers.iter().enumerate() {
+            let scope_upper = srv.scope.to_ascii_uppercase();
+            if last_scope.as_deref() != Some(scope_upper.as_str()) {
+                last_scope = Some(scope_upper.clone());
+                rows.push(
+                    div()
+                        .px_3p5()
+                        .pt_2()
+                        .pb_1()
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::c(MUTED))
+                        .child(scope_upper)
+                        .into_any_element(),
+                );
+            }
+
+            let dot_color = match srv.status {
+                McpServerStatus::Connected => OK,
+                McpServerStatus::NeedsAuth | McpServerStatus::Pending => WARN,
+                McpServerStatus::Failed => DANGER,
+                McpServerStatus::Disabled | McpServerStatus::Configured => MUTED,
+            };
+
+            let detail_text = match srv.status {
+                McpServerStatus::Connected => match srv.tool_count {
+                    Some(1) => "1 tool".to_string(),
+                    Some(n) => format!("{n} tools"),
+                    None => "connected".to_string(),
+                },
+                McpServerStatus::NeedsAuth => "needs sign-in".to_string(),
+                McpServerStatus::Failed => {
+                    srv.error.clone().unwrap_or_else(|| "failed".to_string())
+                }
+                McpServerStatus::Disabled => "disabled".to_string(),
+                McpServerStatus::Pending => "connecting…".to_string(),
+                McpServerStatus::Configured => "configured".to_string(),
+            };
+            let detail_color = match srv.status {
+                McpServerStatus::NeedsAuth => WARN_SOFT,
+                McpServerStatus::Failed => DANGER_SOFT,
+                _ => MUTED,
+            };
+
+            let srv_name = srv.name.clone();
+            let is_on = srv.enabled;
+
+            rows.push(
+                div()
+                    .id(SharedString::from(format!("mcp-srv-{idx}")))
+                    .w_full()
+                    .px_3p5()
+                    .py_2()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .hover(|h| h.bg(theme::hsla(RAISED).opacity(0.6)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2p5()
+                            .child(
+                                div()
+                                    .w(px(7.5))
+                                    .h(px(7.5))
+                                    .rounded_full()
+                                    .flex_shrink_0()
+                                    .bg(theme::c(dot_color)),
+                            )
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(if is_on { theme::c(FG) } else { theme::c(MUTED) })
+                                    .truncate()
+                                    .child(srv.name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme::c(detail_color))
+                                    .truncate()
+                                    .child(detail_text),
+                            ),
+                    )
+                    // Orca-style Pill Toggle Switch
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("mcp-toggle-{idx}")))
+                            .w(px(34.))
+                            .h(px(19.))
+                            .p(px(2.))
+                            .rounded_full()
+                            .flex_shrink_0()
+                            .bg(if is_on {
+                                theme::c(FG)
+                            } else {
+                                theme::c(RAISED)
+                            })
+                            .border_1()
+                            .border_color(if is_on {
+                                theme::c(FG)
+                            } else {
+                                theme::c(LINE_STRONG)
+                            })
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_end()
+                            .when(!is_on, |d| d.justify_start())
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.toggle_mcp_server_entry(srv_name.clone(), !is_on, cx);
+                            }))
+                            .child(div().w(px(13.)).h(px(13.)).rounded_full().bg(if is_on {
+                                theme::c(CHROME)
+                            } else {
+                                theme::c(MUTED)
+                            })),
+                    )
+                    .into_any_element(),
+            );
+        }
+
+        Some(
+            div()
+                .id("mcp-servers-panel")
+                .w_full()
+                .max_w(px(content_max_w))
+                .mx_auto()
+                .mb_2()
+                .rounded_xl()
+                .bg(theme::c(SURFACE))
+                .border_1()
+                .border_color(theme::c(LINE_STRONG))
+                .shadow_lg()
+                .flex()
+                .flex_col()
+                .overflow_hidden()
+                // Header: "MCP servers · 24 connected · 1 needs sign-in · 2 failed" + Close X
+                .child(
+                    div()
+                        .px_3p5()
+                        .py_2p5()
+                        .border_b_1()
+                        .border_color(theme::c(LINE))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_row()
+                                .flex_wrap()
+                                .items_center()
+                                .gap_1p5()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme::c(FG))
+                                        .child("MCP servers"),
+                                )
+                                .when(loading, |d| {
+                                    d.child(Spinner::new().xsmall().color(theme::hsla(MUTED)))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme::c(MUTED))
+                                                .child("Loading…"),
+                                        )
+                                })
+                                .when(!loading && connected_n > 0, |d| {
+                                    d.child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme::c(MUTED))
+                                            .child(format!("· {connected_n} connected")),
+                                    )
+                                })
+                                .when(!loading && configured_n > 0 && connected_n == 0, |d| {
+                                    d.child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme::c(MUTED))
+                                            .child(format!("· {configured_n} configured")),
+                                    )
+                                })
+                                .when(!loading && needs_auth_n > 0, |d| {
+                                    d.child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme::c(WARN_SOFT))
+                                            .child(format!("· {needs_auth_n} needs sign-in")),
+                                    )
+                                })
+                                .when(!loading && failed_n > 0, |d| {
+                                    d.child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme::c(MUTED))
+                                            .child(format!("· {failed_n} failed")),
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .id("mcp-panel-refresh")
+                                        .w(px(24.))
+                                        .h(px(24.))
+                                        .rounded_md()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor_pointer()
+                                        .hover(|h| h.bg(theme::c(RAISED)))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.open_mcp_servers_panel(cx);
+                                        }))
+                                        .child(theme::icon(IconName::RefreshCw, 12.0, MUTED)),
+                                )
+                                .child(
+                                    div()
+                                        .id("mcp-panel-close")
+                                        .w(px(24.))
+                                        .h(px(24.))
+                                        .rounded_md()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor_pointer()
+                                        .hover(|h| h.bg(theme::c(RAISED)))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.agent_drawer.mcp_panel_open = false;
+                                            cx.notify();
+                                        }))
+                                        .child(theme::icon(IconName::X, 13.0, MUTED)),
+                                ),
+                        ),
+                )
+                // Scrollable Server List
+                .child(
+                    div()
+                        .relative()
+                        .w_full()
+                        .max_h(px(280.))
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .id("mcp-panel-list-scroll")
+                                .track_scroll(&self.agent_drawer.mcp_scroll)
+                                .w_full()
+                                .max_h(px(280.))
+                                .overflow_y_scroll()
+                                .py_1()
+                                .pr_3()
+                                .flex()
+                                .flex_col()
+                                .when(!loading && servers.is_empty(), |d| {
+                                    d.child(
+                                        div()
+                                            .px_3p5()
+                                            .py_4()
+                                            .text_xs()
+                                            .text_color(theme::c(MUTED))
+                                            .child("No MCP servers found for this harness."),
+                                    )
+                                })
+                                .children(rows),
+                        )
+                        .child(
+                            Scrollbar::vertical(&self.agent_drawer.mcp_scroll)
+                                .mode(ScrollbarMode::Always),
+                        ),
+                )
+                // Footer: "Manage MCP servers ↗"
+                .child(
+                    div()
+                        .id("mcp-panel-manage-link")
+                        .px_3p5()
+                        .py_2()
+                        .border_t_1()
+                        .border_color(theme::c(LINE))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_1p5()
+                        .text_xs()
+                        .text_color(theme::c(MUTED))
+                        .cursor_pointer()
+                        .hover(|h| {
+                            h.text_color(theme::c(FG))
+                                .bg(theme::hsla(RAISED).opacity(0.4))
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.agent_drawer.mcp_panel_open = false;
+                            this.agent_drawer.full_screen = false;
+                            this.active_tab_id = None;
+                            this.active_section = crate::app_models::NavSection::Agents;
+                            this.agents_sub_tab = crate::app_models::AgentsSubTab::Hub;
+                            cx.notify();
+                        }))
+                        .child("Manage MCP servers ↗"),
+                )
+                .into_any_element(),
+        )
     }
 
     /// Orca-style shared Slash Command Picker anchored directly above the composer card.
@@ -3243,7 +3695,7 @@ impl TermivexApp {
     /// Context Window & Token Usage Popover.
     fn render_context_info_popover(
         &self,
-        context_label: &str,
+        _context_label: &str,
         input_tokens: u64,
         output_tokens: u64,
         context_window: u64,
@@ -3331,16 +3783,6 @@ impl TermivexApp {
                     .text_xs()
                     .text_color(theme::c(MUTED))
                     .child("Estimated from the last response."),
-            )
-            .child(
-                div()
-                    .pt_1p5()
-                    .border_t_1()
-                    .border_color(theme::c(LINE))
-                    .text_xs()
-                    .text_color(theme::c(MUTED))
-                    .whitespace_normal()
-                    .child(format!("Target: {context_label}")),
             )
             .into_any_element()
     }
@@ -4319,6 +4761,74 @@ fn summarize_tool_activity(
         .map(|t| t.summary.clone());
 
     (icon, sentence, detail)
+}
+
+/// GPU-rendered Orca-style circular progress ring for the composer Context Window button.
+fn render_context_ring(ctx_pct: u64, has_usage: bool) -> AnyElement {
+    let track_color = theme::hsla(MUTED).opacity(0.34);
+    let fill_color = if ctx_pct >= 80 {
+        theme::hsla(DANGER_SOFT)
+    } else if ctx_pct >= 50 {
+        theme::hsla(WARN_SOFT)
+    } else {
+        theme::hsla(FG).opacity(0.88)
+    };
+    let ratio = if has_usage {
+        (ctx_pct as f32 / 100.0).clamp(0.06, 1.0)
+    } else {
+        0.0
+    };
+
+    canvas(
+        move |_, _, _| {},
+        move |bounds, _, window, _| {
+            let center = bounds.center();
+            let cx: f32 = center.x.into();
+            let cy: f32 = center.y.into();
+            let r = 6.8_f32;
+            let stroke_w = px(2.1);
+
+            // 1. Background circular track (full 360°)
+            let mut track = PathBuilder::stroke(stroke_w);
+            let steps = 40usize;
+            for i in 0..=steps {
+                let theta = -std::f32::consts::FRAC_PI_2
+                    + (i as f32 / steps as f32) * std::f32::consts::TAU;
+                let p = point(px(cx + r * theta.cos()), px(cy + r * theta.sin()));
+                if i == 0 {
+                    track.move_to(p);
+                } else {
+                    track.line_to(p);
+                }
+            }
+            if let Ok(path) = track.build() {
+                window.paint_path(path, track_color);
+            }
+
+            // 2. Foreground clockwise progress arc from 12 o'clock
+            if ratio > 0.0 {
+                let mut arc = PathBuilder::stroke(stroke_w);
+                let arc_steps = ((steps as f32 * ratio).ceil() as usize).max(4);
+                let sweep = ratio * std::f32::consts::TAU;
+                for i in 0..=arc_steps {
+                    let theta =
+                        -std::f32::consts::FRAC_PI_2 + (i as f32 / arc_steps as f32) * sweep;
+                    let p = point(px(cx + r * theta.cos()), px(cy + r * theta.sin()));
+                    if i == 0 {
+                        arc.move_to(p);
+                    } else {
+                        arc.line_to(p);
+                    }
+                }
+                if let Ok(path) = arc.build() {
+                    window.paint_path(path, fill_color);
+                }
+            }
+        },
+    )
+    .w(px(18.))
+    .h(px(18.))
+    .into_any_element()
 }
 
 fn format_compact_tokens(n: u64) -> String {

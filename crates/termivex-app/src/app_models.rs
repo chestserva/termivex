@@ -9,6 +9,7 @@ use std::time::Instant;
 use termivex_core::agent::AgentApprovalPrompt;
 use termivex_core::agent::chat::{AgentEffortLevel, AgentPermissionMode, HarnessModelOption};
 use termivex_core::agent::commands::CommandCatalog;
+use termivex_core::agent::commands::mcp::McpServerInfo;
 use termivex_core::agent::commands::probe::CatalogCache;
 use termivex_core::events::{AuthInputPrompt, HostKeyPrompt};
 use termivex_core::pane_tree::{BroadcastState, PaneNode, SplitAxis};
@@ -621,6 +622,10 @@ pub struct AgentDrawerState {
     pub slash_picker_dismissed_for: Option<String>,
     pub slash_picker_selected: usize,
     pub slash_picker_scroll: ScrollHandle,
+    pub mcp_panel_open: bool,
+    pub mcp_servers: Vec<McpServerInfo>,
+    pub mcp_loading: bool,
+    pub mcp_scroll: ScrollHandle,
     pub attachments: Vec<std::path::PathBuf>,
     pub open_popover: Option<AgentDrawerPopover>,
     pub threads: Vec<AgentChatThread>,

@@ -5,6 +5,7 @@
 //! (`agents/harnesses.toml` `[harnesses.commands]`), inspired by Orca's native-chat command
 //! catalog (MIT license, `github.com/stablyai/orca`).
 
+pub mod mcp;
 pub mod probe;
 pub mod routing;
 pub mod skills;
@@ -34,6 +35,7 @@ pub enum HostAction {
     ModelPicker(Option<String>),
     SetEffort(Option<String>),
     SetPlanMode(Option<String>),
+    OpenMcpPanel,
     StopTurn,
     ShowHosts,
     OpenAccess,
@@ -230,6 +232,12 @@ pub fn build_host_commands(profile: &CommandProfile) -> Vec<SlashCommand> {
             "Switch permission mode (ask, accept-edits, full-access)",
             Some("[ask|accept-edits|full]"),
             HostAction::SetPlanMode(None),
+        ),
+        (
+            "mcp",
+            "Inspect and toggle connected MCP servers",
+            None,
+            HostAction::OpenMcpPanel,
         ),
         (
             "stop",

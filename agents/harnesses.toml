@@ -129,7 +129,7 @@ skill_roots_project = [".claude/skills"]
 skips_shared_skill_roots = true
 keep_scanned_skills = false
 expands_slash_from_text = true
-host_commands = ["new", "clear", "model", "effort", "plan", "stop", "hosts", "access", "audit", "kill"]
+host_commands = ["new", "clear", "model", "effort", "plan", "mcp", "stop", "hosts", "access", "audit", "kill"]
 
 # ---------------------------------------------------------------------------
 
@@ -233,7 +233,7 @@ skips_shared_skill_roots = false
 keep_scanned_skills = true
 expands_slash_from_text = false
 text_driven_commands = ["goal"]
-host_commands = ["new", "clear", "model", "effort", "plan", "stop", "hosts", "access", "audit", "kill"]
+host_commands = ["new", "clear", "model", "effort", "plan", "mcp", "stop", "hosts", "access", "audit", "kill"]
 
 # ---------------------------------------------------------------------------
 
@@ -365,7 +365,7 @@ reads_skill_roots_of = ["claude-code"]
 skips_shared_skill_roots = false
 keep_scanned_skills = true
 expands_slash_from_text = true
-host_commands = ["new", "clear", "model", "effort", "plan", "stop", "hosts", "access", "audit", "kill"]
+host_commands = ["new", "clear", "model", "effort", "plan", "mcp", "stop", "hosts", "access", "audit", "kill"]
 
 # ---------------------------------------------------------------------------
 
@@ -595,7 +595,7 @@ skill_roots_project = [".omp/skills"]
 skips_shared_skill_roots = false
 keep_scanned_skills = false
 expands_slash_from_text = false
-host_commands = ["new", "clear", "model", "effort", "plan", "stop", "hosts", "access", "audit", "kill"]
+host_commands = ["new", "clear", "model", "effort", "plan", "mcp", "stop", "hosts", "access", "audit", "kill"]
 
 # ---------------------------------------------------------------------------
 
@@ -691,4 +691,4 @@ skill_roots_project = [".gemini/skills"]
 skips_shared_skill_roots = false
 keep_scanned_skills = true
 expands_slash_from_text = true
-host_commands = ["new", "clear", "model", "effort", "plan", "stop", "hosts", "access", "audit", "kill"]
+host_commands = ["new", "clear", "model", "effort", "plan", "mcp", "stop", "hosts", "access", "audit", "kill"]

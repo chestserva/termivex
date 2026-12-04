@@ -402,6 +402,10 @@ fn routing_table_covers_every_case() {
         RoutedCommand::Host(HostAction::ShowHosts)
     );
     assert_eq!(
+        route_submitted_input("/mcp", &catalog),
+        RoutedCommand::Host(HostAction::OpenMcpPanel)
+    );
+    assert_eq!(
         route_submitted_input("/effort high", &catalog),
         RoutedCommand::Host(HostAction::SetEffort(Some("high".into())))
     );
@@ -540,6 +544,76 @@ fn probe_enforces_timeout_and_leaves_no_orphan_processes() {
     );
     assert!(!marker_file.exists());
     let _ = fs::remove_dir_all(marker_file.parent().unwrap());
+}
+
+#[test]
+fn parses_claude_mcp_status_and_config_fallback() {
+    use termivex_core::agent::commands::mcp::{
+        McpServerStatus, parse_claude_mcp_status_line, read_config_mcp_servers,
+    };
+
+    let line = serde_json::json!({
+        "type": "control_response",
+        "response": {
+            "subtype": "success",
+            "request_id": "tvx-mcp-status",
+            "response": {
+                "mcpServers": [
+                    {
+                        "name": "sonarqube",
+                        "status": "connected",
+                        "scope": "user",
+                        "transport": "stdio",
+                        "tools": [{"name": "t1"}, {"name": "t2"}]
+                    },
+                    {
+                        "name": "linear",
+                        "status": "needs-auth",
+                        "scope": "user"
+                    },
+                    {
+                        "name": "broken",
+                        "status": "failed",
+                        "scope": "project",
+                        "error": "connection refused"
+                    },
+                    {
+                        "name": "muted",
+                        "status": "disabled",
+                        "scope": "user"
+                    }
+                ]
+            }
+        }
+    })
+    .to_string();
+
+    let servers = parse_claude_mcp_status_line(&line, Some("tvx-mcp-status"))
+        .expect("parsed mcp_status response");
+    assert_eq!(servers.len(), 4);
+    assert_eq!(servers[0].name, "sonarqube");
+    assert_eq!(servers[0].status, McpServerStatus::Connected);
+    assert_eq!(servers[0].tool_count, Some(2));
+    assert!(servers[0].enabled);
+
+    assert_eq!(servers[1].status, McpServerStatus::NeedsAuth);
+    assert_eq!(servers[2].status, McpServerStatus::Failed);
+    assert_eq!(servers[2].error.as_deref(), Some("connection refused"));
+    assert_eq!(servers[3].status, McpServerStatus::Disabled);
+    assert!(!servers[3].enabled);
+
+    // Config fallback test for `.mcp.json`
+    let root = temp_test_dir("mcp-cfg");
+    fs::write(
+        root.join(".mcp.json"),
+        r#"{"mcpServers":{"codegraph":{"type":"stdio","command":"cg"}}}"#,
+    )
+    .unwrap();
+    let cfg_servers = read_config_mcp_servers("claude-code", None, Some(&root));
+    assert_eq!(cfg_servers.len(), 1);
+    assert_eq!(cfg_servers[0].name, "codegraph");
+    assert_eq!(cfg_servers[0].scope, "project");
+    let _ = fs::remove_dir_all(&root);
 }
 
 #[test]

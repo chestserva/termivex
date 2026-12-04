@@ -201,6 +201,7 @@ fn default_host_commands() -> Vec<String> {
         "model".into(),
         "effort".into(),
         "plan".into(),
+        "mcp".into(),
         "stop".into(),
         "hosts".into(),
         "access".into(),

@@ -144,7 +144,7 @@ impl TermivexApp {
             cx.new(|cx| InputState::new(window, cx).placeholder("e.g. staging, web"));
         let agent_drawer_composer = cx.new(|cx| {
             TextareaState::new(window, cx)
-                .placeholder("Ask anything, attach files, or manage SSH hosts…")
+                .placeholder("Ask anything, @ to mention files, / for commands")
         });
         let agent_model_search =
             cx.new(|cx| InputState::new(window, cx).placeholder("Search models..."));
@@ -219,6 +219,11 @@ impl TermivexApp {
             if ks.key.eq_ignore_ascii_case("escape") {
                 let handled = app.update(cx, |this, cx| {
                     if this.dismiss_slash_picker_if_open(cx) {
+                        return true;
+                    }
+                    if this.agent_drawer.mcp_panel_open {
+                        this.agent_drawer.mcp_panel_open = false;
+                        cx.notify();
                         return true;
                     }
                     if this.agent_drawer.open_popover.is_some() {
@@ -532,6 +537,10 @@ impl TermivexApp {
                 slash_picker_dismissed_for: None,
                 slash_picker_selected: 0,
                 slash_picker_scroll: ScrollHandle::new(),
+                mcp_panel_open: false,
+                mcp_servers: Vec::new(),
+                mcp_loading: false,
+                mcp_scroll: ScrollHandle::new(),
                 attachments: Vec::new(),
                 open_popover: None,
                 threads: saved_threads,
