@@ -2,6 +2,16 @@
 
 All notable changes to **Termivex** will be documented in this file.
 
+## [Unreleased]
+
+### Added
+- **Universal Slash Command Menu for All AI Agent Harnesses**:
+  - Data-driven `[harnesses.commands]` profiles in `agents/harnesses.toml` supporting pluggable per-transport command catalog discovery with zero API cost: Claude Code (`control_request: initialize` + live `system/init` & `commands_changed` + `.claude/commands/**/*.md` fallback), generic ACP (`available_commands_update` verified on `omp`, `opencode`, and `antigravity-cli`), Pi (`pi --mode rpc` `get_commands`), and Codex (`codex app-server` `skills/list` + `$name` skills + `/goal`).
+  - Defensive `SKILL.md` folder scanner (no symlinks, depth ≤ 24, ≤ 1,000 files, ≤ 256 KB per file) with root-mtime cache invalidation and bounded/orphan-free process-group probes (max 2 concurrent, 10s timeout).
+  - Shared GPUI Slash Command Picker anchored above the chat composer (`COMMANDS` header + harness badge, `Termivex` / `Agent` / `Skills` sections, prefix + fuzzy filtering, `↑`/`↓`/`Tab`/`Enter`/`Esc` + mouse selection) with direct routing for Termivex host commands (`/hosts`, `/access`, `/audit`, `/kill`, `/new`, `/clear`, `/model`, `/effort`, `/plan`, `/stop`). Terminal-mode PTY tabs remain unaffected.
+- **Resizable Right Agent Sidebar**:
+  - Added a draggable left-edge resize handle (`340px–960px`, persisted in SQLite `app_settings`) with dynamic chat & table content width scaling.
+
 ## [0.3.2] - 2026-12-04
 
 Major feature release delivering all three roadmap phases (11 major capabilities) in 100% pure Rust with zero new external crate dependencies, full backward compatibility with existing vaults, and a standardized crisp UI pass across the desktop app.

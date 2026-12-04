@@ -66,7 +66,10 @@ use termivex_updater::{
 };
 use theme::HdButtonExt as _;
 use uuid::Uuid;
-use views::agent_drawer::{SETTING_DEFAULT_AGENT_HARNESS, SETTING_DEFAULT_AGENT_PERMISSION};
+use views::agent_drawer::{
+    DEFAULT_AGENT_DRAWER_WIDTH, MAX_AGENT_DRAWER_WIDTH, MIN_AGENT_DRAWER_WIDTH,
+    SETTING_AGENT_DRAWER_WIDTH, SETTING_DEFAULT_AGENT_HARNESS, SETTING_DEFAULT_AGENT_PERMISSION,
+};
 
 pub struct TermivexApp {
     pub core: Arc<CoreState>,
@@ -188,6 +191,14 @@ impl TermivexApp {
             })
             .collect();
         let initial_thread_id = saved_threads.last().map(|t| t.id.clone());
+        let saved_drawer_width: f32 = core
+            .db
+            .get_app_setting(SETTING_AGENT_DRAWER_WIDTH)
+            .ok()
+            .flatten()
+            .and_then(|s| s.parse::<f32>().ok())
+            .map(|w| w.clamp(MIN_AGENT_DRAWER_WIDTH, MAX_AGENT_DRAWER_WIDTH))
+            .unwrap_or(DEFAULT_AGENT_DRAWER_WIDTH);
         let local_listing =
             sftp_manager::list_local_dir(None).unwrap_or(sftp_manager::DirListResponse {
                 current_path: sftp_manager::get_default_local_dir(),
@@ -207,6 +218,9 @@ impl TermivexApp {
 
             if ks.key.eq_ignore_ascii_case("escape") {
                 let handled = app.update(cx, |this, cx| {
+                    if this.dismiss_slash_picker_if_open(cx) {
+                        return true;
+                    }
                     if this.agent_drawer.open_popover.is_some() {
                         this.agent_drawer.open_popover = None;
                         cx.notify();
@@ -252,8 +266,7 @@ impl TermivexApp {
                 return;
             }
 
-            // Agent Chat Composer: Enter sends message, Shift+Enter inserts newline
-            if ks.key.eq_ignore_ascii_case("enter") && !shift && !ctrl && !cmd && !ks.modifiers.alt
+            // Agent Chat Composer: Slash Command Picker navigation (Up/Down/Tab/Enter) & Enter to send
             {
                 let drawer_composer_focused = {
                     let st = app.read(cx);
@@ -262,12 +275,37 @@ impl TermivexApp {
                         && st.agent_drawer.open_popover.is_none()
                         && st.agent_drawer.composer.focus_handle(cx).is_focused(window)
                 };
-                if drawer_composer_focused {
-                    app.update(cx, |this, cx| {
-                        this.submit_agent_drawer_composer(window, cx);
-                    });
-                    cx.stop_propagation();
-                    return;
+                if drawer_composer_focused && !ctrl && !cmd && !ks.modifiers.alt {
+                    let picker_open = app.read(cx).is_slash_picker_open(cx);
+                    if picker_open && !shift && ks.key.eq_ignore_ascii_case("up") {
+                        app.update(cx, |this, cx| {
+                            this.move_slash_picker_selection(-1, cx);
+                        });
+                        cx.stop_propagation();
+                        return;
+                    } else if picker_open && !shift && ks.key.eq_ignore_ascii_case("down") {
+                        app.update(cx, |this, cx| {
+                            this.move_slash_picker_selection(1, cx);
+                        });
+                        cx.stop_propagation();
+                        return;
+                    } else if picker_open && !shift && ks.key.eq_ignore_ascii_case("tab") {
+                        app.update(cx, |this, cx| {
+                            this.complete_slash_picker_selection(window, cx);
+                        });
+                        cx.stop_propagation();
+                        return;
+                    } else if ks.key.eq_ignore_ascii_case("enter") && !shift {
+                        app.update(cx, |this, cx| {
+                            if this.is_slash_picker_open(cx) {
+                                this.accept_slash_picker_selection(window, cx);
+                            } else {
+                                this.submit_agent_drawer_composer(window, cx);
+                            }
+                        });
+                        cx.stop_propagation();
+                        return;
+                    }
                 }
             }
 
@@ -478,7 +516,8 @@ impl TermivexApp {
             agent_drawer: AgentDrawerState {
                 open: false,
                 full_screen: false,
-                wide: false,
+                drawer_width: saved_drawer_width,
+                resizing_drawer: false,
                 default_harness_id: saved_default_harness.clone(),
                 active_harness_id: saved_default_harness,
                 permission_mode: saved_default_permission,
@@ -487,6 +526,12 @@ impl TermivexApp {
                 model_catalogs: HashMap::new(),
                 model_loading: HashSet::new(),
                 model_search: agent_model_search,
+                command_catalogs: HashMap::new(),
+                command_loading: HashSet::new(),
+                command_cache: termivex_core::agent::commands::probe::CatalogCache::new(),
+                slash_picker_dismissed_for: None,
+                slash_picker_selected: 0,
+                slash_picker_scroll: ScrollHandle::new(),
                 attachments: Vec::new(),
                 open_popover: None,
                 threads: saved_threads,
@@ -5157,6 +5202,29 @@ impl Render for TermivexApp {
             .font_family(theme::ui_font())
             .bg(theme::c(theme::CHROME))
             .text_color(theme::c(theme::FG))
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, window, cx| {
+                if this.agent_drawer.resizing_drawer {
+                    let win_w: f32 = window.viewport_size().width.into();
+                    let mouse_x: f32 = ev.position.x.into();
+                    let max_w = (win_w - 260.0).clamp(380.0, MAX_AGENT_DRAWER_WIDTH);
+                    this.agent_drawer.drawer_width =
+                        (win_w - mouse_x).clamp(MIN_AGENT_DRAWER_WIDTH, max_w);
+                    cx.notify();
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if this.agent_drawer.resizing_drawer {
+                        this.agent_drawer.resizing_drawer = false;
+                        let _ = this.core.db.set_app_setting(
+                            SETTING_AGENT_DRAWER_WIDTH,
+                            &format!("{:.0}", this.agent_drawer.drawer_width),
+                        );
+                        cx.notify();
+                    }
+                }),
+            )
             .child(title_bar)
             // Global Error / Info Banner
             .when_some(self.banner_error.clone(), |d, err| {

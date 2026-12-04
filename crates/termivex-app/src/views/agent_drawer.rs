@@ -27,23 +27,41 @@ use gpui_kit::component::text::{TextView, TextViewStyle};
 use gpui_kit::component::{Disableable as _, Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    AnyElement, Context, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    PathPromptOptions, SharedString, StatefulInteractiveElement, StyleRefinement, Styled, Window,
-    div, img, px,
+    AnyElement, App, Context, FontWeight, InteractiveElement, IntoElement, MouseButton,
+    ParentElement, PathPromptOptions, SharedString, StatefulInteractiveElement, StyleRefinement,
+    Styled, Window, div, img, px,
 };
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Duration;
 use termivex_core::agent::chat::{
     AgentChatEvent, AgentChatTurnRequest, AgentEffortLevel, AgentPermissionMode,
     HarnessModelOption, default_model_entry, discover_harness_models, spawn_chat_turn,
 };
-use termivex_core::agent::{ENV_AGENT_TOKEN, ENV_BROKER_ADDR};
+use termivex_core::agent::commands::probe::{
+    CatalogCacheKey, DEFAULT_PROBE_TIMEOUT, ProbeRequest, discover_command_catalog,
+};
+use termivex_core::agent::commands::routing::{
+    ActiveSlashQuery, RoutedCommand, parse_active_slash_query, route_picked_command,
+    route_submitted_input,
+};
+use termivex_core::agent::commands::skills::{
+    compute_roots_fingerprint, default_home_dir, resolve_skill_roots,
+};
+use termivex_core::agent::commands::{
+    CommandCatalog, CommandOwner, HostAction, SlashCommand, merge_catalog,
+};
+use termivex_core::agent::{CommandProfile, ENV_AGENT_TOKEN, ENV_BROKER_ADDR};
 use termivex_core::clipboard_manager::write_clipboard_text;
 use termivex_core::db::AgentChatThreadRecord;
 use uuid::Uuid;
 
 pub const SETTING_DEFAULT_AGENT_HARNESS: &str = "default_agent_harness";
 pub const SETTING_DEFAULT_AGENT_PERMISSION: &str = "default_agent_permission";
+pub const SETTING_AGENT_DRAWER_WIDTH: &str = "agent_drawer_width";
+pub const DEFAULT_AGENT_DRAWER_WIDTH: f32 = 460.0;
+pub const MIN_AGENT_DRAWER_WIDTH: f32 = 340.0;
+pub const MAX_AGENT_DRAWER_WIDTH: f32 = 960.0;
 
 impl TermivexApp {
     /// Persist the user's Default Agent Harness and switch the active drawer to it.
@@ -55,6 +73,7 @@ impl TermivexApp {
         self.agent_drawer.default_harness_id = harness_id.clone();
         self.agent_drawer.active_harness_id = harness_id.clone();
         self.ensure_harness_models_loaded(&harness_id, cx);
+        self.ensure_harness_commands_loaded(&harness_id, cx);
         self.banner_info = Some(format!(
             "Default agent harness set to {}.",
             self.harness_display_name(&harness_id)
@@ -90,6 +109,7 @@ impl TermivexApp {
             }
             let hid = self.resolve_active_drawer_harness_id();
             self.ensure_harness_models_loaded(&hid, cx);
+            self.ensure_harness_commands_loaded(&hid, cx);
         }
         cx.notify();
     }
@@ -104,6 +124,7 @@ impl TermivexApp {
         self.agent_drawer.open_popover = None;
         let hid = self.resolve_active_drawer_harness_id();
         self.ensure_harness_models_loaded(&hid, cx);
+        self.ensure_harness_commands_loaded(&hid, cx);
         cx.notify();
     }
 
@@ -125,6 +146,7 @@ impl TermivexApp {
             self.agent_drawer.active_thread_id = None;
         }
         self.ensure_harness_models_loaded(&harness_id, cx);
+        self.ensure_harness_commands_loaded(&harness_id, cx);
         self.agent_drawer.chat_scroll_handle.scroll_to_bottom();
         cx.notify();
     }
@@ -132,6 +154,8 @@ impl TermivexApp {
     pub fn select_agent_drawer_harness(&mut self, harness_id: String, cx: &mut Context<Self>) {
         self.agent_drawer.active_harness_id = harness_id.clone();
         self.agent_drawer.open_popover = None;
+        self.agent_drawer.slash_picker_selected = 0;
+        self.agent_drawer.slash_picker_dismissed_for = None;
         if let Some(t) = self
             .agent_drawer
             .threads
@@ -144,6 +168,7 @@ impl TermivexApp {
             self.agent_drawer.active_thread_id = None;
         }
         self.ensure_harness_models_loaded(&harness_id, cx);
+        self.ensure_harness_commands_loaded(&harness_id, cx);
         self.agent_drawer.chat_scroll_handle.scroll_to_bottom();
         cx.notify();
     }
@@ -288,6 +313,7 @@ impl TermivexApp {
             self.agent_drawer.hovered_rail_msg_id = None;
             self.agent_drawer.active_rail_msg_id = None;
             self.ensure_harness_models_loaded(&hid, cx);
+            self.ensure_harness_commands_loaded(&hid, cx);
             self.agent_drawer.chat_scroll_handle.scroll_to_bottom();
             cx.notify();
         }
@@ -358,15 +384,404 @@ impl TermivexApp {
         if prompt.is_empty() && self.agent_drawer.attachments.is_empty() {
             return;
         }
+        self.agent_drawer.slash_picker_dismissed_for = None;
+        self.agent_drawer.slash_picker_selected = 0;
         self.agent_drawer.composer.update(cx, |ta, cx| {
             ta.set_value("", window, cx);
         });
-        let final_prompt = if prompt.is_empty() {
-            "Analyze the attached file(s).".to_string()
+        if prompt.is_empty() {
+            self.send_agent_chat_prompt("Analyze the attached file(s).".to_string(), cx);
+            return;
+        }
+        let catalog = self.active_command_catalog();
+        match route_submitted_input(&prompt, &catalog) {
+            RoutedCommand::Host(action) => {
+                self.execute_host_slash_action(action, window, cx);
+            }
+            RoutedCommand::SendText(text) => {
+                self.send_agent_chat_prompt(text, cx);
+            }
+        }
+    }
+
+    pub fn harness_command_profile(&self, harness_id: &str) -> CommandProfile {
+        self.agent_hub_report
+            .harnesses
+            .iter()
+            .find(|h| h.spec.id == harness_id)
+            .map(|h| h.spec.commands.clone())
+            .unwrap_or_default()
+    }
+
+    fn all_command_profiles(&self) -> HashMap<String, CommandProfile> {
+        self.agent_hub_report
+            .harnesses
+            .iter()
+            .map(|h| (h.spec.id.clone(), h.spec.commands.clone()))
+            .collect()
+    }
+
+    fn active_command_catalog(&self) -> CommandCatalog {
+        let hid = self.resolve_active_drawer_harness_id();
+        if let Some(cat) = self.agent_drawer.command_catalogs.get(&hid) {
+            cat.clone()
         } else {
-            prompt
+            let profile = self.harness_command_profile(&hid);
+            merge_catalog(&hid, &profile, Vec::new(), Vec::new(), String::new())
+        }
+    }
+
+    pub fn ensure_harness_commands_loaded(&mut self, harness_id: &str, cx: &mut Context<Self>) {
+        let profile = self.harness_command_profile(harness_id);
+        let all_profiles = self.all_command_profiles();
+        let cwd = self.active_local_cwd().map(PathBuf::from);
+        let home_dir = default_home_dir();
+        let skill_roots = resolve_skill_roots(
+            harness_id,
+            &profile,
+            &all_profiles,
+            home_dir.as_deref(),
+            cwd.as_deref(),
+        );
+        let root_fingerprint = compute_roots_fingerprint(&skill_roots);
+
+        let bin_path = self
+            .available_agent_harnesses()
+            .into_iter()
+            .find(|(id, _, _)| id == harness_id)
+            .map(|(_, _, b)| PathBuf::from(b));
+        let version = self
+            .agent_hub_report
+            .harnesses
+            .iter()
+            .find(|h| h.spec.id == harness_id)
+            .and_then(|h| h.version.clone())
+            .unwrap_or_default();
+
+        let cache_key = CatalogCacheKey {
+            harness_id: harness_id.to_string(),
+            binary_path: bin_path.clone().unwrap_or_default(),
+            version: version.clone(),
+            cwd: cwd.clone().unwrap_or_default(),
+            root_fingerprint: root_fingerprint.clone(),
         };
-        self.send_agent_chat_prompt(final_prompt, cx);
+
+        if let Some(cached) = self.agent_drawer.command_cache.get(&cache_key) {
+            self.agent_drawer
+                .command_catalogs
+                .insert(harness_id.to_string(), cached);
+            return;
+        }
+        if self.agent_drawer.command_loading.contains(harness_id) {
+            return;
+        }
+
+        // Seed immediate host + text-driven commands while bounded background probe runs
+        let mut seed = merge_catalog(
+            harness_id,
+            &profile,
+            Vec::new(),
+            Vec::new(),
+            root_fingerprint,
+        );
+        seed.loading = true;
+        self.agent_drawer
+            .command_catalogs
+            .entry(harness_id.to_string())
+            .or_insert(seed);
+        self.agent_drawer
+            .command_loading
+            .insert(harness_id.to_string());
+
+        let hid = harness_id.to_string();
+        let req = ProbeRequest {
+            harness_id: hid.clone(),
+            binary_path: bin_path,
+            version,
+            cwd,
+            profile,
+            all_profiles,
+            timeout: DEFAULT_PROBE_TIMEOUT,
+        };
+        let cache = self.agent_drawer.command_cache.clone();
+        let rt = self.rt.clone();
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn_blocking(move || discover_command_catalog(&req))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.agent_drawer.command_loading.remove(&hid);
+                if let Ok(cat) = res {
+                    cache.insert(cache_key, cat.clone());
+                    this.agent_drawer.command_catalogs.insert(hid, cat);
+                } else if let Some(existing) = this.agent_drawer.command_catalogs.get_mut(&hid) {
+                    existing.loading = false;
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn active_slash_query(&self, cx: &App) -> Option<ActiveSlashQuery> {
+        let val = self.agent_drawer.composer.read(cx).value();
+        if self.agent_drawer.slash_picker_dismissed_for.as_deref() == Some(val.as_str()) {
+            return None;
+        }
+        let hid = self.resolve_active_drawer_harness_id();
+        let profile = self.harness_command_profile(&hid);
+        let allow_dollar = profile.skill_prefix == "$";
+        parse_active_slash_query(val.as_str(), allow_dollar)
+    }
+
+    pub fn is_slash_picker_open(&self, cx: &App) -> bool {
+        self.active_slash_query(cx).is_some()
+    }
+
+    fn filtered_slash_commands(&self, cx: &App) -> Vec<SlashCommand> {
+        let Some(q) = self.active_slash_query(cx) else {
+            return Vec::new();
+        };
+        let catalog = self.active_command_catalog();
+        catalog
+            .filter(q.trigger, &q.query)
+            .into_iter()
+            .cloned()
+            .collect()
+    }
+
+    pub fn dismiss_slash_picker_if_open(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.active_slash_query(cx).is_some() {
+            let val = self.agent_drawer.composer.read(cx).value().to_string();
+            self.agent_drawer.slash_picker_dismissed_for = Some(val);
+            cx.notify();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn move_slash_picker_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let items = self.filtered_slash_commands(cx);
+        if items.is_empty() {
+            self.agent_drawer.slash_picker_selected = 0;
+            return;
+        }
+        let len = items.len() as isize;
+        let cur = (self.agent_drawer.slash_picker_selected as isize).clamp(0, len - 1);
+        let next = (cur + delta).rem_euclid(len) as usize;
+        self.agent_drawer.slash_picker_selected = next;
+        self.agent_drawer.slash_picker_scroll.scroll_to_item(next);
+        cx.notify();
+    }
+
+    pub fn complete_slash_picker_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let items = self.filtered_slash_commands(cx);
+        if items.is_empty() {
+            return;
+        }
+        let idx = self.agent_drawer.slash_picker_selected.min(items.len() - 1);
+        let token = format!("{} ", items[idx].display_token());
+        self.agent_drawer.slash_picker_dismissed_for = None;
+        self.agent_drawer.composer.update(cx, |ta, cx| {
+            ta.set_value(token, window, cx);
+        });
+        cx.notify();
+    }
+
+    pub fn accept_slash_picker_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let items = self.filtered_slash_commands(cx);
+        if items.is_empty() {
+            self.submit_agent_drawer_composer(window, cx);
+            return;
+        }
+        let idx = self.agent_drawer.slash_picker_selected.min(items.len() - 1);
+        let picked = items[idx].clone();
+        self.pick_slash_command(picked, window, cx);
+    }
+
+    pub fn pick_slash_command(
+        &mut self,
+        cmd: SlashCommand,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.agent_drawer.slash_picker_dismissed_for = None;
+        self.agent_drawer.slash_picker_selected = 0;
+
+        // Commands expecting arguments insert `<token> ` and wait for the user to type args
+        if cmd.argument_hint.is_some() {
+            let token = format!("{} ", cmd.display_token());
+            self.agent_drawer.composer.update(cx, |ta, cx| {
+                ta.set_value(token, window, cx);
+            });
+            cx.notify();
+            return;
+        }
+
+        self.agent_drawer.composer.update(cx, |ta, cx| {
+            ta.set_value("", window, cx);
+        });
+        match route_picked_command(&cmd, "") {
+            RoutedCommand::Host(action) => {
+                self.execute_host_slash_action(action, window, cx);
+            }
+            RoutedCommand::SendText(text) => {
+                self.send_agent_chat_prompt(text, cx);
+            }
+        }
+    }
+
+    pub fn execute_host_slash_action(
+        &mut self,
+        action: HostAction,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            HostAction::NewChat | HostAction::ClearChat => {
+                self.start_new_agent_thread(cx);
+            }
+            HostAction::StopTurn => {
+                self.cancel_active_agent_chat_turn(cx);
+            }
+            HostAction::KillSwitch => {
+                self.trigger_agent_kill_switch(cx);
+            }
+            HostAction::OpenAccess => {
+                self.agent_drawer.full_screen = false;
+                self.active_tab_id = None;
+                self.active_section = crate::app_models::NavSection::Agents;
+                self.agents_sub_tab = crate::app_models::AgentsSubTab::Permissions;
+                cx.notify();
+            }
+            HostAction::OpenAudit => {
+                self.agent_drawer.full_screen = false;
+                self.active_tab_id = None;
+                self.active_section = crate::app_models::NavSection::Agents;
+                self.agents_sub_tab = crate::app_models::AgentsSubTab::Audit;
+                cx.notify();
+            }
+            HostAction::ModelPicker(arg) => {
+                let hid = self.resolve_active_drawer_harness_id();
+                if let Some(m) = arg {
+                    self.agent_drawer.selected_models.insert(hid, m.clone());
+                    self.banner_info = Some(format!("Switched model to `{m}`."));
+                } else {
+                    self.ensure_harness_models_loaded(&hid, cx);
+                    self.agent_drawer.open_popover =
+                        Some(crate::app_models::AgentDrawerPopover::ModelEffort);
+                }
+                cx.notify();
+            }
+            HostAction::SetEffort(arg) => {
+                if let Some(lvl) = arg {
+                    let parsed = match lvl.to_ascii_lowercase().as_str() {
+                        "low" => Some(AgentEffortLevel::Low),
+                        "med" | "medium" => Some(AgentEffortLevel::Medium),
+                        "high" => Some(AgentEffortLevel::High),
+                        "max" => Some(AgentEffortLevel::Max),
+                        _ => None,
+                    };
+                    if let Some(eff) = parsed {
+                        self.agent_drawer.effort = eff;
+                        self.banner_info = Some(format!("Effort set to {}.", eff.short_label()));
+                    } else {
+                        self.agent_drawer.open_popover =
+                            Some(crate::app_models::AgentDrawerPopover::ModelEffort);
+                    }
+                } else {
+                    self.agent_drawer.open_popover =
+                        Some(crate::app_models::AgentDrawerPopover::ModelEffort);
+                }
+                cx.notify();
+            }
+            HostAction::SetPlanMode(arg) => {
+                if let Some(m) = arg {
+                    let parsed = match m.to_ascii_lowercase().as_str() {
+                        "ask" | "plan" => Some(AgentPermissionMode::Ask),
+                        "accept-edits" | "edits" | "accept" => {
+                            Some(AgentPermissionMode::AcceptEdits)
+                        }
+                        "full" | "full-access" | "auto" => Some(AgentPermissionMode::FullAccess),
+                        _ => None,
+                    };
+                    if let Some(mode) = parsed {
+                        self.set_agent_permission_mode(mode, cx);
+                    } else {
+                        self.agent_drawer.open_popover =
+                            Some(crate::app_models::AgentDrawerPopover::Permission);
+                        cx.notify();
+                    }
+                } else {
+                    self.agent_drawer.open_popover =
+                        Some(crate::app_models::AgentDrawerPopover::Permission);
+                    cx.notify();
+                }
+            }
+            HostAction::ShowHosts => {
+                // Local zero-cost Vault host summary right in the chat timeline
+                let allowed: Vec<_> = self
+                    .hosts
+                    .iter()
+                    .filter(|h| !h.agent_access.eq_ignore_ascii_case("none"))
+                    .collect();
+                let summary_md = if allowed.is_empty() {
+                    "No SSH hosts currently have agent access enabled. Run `/access` to grant Read-Only, Ask, or Auto access in **Agents → Host Permissions**.".to_string()
+                } else {
+                    let mut rows = String::from(
+                        "**Allowed SSH Hosts (Termivex Vault)**\n\n| Alias | Address | User | Access |\n|---|---|---|---|\n",
+                    );
+                    for h in &allowed {
+                        rows.push_str(&format!(
+                            "| {} | `{}` | `{}` | `{}` |\n",
+                            h.label, h.address, h.username, h.agent_access
+                        ));
+                    }
+                    rows
+                };
+                let hid = self.resolve_active_drawer_harness_id();
+                let tid = match self.agent_drawer.active_thread_id.clone() {
+                    Some(t)
+                        if self
+                            .agent_drawer
+                            .threads
+                            .iter()
+                            .any(|x| x.id == t && x.harness_id == hid) =>
+                    {
+                        t
+                    }
+                    _ => {
+                        let new_id = Uuid::new_v4().to_string();
+                        self.agent_drawer
+                            .threads
+                            .push(AgentChatThread::new(new_id.clone(), hid.clone()));
+                        self.agent_drawer.active_thread_id = Some(new_id.clone());
+                        new_id
+                    }
+                };
+                if let Some(thread) = self.agent_drawer.threads.iter_mut().find(|t| t.id == tid) {
+                    let hhmm = chrono::Local::now().format("%H:%M").to_string();
+                    thread.messages.push(AgentChatMessage {
+                        id: Uuid::new_v4().to_string(),
+                        role: AgentChatRole::Assistant,
+                        harness_id: hid,
+                        model: None,
+                        text: summary_md,
+                        thinking: String::new(),
+                        tools: Vec::new(),
+                        attachments: Vec::new(),
+                        created_at: hhmm,
+                        started_at_ms: 0,
+                        worked_seconds: None,
+                        streaming: false,
+                    });
+                }
+                self.persist_agent_thread(&tid);
+                self.agent_drawer.chat_scroll_handle.scroll_to_bottom();
+                cx.notify();
+            }
+        }
     }
 
     pub fn cancel_active_agent_chat_turn(&mut self, cx: &mut Context<Self>) {
@@ -662,6 +1077,18 @@ impl TermivexApp {
                     thread.context_window = context_window;
                 }
             }
+            AgentChatEvent::CommandsUpdate(live_cmds) => {
+                let hid = thread.harness_id.clone();
+                let profile = self.harness_command_profile(&hid);
+                let fp = self
+                    .agent_drawer
+                    .command_catalogs
+                    .get(&hid)
+                    .map(|c| c.fingerprint.clone())
+                    .unwrap_or_default();
+                let merged = merge_catalog(&hid, &profile, live_cmds, Vec::new(), fp);
+                self.agent_drawer.command_catalogs.insert(hid, merged);
+            }
             AgentChatEvent::TextDelta(delta) => {
                 should_scroll = true;
                 if let Some(am) = thread
@@ -898,25 +1325,65 @@ impl TermivexApp {
             .find(|t| t.harness_id == resolved_harness_id)
     }
 
-    /// Docked Right-Side Agent Sidebar.
+    /// Docked Right-Side Agent Sidebar with draggable left-edge resize handle.
     pub fn render_agent_drawer(
         &self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let width = if self.agent_drawer.wide { 580.0 } else { 440.0 };
+        let width = self
+            .agent_drawer
+            .drawer_width
+            .clamp(MIN_AGENT_DRAWER_WIDTH, MAX_AGENT_DRAWER_WIDTH);
+        let resizing = self.agent_drawer.resizing_drawer;
+
         div()
             .relative()
             .w(px(width))
             .h_full()
             .flex_shrink_0()
             .flex()
-            .flex_col()
+            .flex_row()
             .bg(theme::c(CHROME))
             .border_l_1()
-            .border_color(theme::c(LINE))
+            .border_color(if resizing {
+                theme::hsla(ACCENT)
+            } else {
+                theme::hsla(LINE)
+            })
             .overflow_hidden()
-            .child(self.render_agent_chat_pane(false, window, cx))
+            // Draggable left-edge resize handle (dynamic sidebar width!)
+            .child(
+                div()
+                    .id("agent-drawer-resize-handle")
+                    .w(px(6.))
+                    .h_full()
+                    .flex_shrink_0()
+                    .cursor_col_resize()
+                    .bg(if resizing {
+                        theme::hsla(ACCENT).opacity(0.35)
+                    } else {
+                        theme::hsla(CHROME)
+                    })
+                    .hover(|h| h.bg(theme::hsla(ACCENT).opacity(0.3)))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.agent_drawer.resizing_drawer = true;
+                            cx.notify();
+                        }),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .child(self.render_agent_chat_pane(false, window, cx)),
+            )
     }
 
     /// Full-Screen **Agents Mode** (Orca-style left threads sidebar + centered spacious Chat canvas).
@@ -1325,7 +1792,11 @@ impl TermivexApp {
         };
 
         let popover_layer: Option<AnyElement> = open_popover.map(|pop| {
-            let content_max_w = if is_fullscreen { 840.0 } else { 560.0 };
+            let content_max_w = if is_fullscreen {
+                840.0
+            } else {
+                (self.agent_drawer.drawer_width - 44.0).max(300.0)
+            };
             let panel: AnyElement = match pop {
                 AgentDrawerPopover::Harness => {
                     self.render_harness_dropdown_popover(&resolved_id, &available, cx)
@@ -1565,7 +2036,11 @@ impl TermivexApp {
         messages: Vec<AgentChatMessage>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let content_max_w = if is_fullscreen { 840.0 } else { 560.0 };
+        let content_max_w = if is_fullscreen {
+            840.0
+        } else {
+            (self.agent_drawer.drawer_width - 44.0).max(300.0)
+        };
 
         // Each message is a direct child of `#agent-drawer-chat-scroll` so GPUI's
         // `ScrollHandle::scroll_to_top_of_item(idx)` & `bounds_for_item(idx)` map 1:1
@@ -2166,6 +2641,8 @@ impl TermivexApp {
             );
         let _ = context_label;
 
+        let slash_picker = self.render_slash_command_picker(harness_name, content_max_w, cx);
+
         div()
             .relative()
             .flex_1()
@@ -2177,13 +2654,252 @@ impl TermivexApp {
             .child(timeline)
             .child(
                 div()
+                    .relative()
                     .w_full()
                     .px_3p5()
                     .pb_3()
                     .pt_1()
+                    .children(slash_picker)
                     .child(composer_card)
                     .child(footer_strip),
             )
+    }
+
+    /// Orca-style shared Slash Command Picker anchored directly above the composer card.
+    /// Reads ONLY from `CommandCatalog` (harness-agnostic UI).
+    fn render_slash_command_picker(
+        &self,
+        harness_name: &str,
+        content_max_w: f32,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let query = self.active_slash_query(cx)?;
+        let catalog = self.active_command_catalog();
+        let is_loading = catalog.loading
+            || self
+                .agent_drawer
+                .command_loading
+                .contains(&catalog.harness_id);
+        let filtered: Vec<SlashCommand> = catalog
+            .filter(query.trigger, &query.query)
+            .into_iter()
+            .cloned()
+            .collect();
+        let selected_idx = if filtered.is_empty() {
+            0
+        } else {
+            self.agent_drawer
+                .slash_picker_selected
+                .min(filtered.len() - 1)
+        };
+
+        // Group rows with subtle section headers (`Termivex` / `Agent` / `Skills`)
+        let mut rows: Vec<AnyElement> = Vec::with_capacity(filtered.len() + 3);
+        let mut last_owner: Option<CommandOwner> = None;
+
+        for (idx, cmd) in filtered.iter().enumerate() {
+            if last_owner != Some(cmd.owner) {
+                last_owner = Some(cmd.owner);
+                let sec_label = match cmd.owner {
+                    CommandOwner::Host => "TERMIVEX",
+                    CommandOwner::Agent => "AGENT",
+                    CommandOwner::Skill => "SKILLS",
+                };
+                rows.push(
+                    div()
+                        .px_2p5()
+                        .pt_1p5()
+                        .pb_0p5()
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::c(MUTED))
+                        .child(sec_label)
+                        .into_any_element(),
+                );
+            }
+
+            let is_sel = idx == selected_idx;
+            let cmd_click = cmd.clone();
+            let token_text = cmd.display_token();
+            let hint_opt = cmd.argument_hint.clone();
+            let desc_opt = cmd.description.clone();
+
+            rows.push(
+                div()
+                    .id(SharedString::from(format!("slash-cmd-{idx}")))
+                    .w_full()
+                    .px_2p5()
+                    .py_1p5()
+                    .rounded_lg()
+                    .bg(if is_sel {
+                        theme::c(RAISED)
+                    } else {
+                        theme::c(SURFACE)
+                    })
+                    .cursor_pointer()
+                    .hover(|h| h.bg(theme::c(RAISED)))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.pick_slash_command(cmd_click.clone(), window, cx);
+                    }))
+                    .flex()
+                    .flex_col()
+                    .gap_0p5()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .font_family(theme::mono_font())
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(if is_sel { theme::c(FG) } else { theme::c(SOFT) })
+                                    .child(token_text),
+                            )
+                            .when_some(hint_opt, |row, hint| {
+                                row.child(
+                                    div()
+                                        .font_family(theme::mono_font())
+                                        .text_xs()
+                                        .text_color(theme::c(MUTED))
+                                        .truncate()
+                                        .child(hint),
+                                )
+                            }),
+                    )
+                    .when_some(desc_opt, |col, desc| {
+                        col.child(
+                            div()
+                                .text_xs()
+                                .text_color(theme::c(MUTED))
+                                .truncate()
+                                .child(desc),
+                        )
+                    })
+                    .into_any_element(),
+            );
+        }
+
+        let picker_card = div()
+            .id("slash-command-picker")
+            .w_full()
+            .max_w(px(content_max_w))
+            .mx_auto()
+            .mb_1p5()
+            .rounded_xl()
+            .bg(theme::c(SURFACE))
+            .border_1()
+            .border_color(theme::c(LINE_STRONG))
+            .shadow_lg()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            // Top bar: COMMANDS header + harness badge + loading/count indicator
+            .child(
+                div()
+                    .px_3()
+                    .py_2()
+                    .border_b_1()
+                    .border_color(theme::c(LINE))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme::c(MUTED))
+                                    .child("COMMANDS"),
+                            )
+                            .child(
+                                div()
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded_sm()
+                                    .bg(theme::c(CHROME))
+                                    .border_1()
+                                    .border_color(theme::c(LINE))
+                                    .text_size(px(10.5))
+                                    .text_color(theme::c(SOFT))
+                                    .child(harness_name.to_string()),
+                            ),
+                    )
+                    .child(if is_loading {
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_1p5()
+                            .child(Spinner::new().xsmall().color(theme::hsla(MUTED)))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme::c(MUTED))
+                                    .child("Discovering…"),
+                            )
+                            .into_any_element()
+                    } else {
+                        div()
+                            .text_xs()
+                            .text_color(theme::c(MUTED))
+                            .child(format!("{} · ↑↓ Tab Enter Esc", filtered.len()))
+                            .into_any_element()
+                    }),
+            )
+            // Scrollable command list
+            .child(
+                div()
+                    .relative()
+                    .w_full()
+                    .max_h(px(270.))
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .id("slash-picker-list-scroll")
+                            .track_scroll(&self.agent_drawer.slash_picker_scroll)
+                            .w_full()
+                            .max_h(px(270.))
+                            .overflow_y_scroll()
+                            .p_1p5()
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .when(filtered.is_empty(), |d| {
+                                d.child(
+                                    div()
+                                        .px_2p5()
+                                        .py_3()
+                                        .text_xs()
+                                        .text_color(theme::c(MUTED))
+                                        .child(if is_loading {
+                                            "Discovering harness commands & skills…"
+                                        } else {
+                                            "No matching commands. Press Enter to send as plain text."
+                                        }),
+                                )
+                            })
+                            .children(rows),
+                    )
+                    .child(
+                        Scrollbar::vertical(&self.agent_drawer.slash_picker_scroll)
+                            .mode(ScrollbarMode::Scrolling),
+                    ),
+            );
+
+        Some(picker_card.into_any_element())
     }
 
     /// Orca-style Permission Mode Popover (Image #2: Ask for approval / Accept edits / Full access).

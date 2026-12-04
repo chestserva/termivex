@@ -8,6 +8,8 @@ use std::collections::HashSet;
 use std::time::Instant;
 use termivex_core::agent::AgentApprovalPrompt;
 use termivex_core::agent::chat::{AgentEffortLevel, AgentPermissionMode, HarnessModelOption};
+use termivex_core::agent::commands::CommandCatalog;
+use termivex_core::agent::commands::probe::CatalogCache;
 use termivex_core::events::{AuthInputPrompt, HostKeyPrompt};
 use termivex_core::pane_tree::{BroadcastState, PaneNode, SplitAxis};
 use termivex_core::recording::SessionRecorder;
@@ -603,7 +605,8 @@ impl AgentChatThread {
 pub struct AgentDrawerState {
     pub open: bool,
     pub full_screen: bool,
-    pub wide: bool,
+    pub drawer_width: f32,
+    pub resizing_drawer: bool,
     pub default_harness_id: String,
     pub active_harness_id: String,
     pub permission_mode: AgentPermissionMode,
@@ -612,6 +615,12 @@ pub struct AgentDrawerState {
     pub model_catalogs: std::collections::HashMap<String, Vec<HarnessModelOption>>,
     pub model_loading: HashSet<String>,
     pub model_search: Entity<InputState>,
+    pub command_catalogs: std::collections::HashMap<String, CommandCatalog>,
+    pub command_loading: HashSet<String>,
+    pub command_cache: CatalogCache,
+    pub slash_picker_dismissed_for: Option<String>,
+    pub slash_picker_selected: usize,
+    pub slash_picker_scroll: ScrollHandle,
     pub attachments: Vec<std::path::PathBuf>,
     pub open_popover: Option<AgentDrawerPopover>,
     pub threads: Vec<AgentChatThread>,
