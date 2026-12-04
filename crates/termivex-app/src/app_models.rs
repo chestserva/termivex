@@ -5,6 +5,8 @@ use gpui_kit::{App, Entity};
 use termivex_core::events::{AuthInputPrompt, HostKeyPrompt};
 use termivex_core::pane_tree::{BroadcastState, PaneNode, SplitAxis};
 use termivex_core::sftp_manager::SftpEntry;
+use termivex_core::sync::SyncBackendKind;
+use termivex_core::sync::merge::{ConflictResolution, MergePlan};
 use termivex_updater::ReleaseInfo;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -300,6 +302,42 @@ pub struct SplitHostPickerModal {
     pub search: Entity<InputState>,
 }
 
+pub struct PendingSyncConflicts {
+    pub plan: MergePlan,
+    pub remote_etag: Option<String>,
+    pub resolutions: std::collections::HashMap<String, ConflictResolution>,
+}
+
+pub struct CloudSyncModal {
+    pub backend: SyncBackendKind,
+    // S3 fields
+    pub s3_endpoint: Entity<InputState>,
+    pub s3_region: Entity<InputState>,
+    pub s3_bucket: Entity<InputState>,
+    pub s3_key: Entity<InputState>,
+    pub s3_access_key: Entity<InputState>,
+    pub s3_secret_key: Entity<InputState>,
+    pub s3_path_style: bool,
+    // WebDAV fields
+    pub dav_url: Entity<InputState>,
+    pub dav_path: Entity<InputState>,
+    pub dav_user: Entity<InputState>,
+    pub dav_pass: Entity<InputState>,
+    // Git fields
+    pub git_url: Entity<InputState>,
+    pub git_branch: Entity<InputState>,
+    pub git_path: Entity<InputState>,
+    // Sync passphrase & status
+    pub passphrase: Entity<InputState>,
+    pub remember_passphrase: bool,
+    pub has_saved_profile: bool,
+    pub last_synced_at: Option<String>,
+    pub busy: bool,
+    pub status_msg: Option<String>,
+    pub error_msg: Option<String>,
+    pub pending_conflicts: Option<PendingSyncConflicts>,
+}
+
 pub enum ActiveModal {
     HostForm(Box<HostFormModal>),
     GroupForm(GroupFormModal),
@@ -310,6 +348,7 @@ pub enum ActiveModal {
     ForwardForm(ForwardFormModal),
     SnippetForm(SnippetFormModal),
     VaultTransfer(VaultTransferModal),
+    CloudSync(Box<CloudSyncModal>),
     ImportHosts(ImportHostsModal),
     HostKeyVerify(HostKeyPrompt),
     AuthPrompt(AuthPromptModal),

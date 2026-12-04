@@ -3814,6 +3814,8 @@ impl TermivexApp {
                     .into_any_element()
             }
 
+            ActiveModal::CloudSync(m) => self.render_cloud_sync_modal(m, cx).into_any_element(),
+
             ActiveModal::ImportHosts(m) => self.render_import_hosts_modal(m, cx).into_any_element(),
 
             ActiveModal::SftpHostPicker => {

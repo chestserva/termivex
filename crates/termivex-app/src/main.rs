@@ -35,6 +35,7 @@ use termivex_core::pane_tree::{
 };
 use termivex_core::pty_manager::{SshConfigHost, parse_user_ssh_config};
 use termivex_core::reconnect::{BackoffSchedule, WakeDetector};
+use termivex_core::sync::SyncBackendKind;
 use termivex_core::{CoreState, sftp_manager};
 use termivex_updater::{
     GitHubUpdater, InstallOutcome, ReleaseInfo, UpdateCheckResult, cleanup_stale_update_files,
@@ -70,6 +71,8 @@ pub struct TermivexApp {
     pub modal: Option<ActiveModal>,
     pub pending_auth_prompt: Option<AuthInputPrompt>,
     pub updater_state: UpdaterUiState,
+    pub sync_session_passphrase: Option<String>,
+    pub sync_status: Option<(SyncBackendKind, Option<String>)>,
     pub banner_error: Option<String>,
     pub banner_info: Option<String>,
     _keystroke_sub: Subscription,
@@ -256,6 +259,8 @@ impl TermivexApp {
             modal: None,
             pending_auth_prompt: None,
             updater_state: UpdaterUiState::Idle,
+            sync_session_passphrase: None,
+            sync_status: None,
             banner_error: None,
             banner_info: None,
             _keystroke_sub: keystroke_sub,
@@ -263,6 +268,7 @@ impl TermivexApp {
 
         cleanup_stale_update_files();
         app.refresh_vault(cx);
+        app.refresh_sync_status();
         app.start_event_loop(cx);
         app.start_wake_monitor();
         app.start_status_poller(cx);
@@ -1934,6 +1940,59 @@ impl TermivexApp {
                                 .text_color(theme::c(theme::FAINT))
                                 .child("VAULT"),
                         )
+                        .child({
+                            let (sync_badge, sync_icon_color, sync_badge_color) =
+                                match &self.sync_status {
+                                    Some((kind, last_ts)) => {
+                                        let tag = match kind {
+                                            SyncBackendKind::S3 => "S3",
+                                            SyncBackendKind::WebDav => "DAV",
+                                            SyncBackendKind::Git => "Git",
+                                        };
+                                        if last_ts.is_some() {
+                                            (tag, theme::OK_SOFT, theme::OK_SOFT)
+                                        } else {
+                                            (tag, theme::ACCENT_SOFT, theme::ACCENT_SOFT)
+                                        }
+                                    }
+                                    None => ("E2EE", theme::MUTED, theme::FAINT),
+                                };
+                            div()
+                                .id("vault-cloud-sync-row")
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .px_2()
+                                .py_1p5()
+                                .rounded_md()
+                                .cursor_pointer()
+                                .hover(|s| s.bg(theme::c(theme::SURFACE)))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_cloud_sync_modal(window, cx);
+                                }))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(theme::icon(IconName::Cloud, 13.0, sync_icon_color))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme::c(theme::SOFT))
+                                                .child("Cloud Sync"),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .font_family(theme::mono_font())
+                                        .text_xs()
+                                        .text_color(theme::c(sync_badge_color))
+                                        .child(sync_badge),
+                                )
+                        })
                         .child(
                             div()
                                 .id("vault-backup-row")
@@ -2110,6 +2169,15 @@ impl TermivexApp {
                                 .flex_col()
                                 .items_center()
                                 .gap_1()
+                                .child(
+                                    Button::new("collapsed-sync-btn")
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(Icon::new(IconName::Cloud))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.open_cloud_sync_modal(window, cx);
+                                        })),
+                                )
                                 .child(
                                     Button::new("collapsed-backup-btn")
                                         .ghost()

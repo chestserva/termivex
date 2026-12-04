@@ -8340,6 +8340,7 @@ dependencies = [
  "png 0.17.16",
  "portable-pty",
  "rand 0.10.4",
+ "reqwest",
  "rusqlite",
  "russh",
  "russh-sftp",
