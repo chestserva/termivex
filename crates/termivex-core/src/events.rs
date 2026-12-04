@@ -1,5 +1,6 @@
 //! UI-agnostic event bus & SSH host-key verification bridge.
 
+use crate::agent::AgentApprovalPrompt;
 use serde::Serialize;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -75,6 +76,7 @@ pub enum CoreEvent {
     FilesChanged(FilesChangedPayload),
     HostKeyPrompt(HostKeyPrompt),
     AuthInputPrompt(AuthInputPrompt),
+    AgentApprovalPrompt(AgentApprovalPrompt),
     SystemWake,
 }
 

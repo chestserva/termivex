@@ -4,6 +4,7 @@ members = [
     "crates/termivex-core",
     "crates/termivex-terminal",
     "crates/termivex-updater",
+    "crates/termivex-cli",
     "crates/termivex-app",
 ]
 

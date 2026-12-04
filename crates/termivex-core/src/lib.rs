@@ -1,5 +1,6 @@
 //! `termivex-core` — UI-agnostic engine for Termivex.
 
+pub mod agent;
 pub mod cli_ipc;
 pub mod clipboard_manager;
 pub mod crypto;
@@ -25,6 +26,7 @@ pub mod sync;
 pub mod utf8_stream;
 pub mod vault_transfer;
 
+use agent::{AgentBroker, InteractiveAgentApprover, RealSshAgentExecutor};
 use db::VaultDb;
 use directories::ProjectDirs;
 use error::AppResult;
@@ -59,6 +61,8 @@ pub struct CoreState {
     pub events: EventBus,
     pub host_keys: Arc<InteractiveHostKeyVerifier>,
     pub auth_prompts: Arc<InteractiveAuthPrompter>,
+    pub agent_approvals: Arc<InteractiveAgentApprover>,
+    pub broker: Arc<AgentBroker>,
 }
 
 impl CoreState {
@@ -73,6 +77,17 @@ impl CoreState {
         let events = EventBus::new();
         let host_keys = Arc::new(InteractiveHostKeyVerifier::new(events.clone()));
         let auth_prompts = Arc::new(InteractiveAuthPrompter::new(events.clone()));
+        let agent_approvals = Arc::new(InteractiveAgentApprover::new(events.clone()));
+        let executor = Arc::new(RealSshAgentExecutor::new(
+            db.clone(),
+            host_keys.clone(),
+            auth_prompts.clone(),
+        ));
+        let broker = Arc::new(AgentBroker::new(
+            db.clone(),
+            executor,
+            agent_approvals.clone(),
+        ));
         Ok(Arc::new(Self {
             db,
             pty: PtyManager::new(),
@@ -83,6 +98,8 @@ impl CoreState {
             events,
             host_keys,
             auth_prompts,
+            agent_approvals,
+            broker,
         }))
     }
 

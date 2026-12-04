@@ -8323,6 +8323,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "termivex-cli"
+version = "0.3.2"
+dependencies = [
+ "serde_json",
+ "termivex-core",
+ "tokio",
+]
+
+[[package]]
 name = "termivex-core"
 version = "0.3.2"
 dependencies = [

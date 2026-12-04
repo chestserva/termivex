@@ -1,0 +1,16 @@
+[package]
+name = "termivex-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Lightweight CLI adapter (tvx) for the Termivex AI Agent Broker"
+
+[[bin]]
+name = "tvx"
+path = "src/main.rs"
+
+[dependencies]
+termivex-core.workspace = true
+tokio.workspace = true
+serde_json.workspace = true

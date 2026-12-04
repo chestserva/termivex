@@ -138,6 +138,7 @@ fn host_eq(a: &HostConfig, b: &HostConfig) -> bool {
         && a.status_bar_enabled == b.status_bar_enabled
         && a.status_poll_secs == b.status_poll_secs
         && a.forward_agent == b.forward_agent
+        && a.agent_access == b.agent_access
 }
 
 fn forward_eq(a: &PortForwardRule, b: &PortForwardRule) -> bool {
@@ -653,6 +654,7 @@ mod tests {
             status_bar_enabled: true,
             status_poll_secs: None,
             forward_agent: false,
+            agent_access: "none".into(),
             created_at: "2026-01-01T00:00:00Z".into(),
             last_connected_at: None,
         }

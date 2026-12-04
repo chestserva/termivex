@@ -233,6 +233,7 @@ mod tests {
                 status_bar_enabled: true,
                 status_poll_secs: None,
                 forward_agent: false,
+                agent_access: "none".into(),
             })
             .unwrap();
         let host = db
@@ -258,6 +259,7 @@ mod tests {
                 status_bar_enabled: true,
                 status_poll_secs: None,
                 forward_agent: false,
+                agent_access: "none".into(),
             })
             .unwrap();
         db.save_port_forward(PortForwardInput {
