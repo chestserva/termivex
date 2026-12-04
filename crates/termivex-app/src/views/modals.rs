@@ -79,6 +79,19 @@ impl TermivexApp {
                 let mux_session_e = f.multiplexer_session.clone();
                 let auto_reconnect_on = f.auto_reconnect;
                 let current_mux = f.multiplexer.clone();
+                let key_picker_open = f.key_picker_open;
+                let group_picker_open = f.group_picker_open;
+                let selected_key = f
+                    .ssh_key_id
+                    .as_deref()
+                    .and_then(|kid| self.ssh_keys.iter().find(|k| k.id == kid))
+                    .cloned();
+                let linked_key_path = f.identity_file_path.clone();
+                let selected_group = f
+                    .group_id
+                    .as_deref()
+                    .and_then(|gid| self.groups.iter().find(|g| g.id == gid))
+                    .cloned();
 
                 div()
                     .w(px(580.))
@@ -229,87 +242,456 @@ impl TermivexApp {
                                 d.child(field_group("Password", theme::clean_input(&f.password)))
                             })
                             .when(auth_is_key, |d| {
+                                let trigger_label = if let Some(ref k) = selected_key {
+                                    k.label.clone()
+                                } else if let Some(ref p) = linked_key_path {
+                                    format!("Linked file: {p}")
+                                } else if self.ssh_keys.is_empty() {
+                                    "No keys in Keychain yet".into()
+                                } else {
+                                    "Select a Keychain SSH key...".into()
+                                };
+                                let trigger_meta = selected_key
+                                    .as_ref()
+                                    .map(|k| k.algorithm.clone());
+                                let has_selection =
+                                    selected_key.is_some() || linked_key_path.is_some();
+
                                 d.child(field_group(
                                     "Keychain SSH Key",
                                     div()
                                         .flex()
-                                        .flex_row()
-                                        .flex_wrap()
-                                        .gap_1p5()
-                                        .children(self.ssh_keys.iter().map(|k| {
-                                            let kid = k.id.clone();
-                                            let active = f.ssh_key_id.as_deref() == Some(&k.id);
-                                            Button::new(SharedString::from(format!(
-                                                "pick-key-{}",
-                                                k.id
-                                            )))
-                                            .with_variant(if active {
-                                                gpui_kit::component::button::ButtonVariant::Primary
-                                            } else {
-                                                gpui_kit::component::button::ButtonVariant::Secondary
-                                            })
-                                            .small()
-                                            .label(k.label.clone())
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                if let Some(ActiveModal::HostForm(ref mut hf)) =
-                                                    this.modal
-                                                {
-                                                    hf.ssh_key_id = Some(kid.clone());
-                                                    cx.notify();
-                                                }
-                                            }))
-                                        })),
-                                ))
-                            })
-                            .when(!self.groups.is_empty(), |d| {
-                                d.child(field_group(
-                                    "Group",
-                                    div()
-                                        .flex()
-                                        .flex_row()
-                                        .flex_wrap()
+                                        .flex_col()
                                         .gap_1p5()
                                         .child(
-                                            Button::new("pick-grp-none")
-                                                .with_variant(if f.group_id.is_none() {
-                                                    gpui_kit::component::button::ButtonVariant::Primary
+                                            div()
+                                                .id("host-key-dropdown-btn")
+                                                .w_full()
+                                                .h(px(40.))
+                                                .px_3()
+                                                .rounded_lg()
+                                                .bg(theme::c(CHROME))
+                                                .border_1()
+                                                .border_color(if key_picker_open {
+                                                    theme::c(ACCENT)
                                                 } else {
-                                                    gpui_kit::component::button::ButtonVariant::Secondary
+                                                    theme::c(LINE)
                                                 })
-                                                .small()
-                                                .label("None")
+                                                .cursor_pointer()
+                                                .hover(|s| s.border_color(theme::c(ACCENT)))
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap_2p5()
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     if let Some(ActiveModal::HostForm(ref mut hf)) =
                                                         this.modal
                                                     {
-                                                        hf.group_id = None;
-                                                        cx.notify();
+                                                        hf.key_picker_open = !hf.key_picker_open;
+                                                        if hf.key_picker_open {
+                                                            hf.group_picker_open = false;
+                                                        }
                                                     }
-                                                })),
-                                        )
-                                        .children(self.groups.iter().map(|g| {
-                                            let gid = g.id.clone();
-                                            let active = f.group_id.as_deref() == Some(&g.id);
-                                            Button::new(SharedString::from(format!(
-                                                "pick-grp-{}",
-                                                g.id
-                                            )))
-                                            .with_variant(if active {
-                                                gpui_kit::component::button::ButtonVariant::Primary
-                                            } else {
-                                                gpui_kit::component::button::ButtonVariant::Secondary
-                                            })
-                                            .small()
-                                            .label(g.name.clone())
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                if let Some(ActiveModal::HostForm(ref mut hf)) =
-                                                    this.modal
-                                                {
-                                                    hf.group_id = Some(gid.clone());
                                                     cx.notify();
-                                                }
-                                            }))
-                                        })),
+                                                }))
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .flex()
+                                                        .flex_row()
+                                                        .items_center()
+                                                        .gap_2p5()
+                                                        .child(theme::icon(
+                                                            IconName::Key,
+                                                            14.0,
+                                                            if has_selection {
+                                                                ACCENT_SOFT
+                                                            } else {
+                                                                MUTED
+                                                            },
+                                                        ))
+                                                        .child(
+                                                            div()
+                                                                .text_sm()
+                                                                .font_weight(FontWeight::MEDIUM)
+                                                                .text_color(if has_selection {
+                                                                    theme::c(FG)
+                                                                } else {
+                                                                    theme::c(MUTED)
+                                                                })
+                                                                .truncate()
+                                                                .child(trigger_label),
+                                                        )
+                                                        .when_some(trigger_meta, |d, alg| {
+                                                            d.child(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .font_family(theme::mono_font())
+                                                                    .text_color(theme::c(MUTED))
+                                                                    .child(alg),
+                                                            )
+                                                        }),
+                                                )
+                                                .child(theme::icon(
+                                                    if key_picker_open {
+                                                        IconName::ChevronDown
+                                                    } else {
+                                                        IconName::ChevronRight
+                                                    },
+                                                    14.0,
+                                                    MUTED,
+                                                )),
+                                        )
+                                        .when(key_picker_open, |d| {
+                                            d.child(
+                                                div()
+                                                    .id("host-key-dropdown-list")
+                                                    .max_h(px(190.))
+                                                    .min_h_0()
+                                                    .overflow_y_scroll()
+                                                    .on_scroll(|_, _, cx| cx.stop_propagation())
+                                                    .rounded_xl()
+                                                    .bg(theme::c(CANVAS))
+                                                    .border_1()
+                                                    .border_color(theme::c(LINE))
+                                                    .p_1p5()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap_0p5()
+                                                    .when(self.ssh_keys.is_empty(), |d| {
+                                                        d.child(
+                                                            div()
+                                                                .px_3()
+                                                                .py_2()
+                                                                .text_xs()
+                                                                .text_color(theme::c(MUTED))
+                                                                .child("Generate or import a key in the Keychain section first."),
+                                                        )
+                                                    })
+                                                    .children(self.ssh_keys.iter().map(|k| {
+                                                        let kid = k.id.clone();
+                                                        let active =
+                                                            f.ssh_key_id.as_deref() == Some(&k.id);
+                                                        div()
+                                                            .id(SharedString::from(format!(
+                                                                "pick-key-{}",
+                                                                k.id
+                                                            )))
+                                                            .px_3()
+                                                            .py_2()
+                                                            .rounded_lg()
+                                                            .cursor_pointer()
+                                                            .bg(if active {
+                                                                theme::hsla(ACCENT).opacity(0.14)
+                                                            } else {
+                                                                theme::hsla(CANVAS)
+                                                            })
+                                                            .hover(|s| {
+                                                                s.bg(theme::hsla(theme::RAISED))
+                                                            })
+                                                            .flex()
+                                                            .flex_row()
+                                                            .items_center()
+                                                            .justify_between()
+                                                            .gap_2()
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    if let Some(
+                                                                        ActiveModal::HostForm(
+                                                                            ref mut hf,
+                                                                        ),
+                                                                    ) = this.modal
+                                                                    {
+                                                                        hf.ssh_key_id =
+                                                                            Some(kid.clone());
+                                                                        hf.key_picker_open = false;
+                                                                    }
+                                                                    cx.notify();
+                                                                },
+                                                            ))
+                                                            .child(
+                                                                div()
+                                                                    .flex()
+                                                                    .flex_row()
+                                                                    .items_center()
+                                                                    .gap_2()
+                                                                    .min_w_0()
+                                                                    .child(theme::icon(
+                                                                        IconName::Key,
+                                                                        13.0,
+                                                                        if active {
+                                                                            ACCENT_SOFT
+                                                                        } else {
+                                                                            MUTED
+                                                                        },
+                                                                    ))
+                                                                    .child(
+                                                                        div()
+                                                                            .text_xs()
+                                                                            .font_weight(
+                                                                                FontWeight::MEDIUM,
+                                                                            )
+                                                                            .text_color(theme::c(
+                                                                                FG,
+                                                                            ))
+                                                                            .truncate()
+                                                                            .child(k.label.clone()),
+                                                                    )
+                                                                    .child(
+                                                                        div()
+                                                                            .font_family(
+                                                                                theme::mono_font(),
+                                                                            )
+                                                                            .text_xs()
+                                                                            .text_color(theme::c(
+                                                                                MUTED,
+                                                                            ))
+                                                                            .child(
+                                                                                k.algorithm.clone(),
+                                                                            ),
+                                                                    ),
+                                                            )
+                                                            .when(active, |d| {
+                                                                d.child(theme::icon(
+                                                                    IconName::Check,
+                                                                    13.0,
+                                                                    ACCENT_SOFT,
+                                                                ))
+                                                            })
+                                                    })),
+                                            )
+                                        }),
+                                ))
+                            })
+                            .when(!self.groups.is_empty(), |d| {
+                                let grp_label = selected_group
+                                    .as_ref()
+                                    .map(|g| g.name.clone())
+                                    .unwrap_or_else(|| "No Group".into());
+                                let has_grp = selected_group.is_some();
+
+                                d.child(field_group(
+                                    "Group",
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1p5()
+                                        .child(
+                                            div()
+                                                .id("host-grp-dropdown-btn")
+                                                .w_full()
+                                                .h(px(40.))
+                                                .px_3()
+                                                .rounded_lg()
+                                                .bg(theme::c(CHROME))
+                                                .border_1()
+                                                .border_color(if group_picker_open {
+                                                    theme::c(ACCENT)
+                                                } else {
+                                                    theme::c(LINE)
+                                                })
+                                                .cursor_pointer()
+                                                .hover(|s| s.border_color(theme::c(ACCENT)))
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap_2p5()
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    if let Some(ActiveModal::HostForm(ref mut hf)) =
+                                                        this.modal
+                                                    {
+                                                        hf.group_picker_open =
+                                                            !hf.group_picker_open;
+                                                        if hf.group_picker_open {
+                                                            hf.key_picker_open = false;
+                                                        }
+                                                    }
+                                                    cx.notify();
+                                                }))
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .flex_row()
+                                                        .items_center()
+                                                        .gap_2p5()
+                                                        .min_w_0()
+                                                        .child(theme::icon(
+                                                            IconName::Folder,
+                                                            14.0,
+                                                            if has_grp {
+                                                                ACCENT_SOFT
+                                                            } else {
+                                                                MUTED
+                                                            },
+                                                        ))
+                                                        .child(
+                                                            div()
+                                                                .text_sm()
+                                                                .font_weight(FontWeight::MEDIUM)
+                                                                .text_color(if has_grp {
+                                                                    theme::c(FG)
+                                                                } else {
+                                                                    theme::c(MUTED)
+                                                                })
+                                                                .truncate()
+                                                                .child(grp_label),
+                                                        ),
+                                                )
+                                                .child(theme::icon(
+                                                    if group_picker_open {
+                                                        IconName::ChevronDown
+                                                    } else {
+                                                        IconName::ChevronRight
+                                                    },
+                                                    14.0,
+                                                    MUTED,
+                                                )),
+                                        )
+                                        .when(group_picker_open, |d| {
+                                            d.child(
+                                                div()
+                                                    .id("host-grp-dropdown-list")
+                                                    .max_h(px(170.))
+                                                    .min_h_0()
+                                                    .overflow_y_scroll()
+                                                    .on_scroll(|_, _, cx| cx.stop_propagation())
+                                                    .rounded_xl()
+                                                    .bg(theme::c(CANVAS))
+                                                    .border_1()
+                                                    .border_color(theme::c(LINE))
+                                                    .p_1p5()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap_0p5()
+                                                    .child(
+                                                        div()
+                                                            .id("pick-grp-none")
+                                                            .px_3()
+                                                            .py_2()
+                                                            .rounded_lg()
+                                                            .cursor_pointer()
+                                                            .bg(if f.group_id.is_none() {
+                                                                theme::hsla(ACCENT).opacity(0.14)
+                                                            } else {
+                                                                theme::hsla(CANVAS)
+                                                            })
+                                                            .hover(|s| {
+                                                                s.bg(theme::hsla(theme::RAISED))
+                                                            })
+                                                            .flex()
+                                                            .flex_row()
+                                                            .items_center()
+                                                            .justify_between()
+                                                            .on_click(cx.listener(
+                                                                |this, _, _, cx| {
+                                                                    if let Some(
+                                                                        ActiveModal::HostForm(
+                                                                            ref mut hf,
+                                                                        ),
+                                                                    ) = this.modal
+                                                                    {
+                                                                        hf.group_id = None;
+                                                                        hf.group_picker_open =
+                                                                            false;
+                                                                    }
+                                                                    cx.notify();
+                                                                },
+                                                            ))
+                                                            .child(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .text_color(theme::c(MUTED))
+                                                                    .child("No Group"),
+                                                            )
+                                                            .when(f.group_id.is_none(), |d| {
+                                                                d.child(theme::icon(
+                                                                    IconName::Check,
+                                                                    13.0,
+                                                                    ACCENT_SOFT,
+                                                                ))
+                                                            }),
+                                                    )
+                                                    .children(self.groups.iter().map(|g| {
+                                                        let gid = g.id.clone();
+                                                        let active =
+                                                            f.group_id.as_deref() == Some(&g.id);
+                                                        div()
+                                                            .id(SharedString::from(format!(
+                                                                "pick-grp-{}",
+                                                                g.id
+                                                            )))
+                                                            .px_3()
+                                                            .py_2()
+                                                            .rounded_lg()
+                                                            .cursor_pointer()
+                                                            .bg(if active {
+                                                                theme::hsla(ACCENT).opacity(0.14)
+                                                            } else {
+                                                                theme::hsla(CANVAS)
+                                                            })
+                                                            .hover(|s| {
+                                                                s.bg(theme::hsla(theme::RAISED))
+                                                            })
+                                                            .flex()
+                                                            .flex_row()
+                                                            .items_center()
+                                                            .justify_between()
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    if let Some(
+                                                                        ActiveModal::HostForm(
+                                                                            ref mut hf,
+                                                                        ),
+                                                                    ) = this.modal
+                                                                    {
+                                                                        hf.group_id =
+                                                                            Some(gid.clone());
+                                                                        hf.group_picker_open =
+                                                                            false;
+                                                                    }
+                                                                    cx.notify();
+                                                                },
+                                                            ))
+                                                            .child(
+                                                                div()
+                                                                    .flex()
+                                                                    .flex_row()
+                                                                    .items_center()
+                                                                    .gap_2()
+                                                                    .child(theme::icon(
+                                                                        IconName::Folder,
+                                                                        13.0,
+                                                                        if active {
+                                                                            ACCENT_SOFT
+                                                                        } else {
+                                                                            MUTED
+                                                                        },
+                                                                    ))
+                                                                    .child(
+                                                                        div()
+                                                                            .text_xs()
+                                                                            .font_weight(
+                                                                                FontWeight::MEDIUM,
+                                                                            )
+                                                                            .text_color(theme::c(
+                                                                                FG,
+                                                                            ))
+                                                                            .child(g.name.clone()),
+                                                                    ),
+                                                            )
+                                                            .when(active, |d| {
+                                                                d.child(theme::icon(
+                                                                    IconName::Check,
+                                                                    13.0,
+                                                                    ACCENT_SOFT,
+                                                                ))
+                                                            })
+                                                    })),
+                                            )
+                                        }),
                                 ))
                             })
                             .child(field_group(
@@ -322,121 +704,134 @@ impl TermivexApp {
                             ))
                             .child(
                                 div()
-                                    .p_3()
+                                    .flex()
+                                    .flex_row()
+                                    .items_start()
+                                    .gap_3()
+                                    .child(
+                                        div().flex_1().child(field_group(
+                                            "Auto-Reconnect",
+                                            div()
+                                                .flex()
+                                                .flex_row()
+                                                .gap_1()
+                                                .p_1()
+                                                .rounded_lg()
+                                                .bg(theme::c(CHROME))
+                                                .border_1()
+                                                .border_color(theme::c(LINE))
+                                                .child(
+                                                    div().flex_1().child(
+                                                        Button::new("host-auto-reconn-on")
+                                                            .with_variant(if auto_reconnect_on {
+                                                                gpui_kit::component::button::ButtonVariant::Primary
+                                                            } else {
+                                                                gpui_kit::component::button::ButtonVariant::Ghost
+                                                            })
+                                                            .small()
+                                                            .w_full()
+                                                            .label("Enabled")
+                                                            .on_click(cx.listener(
+                                                                |this, _, _, cx| {
+                                                                    if let Some(
+                                                                        ActiveModal::HostForm(
+                                                                            ref mut hf,
+                                                                        ),
+                                                                    ) = this.modal
+                                                                    {
+                                                                        hf.auto_reconnect = true;
+                                                                        cx.notify();
+                                                                    }
+                                                                },
+                                                            )),
+                                                    ),
+                                                )
+                                                .child(
+                                                    div().flex_1().child(
+                                                        Button::new("host-auto-reconn-off")
+                                                            .with_variant(if !auto_reconnect_on {
+                                                                gpui_kit::component::button::ButtonVariant::Primary
+                                                            } else {
+                                                                gpui_kit::component::button::ButtonVariant::Ghost
+                                                            })
+                                                            .small()
+                                                            .w_full()
+                                                            .label("Off")
+                                                            .on_click(cx.listener(
+                                                                |this, _, _, cx| {
+                                                                    if let Some(
+                                                                        ActiveModal::HostForm(
+                                                                            ref mut hf,
+                                                                        ),
+                                                                    ) = this.modal
+                                                                    {
+                                                                        hf.auto_reconnect = false;
+                                                                        cx.notify();
+                                                                    }
+                                                                },
+                                                            )),
+                                                    ),
+                                                ),
+                                        )),
+                                    )
+                                    .child(
+                                        div().w(px(140.)).child(field_group(
+                                            "Keepalive (sec)",
+                                            theme::clean_input(&f.keepalive_secs),
+                                        )),
+                                    ),
+                            )
+                            .child(field_group(
+                                "Terminal Multiplexer",
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .gap_1()
+                                    .p_1()
                                     .rounded_lg()
                                     .bg(theme::c(CHROME))
                                     .border_1()
                                     .border_color(theme::c(LINE))
-                                    .flex()
-                                    .flex_col()
-                                    .gap_3()
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(theme::c(SOFT))
-                                            .child("Resilience & Terminal Multiplexer"),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_row()
-                                            .items_center()
-                                            .gap_3()
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .flex()
-                                                    .flex_row()
-                                                    .items_center()
-                                                    .justify_between()
-                                                    .child(
-                                                        div()
-                                                            .text_xs()
-                                                            .text_color(theme::c(SOFT))
-                                                            .child("Auto-reconnect on drop"),
-                                                    )
-                                                    .child(
-                                                        Button::new("host-auto-reconn-toggle")
-                                                            .with_variant(if auto_reconnect_on {
-                                                                gpui_kit::component::button::ButtonVariant::Primary
-                                                            } else {
-                                                                gpui_kit::component::button::ButtonVariant::Secondary
-                                                            })
-                                                            .xsmall()
-                                                            .label(if auto_reconnect_on {
-                                                                "Enabled"
-                                                            } else {
-                                                                "Off"
-                                                            })
-                                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                                if let Some(ActiveModal::HostForm(
-                                                                    ref mut hf,
-                                                                )) = this.modal
-                                                                {
-                                                                    hf.auto_reconnect =
-                                                                        !hf.auto_reconnect;
-                                                                    cx.notify();
-                                                                }
-                                                            })),
-                                                    ),
+                                    .children(
+                                        [
+                                            (None, "None"),
+                                            (Some("tmux".to_string()), "tmux"),
+                                            (Some("zellij".to_string()), "zellij"),
+                                        ]
+                                        .into_iter()
+                                        .enumerate()
+                                        .map(|(i, (val, lbl))| {
+                                            let active = current_mux == val;
+                                            div().flex_1().child(
+                                                Button::new(SharedString::from(format!(
+                                                    "host-mux-{i}"
+                                                )))
+                                                .with_variant(if active {
+                                                    gpui_kit::component::button::ButtonVariant::Primary
+                                                } else {
+                                                    gpui_kit::component::button::ButtonVariant::Ghost
+                                                })
+                                                .small()
+                                                .w_full()
+                                                .label(lbl)
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    if let Some(ActiveModal::HostForm(ref mut hf)) =
+                                                        this.modal
+                                                    {
+                                                        hf.multiplexer = val.clone();
+                                                        cx.notify();
+                                                    }
+                                                })),
                                             )
-                                            .child(
-                                                div()
-                                                    .w(px(140.))
-                                                    .child(field_group(
-                                                        "Keepalive (sec)",
-                                                        theme::clean_input(&f.keepalive_secs),
-                                                    )),
-                                            ),
-                                    )
-                                    .child(field_group(
-                                        "Attach to Multiplexer Session",
-                                        div()
-                                            .flex()
-                                            .flex_row()
-                                            .gap_1p5()
-                                            .children(
-                                                [
-                                                    (None, "None"),
-                                                    (Some("tmux".to_string()), "tmux"),
-                                                    (Some("zellij".to_string()), "zellij"),
-                                                ]
-                                                .into_iter()
-                                                .enumerate()
-                                                .map(|(i, (val, lbl))| {
-                                                    let active = current_mux == val;
-                                                    Button::new(SharedString::from(format!(
-                                                        "host-mux-{i}"
-                                                    )))
-                                                    .with_variant(if active {
-                                                        gpui_kit::component::button::ButtonVariant::Primary
-                                                    } else {
-                                                        gpui_kit::component::button::ButtonVariant::Secondary
-                                                    })
-                                                    .xsmall()
-                                                    .label(lbl)
-                                                    .on_click(cx.listener(
-                                                        move |this, _, _, cx| {
-                                                            if let Some(ActiveModal::HostForm(
-                                                                ref mut hf,
-                                                            )) = this.modal
-                                                            {
-                                                                hf.multiplexer = val.clone();
-                                                                cx.notify();
-                                                            }
-                                                        },
-                                                    ))
-                                                }),
-                                            ),
-                                    ))
-                                    .when(current_mux.is_some(), |d| {
-                                        d.child(field_group(
-                                            "Session Name (auto-attaches on connect & reconnect)",
-                                            theme::clean_input(&f.multiplexer_session),
-                                        ))
-                                    }),
-                            ),
+                                        }),
+                                    ),
+                            ))
+                            .when(current_mux.is_some(), |d| {
+                                d.child(field_group(
+                                    "Multiplexer Session Name",
+                                    theme::clean_input(&f.multiplexer_session),
+                                ))
+                            }),
                     )
                     .child(
                         div()
@@ -750,25 +1145,36 @@ impl TermivexApp {
                     .child(field_group("Label", theme::clean_input(&kg.label)))
                     .child(field_group(
                         "Algorithm",
-                        div().flex().flex_row().gap_2().children(
-                            ["ed25519", "ecdsa", "rsa"].into_iter().map(|a| {
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap_1()
+                            .p_1()
+                            .rounded_lg()
+                            .bg(theme::c(CHROME))
+                            .border_1()
+                            .border_color(theme::c(LINE))
+                            .children(["ed25519", "ecdsa", "rsa"].into_iter().map(|a| {
                                 let active = alg == a;
-                                Button::new(SharedString::from(format!("alg-{a}")))
-                                    .with_variant(if active {
-                                        gpui_kit::component::button::ButtonVariant::Primary
-                                    } else {
-                                        gpui_kit::component::button::ButtonVariant::Secondary
-                                    })
-                                    .small()
-                                    .label(a.to_uppercase())
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        if let Some(ActiveModal::KeyGen(ref mut k)) = this.modal {
-                                            k.algorithm = a.into();
-                                            cx.notify();
-                                        }
-                                    }))
-                            }),
-                        ),
+                                div().flex_1().child(
+                                    Button::new(SharedString::from(format!("alg-{a}")))
+                                        .with_variant(if active {
+                                            gpui_kit::component::button::ButtonVariant::Primary
+                                        } else {
+                                            gpui_kit::component::button::ButtonVariant::Ghost
+                                        })
+                                        .small()
+                                        .w_full()
+                                        .label(a.to_uppercase())
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if let Some(ActiveModal::KeyGen(ref mut k)) = this.modal
+                                            {
+                                                k.algorithm = a.into();
+                                                cx.notify();
+                                            }
+                                        })),
+                                )
+                            })),
                     ))
                     .child(field_group("Comment", theme::clean_input(&kg.comment)))
                     .child(

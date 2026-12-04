@@ -66,10 +66,12 @@ pub struct HostFormModal {
     pub auth_method: String, // "password" | "key"
     pub password: Entity<InputState>,
     pub ssh_key_id: Option<String>,
+    pub key_picker_open: bool,
     pub identity_file_path: Option<String>,
     pub jump_host_id: Option<String>,
     pub proxy_command: Option<String>,
     pub group_id: Option<String>,
+    pub group_picker_open: bool,
     pub tags: Entity<InputState>,
     pub startup_command: Entity<InputState>,
     pub auto_reconnect: bool,

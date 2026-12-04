@@ -75,10 +75,12 @@ impl TermivexApp {
                     .masked(true)
             }),
             ssh_key_id: existing.and_then(|h| h.ssh_key_id.clone()),
+            key_picker_open: false,
             identity_file_path: existing.and_then(|h| h.identity_file_path.clone()),
             jump_host_id: existing.and_then(|h| h.jump_host_id.clone()),
             proxy_command: existing.and_then(|h| h.proxy_command.clone()),
             group_id: existing.and_then(|h| h.group_id.clone()),
+            group_picker_open: false,
             tags: cx.new(|cx| {
                 InputState::new(window, cx)
                     .placeholder("web, prod, docker")
