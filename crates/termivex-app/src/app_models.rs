@@ -5,6 +5,7 @@ use gpui_kit::component::input::{InputState, TextareaState};
 use gpui_kit::{App, Entity, Subscription};
 use std::collections::HashSet;
 use std::time::Instant;
+use termivex_core::agent::AgentApprovalPrompt;
 use termivex_core::events::{AuthInputPrompt, HostKeyPrompt};
 use termivex_core::pane_tree::{BroadcastState, PaneNode, SplitAxis};
 use termivex_core::recording::SessionRecorder;
@@ -23,6 +24,7 @@ pub enum NavSection {
     PortForward,
     Snippets,
     Recordings,
+    Agents,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -248,6 +250,7 @@ pub struct HostFormModal {
     pub status_bar_enabled: bool,
     pub status_poll_secs: Entity<InputState>,
     pub forward_agent: bool,
+    pub agent_access: String,
 }
 
 pub struct GroupFormModal {
@@ -437,6 +440,7 @@ pub enum ActiveModal {
     ImportHosts(ImportHostsModal),
     HostKeyVerify(HostKeyPrompt),
     AuthPrompt(AuthPromptModal),
+    AgentApproval(AgentApprovalPrompt),
     ConfirmBroadcast(ConfirmBroadcastModal),
     ConfirmRecording(ConfirmRecordingModal),
     CommandPalette(CommandPaletteModal),

@@ -2,14 +2,15 @@ use crate::TermivexApp;
 use crate::app_models::{ActiveModal, UpdaterUiState, VaultTransferModal, VaultTransferMode};
 use crate::theme::{
     self, ACCENT, ACCENT_SOFT, CANVAS, CHROME, DANGER, DANGER_SOFT, FG, HdButtonExt as _,
-    INFO_SOFT, LINE, MUTED, SOFT, SURFACE, WARN, WARN_SOFT,
+    INFO_SOFT, LINE, MUTED, OK_SOFT, SOFT, SURFACE, WARN, WARN_SOFT,
 };
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::input::InputState;
-use gpui_kit::component::{Icon, Sizable as _};
+use gpui_kit::component::{Disableable as _, Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use termivex_core::agent::{AgentAccessLevel, AgentApprovalDecision};
 use termivex_core::db::{HostInput, PortForwardInput, ProjectInput};
 use termivex_core::events::HostKeyDecision;
 use termivex_core::pane_tree::{SplitAxis, has_production_tag};
@@ -85,6 +86,16 @@ impl TermivexApp {
                 let status_bar_on = f.status_bar_enabled;
                 let status_poll_e = f.status_poll_secs.clone();
                 let forward_agent_on = f.forward_agent;
+                let current_agent_access = AgentAccessLevel::parse(&f.agent_access);
+                let host_tags_preview: Vec<String> = f
+                    .tags
+                    .read(cx)
+                    .value()
+                    .split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                let form_is_prod = has_production_tag(&host_tags_preview);
                 let key_picker_open = f.key_picker_open;
                 let group_picker_open = f.group_picker_open;
                 let selected_key = f
@@ -1073,7 +1084,71 @@ impl TermivexApp {
                                                 .child("Security warning: Agent forwarding lets anyone with root access on the remote server use your local SSH agent while connected. Enable only on hosts you trust."),
                                         ),
                                 )
-                            }),
+                            })
+                            .child(field_group(
+                                "AI Agent Access (default: None / invisible)",
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1p5()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .gap_1()
+                                            .p_1()
+                                            .rounded_lg()
+                                            .bg(theme::c(CHROME))
+                                            .border_1()
+                                            .border_color(theme::c(LINE))
+                                            .children(AgentAccessLevel::ALL.into_iter().map(
+                                                |lvl| {
+                                                    let eff = current_agent_access
+                                                        .effective_for_tags(&host_tags_preview);
+                                                    let active = eff == lvl;
+                                                    let disabled = form_is_prod
+                                                        && lvl == AgentAccessLevel::Auto;
+                                                    div().flex_1().child(
+                                                        Button::new(SharedString::from(format!(
+                                                            "hf-ag-acc-{}",
+                                                            lvl.as_str()
+                                                        )))
+                                                        .with_variant(if active {
+                                                            ButtonVariant::Primary
+                                                        } else {
+                                                            ButtonVariant::Ghost
+                                                        })
+                                                        .hd_compact()
+                                                        .w_full()
+                                                        .disabled(disabled)
+                                                        .label(lvl.label())
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                if let Some(
+                                                                    ActiveModal::HostForm(
+                                                                        ref mut hf,
+                                                                    ),
+                                                                ) = this.modal
+                                                                {
+                                                                    hf.agent_access =
+                                                                        lvl.as_str().into();
+                                                                }
+                                                                cx.notify();
+                                                            },
+                                                        )),
+                                                    )
+                                                },
+                                            )),
+                                    )
+                                    .when(form_is_prod, |d| {
+                                        d.child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme::c(WARN_SOFT))
+                                                .child("Production-tagged hosts are capped at Ask (Auto is disabled)."),
+                                        )
+                                    }),
+                            )),
                     )
                     .child(
                         div()
@@ -1178,6 +1253,7 @@ impl TermivexApp {
                                             status_bar_enabled: hf.status_bar_enabled,
                                             status_poll_secs,
                                             forward_agent: hf.forward_agent,
+                                            agent_access: hf.agent_access.clone(),
                                         };
                                         match this.core.db.save_host(input) {
                                             Ok(_) => {
@@ -4078,6 +4154,376 @@ impl TermivexApp {
             }
 
             ActiveModal::SnippetRun(sr) => self.render_snippet_run_modal(sr, cx).into_any_element(),
+
+            ActiveModal::AgentApproval(prompt) => {
+                let req_id_once = prompt.request_id.clone();
+                let req_id_sess = prompt.request_id.clone();
+                let req_id_deny = prompt.request_id.clone();
+                let req_id_stop = prompt.request_id.clone();
+                let has_prod = prompt.targets.iter().any(|t| t.is_production);
+                let has_risk = !prompt.risk_flags.is_empty();
+                let border_col = if has_prod || has_risk { DANGER } else { WARN };
+                let is_edit = prompt.tool == "propose_edit";
+
+                div()
+                    .w(px(640.))
+                    .max_h(px(760.))
+                    .rounded_xl()
+                    .bg(theme::c(SURFACE))
+                    .border_2()
+                    .border_color(theme::c(border_col))
+                    .shadow_lg()
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    // Header
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .px_6()
+                            .py_4()
+                            .bg(theme::hsla(border_col).opacity(0.12))
+                            .border_b_1()
+                            .border_color(theme::c(border_col))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_2p5()
+                                    .child(div().flex_shrink_0().child(theme::icon(
+                                        IconName::ShieldAlert,
+                                        20.0,
+                                        if has_prod || has_risk {
+                                            DANGER_SOFT
+                                        } else {
+                                            WARN_SOFT
+                                        },
+                                    )))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_0p5()
+                                            .child(
+                                                div()
+                                                    .text_base()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(theme::c(FG))
+                                                    .child(format!(
+                                                        "Agent Approval Required · {}",
+                                                        prompt.tool
+                                                    )),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(theme::c(MUTED))
+                                                    .truncate()
+                                                    .child(format!(
+                                                        "Session: {} · Auto-denies in {}s if unanswered",
+                                                        prompt.session_label, prompt.timeout_secs
+                                                    )),
+                                            ),
+                                    ),
+                            ),
+                    )
+                    // Scrollable Body
+                    .child(
+                        div()
+                            .id("ag-approval-scroll")
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .on_scroll(|_, _, cx| cx.stop_propagation())
+                            .px_6()
+                            .py_4()
+                            .flex()
+                            .flex_col()
+                            .gap_3p5()
+                            // Target Host(s)
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1p5()
+                                    .child(field_label("Target Host(s)"))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .flex_wrap()
+                                            .gap_2()
+                                            .children(prompt.targets.iter().map(|t| {
+                                                div()
+                                                    .px_2p5()
+                                                    .py_1p5()
+                                                    .rounded_lg()
+                                                    .bg(theme::c(CHROME))
+                                                    .border_1()
+                                                    .border_color(theme::c(if t.is_production {
+                                                        DANGER
+                                                    } else {
+                                                        LINE
+                                                    }))
+                                                    .flex()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap_2()
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(theme::c(FG))
+                                                            .child(t.host_label.clone()),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .font_family(theme::mono_font())
+                                                            .text_color(theme::c(MUTED))
+                                                            .child(t.address.clone()),
+                                                    )
+                                                    .when(t.is_production, |d| {
+                                                        d.child(
+                                                            div()
+                                                                .px_1p5()
+                                                                .py_0p5()
+                                                                .rounded_sm()
+                                                                .bg(theme::hsla(DANGER)
+                                                                    .opacity(0.24))
+                                                                .text_xs()
+                                                                .font_weight(FontWeight::SEMIBOLD)
+                                                                .text_color(theme::c(DANGER_SOFT))
+                                                                .child("PRODUCTION"),
+                                                        )
+                                                    })
+                                            })),
+                                    ),
+                            )
+                            // Risk Guard flags
+                            .when(has_risk, |d| {
+                                d.child(
+                                    div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .p_3()
+                                        .rounded_lg()
+                                        .bg(theme::hsla(DANGER).opacity(0.16))
+                                        .border_1()
+                                        .border_color(theme::c(DANGER))
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap_1p5()
+                                                .child(theme::icon(
+                                                    IconName::TriangleAlert,
+                                                    14.0,
+                                                    DANGER_SOFT,
+                                                ))
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(theme::c(DANGER_SOFT))
+                                                        .child("Risk Guard Warning"),
+                                                ),
+                                        )
+                                        .children(prompt.risk_flags.iter().map(|rf| {
+                                            div()
+                                                .w_full()
+                                                .min_w_0()
+                                                .whitespace_normal()
+                                                .text_xs()
+                                                .text_color(theme::c(DANGER_SOFT))
+                                                .child(format!("• [{}] {}", rf.code, rf.description))
+                                        })),
+                                )
+                            })
+                            // Stated reason
+                            .when_some(prompt.reason.clone(), |d, reason| {
+                                d.child(field_group(
+                                    "Agent's Stated Reason",
+                                    div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .whitespace_normal()
+                                        .px_3()
+                                        .py_2()
+                                        .rounded_lg()
+                                        .bg(theme::c(CHROME))
+                                        .border_1()
+                                        .border_color(theme::c(LINE))
+                                        .text_xs()
+                                        .text_color(theme::c(SOFT))
+                                        .child(reason),
+                                ))
+                            })
+                            // Exact command or file path
+                            .child(field_group(
+                                if is_edit {
+                                    "Remote File Path (backup created before write)"
+                                } else {
+                                    "Exact Command"
+                                },
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .whitespace_normal()
+                                    .p_3()
+                                    .rounded_lg()
+                                    .bg(theme::c(CANVAS))
+                                    .border_1()
+                                    .border_color(theme::c(LINE))
+                                    .font_family(theme::mono_font())
+                                    .text_xs()
+                                    .text_color(theme::c(FG))
+                                    .child(prompt.command_or_path.clone()),
+                            ))
+                            // Unified diff preview for propose_edit
+                            .when_some(prompt.diff_preview.clone(), |d, diff| {
+                                let lines: Vec<String> = diff.lines().map(str::to_string).collect();
+                                d.child(field_group(
+                                    "Proposed Diff Preview",
+                                    div()
+                                        .id("ag-approval-diff")
+                                        .w_full()
+                                        .min_w_0()
+                                        .max_h(px(220.))
+                                        .overflow_y_scroll()
+                                        .on_scroll(|_, _, cx| cx.stop_propagation())
+                                        .p_2p5()
+                                        .rounded_lg()
+                                        .bg(theme::c(CANVAS))
+                                        .border_1()
+                                        .border_color(theme::c(LINE))
+                                        .flex()
+                                        .flex_col()
+                                        .gap_0p5()
+                                        .font_family(theme::mono_font())
+                                        .text_xs()
+                                        .children(lines.into_iter().map(|line| {
+                                            let col = if line.starts_with('+')
+                                                && !line.starts_with("+++")
+                                            {
+                                                OK_SOFT
+                                            } else if line.starts_with('-')
+                                                && !line.starts_with("---")
+                                            {
+                                                DANGER_SOFT
+                                            } else {
+                                                MUTED
+                                            };
+                                            div()
+                                                .w_full()
+                                                .min_w_0()
+                                                .whitespace_normal()
+                                                .text_color(theme::c(col))
+                                                .child(line)
+                                        })),
+                                ))
+                            }),
+                    )
+                    // Footer with exact 4 spec actions
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .px_6()
+                            .py_3p5()
+                            .border_t_1()
+                            .border_color(theme::c(LINE))
+                            .bg(theme::c(CHROME))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        Button::new("ag-app-stop")
+                                            .danger()
+                                            .hd()
+                                            .icon(Icon::new(IconName::OctagonX))
+                                            .label("Deny + Stop Agent")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.resolve_agent_approval(
+                                                    &req_id_stop,
+                                                    AgentApprovalDecision::DenyAndStopAgent,
+                                                    cx,
+                                                );
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("ag-app-deny")
+                                            .hd_outline()
+                                            .hd()
+                                            .label("Deny")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.resolve_agent_approval(
+                                                    &req_id_deny,
+                                                    AgentApprovalDecision::Deny,
+                                                    cx,
+                                                );
+                                            })),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_2()
+                                    .when(!is_edit, |d| {
+                                        d.child(
+                                            Button::new("ag-app-session")
+                                                .hd_surface()
+                                                .hd()
+                                                .label("Allow Exact for Session")
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.resolve_agent_approval(
+                                                        &req_id_sess,
+                                                        AgentApprovalDecision::AllowExactForSession,
+                                                        cx,
+                                                    );
+                                                })),
+                                        )
+                                    })
+                                    .child(
+                                        Button::new("ag-app-once")
+                                            .primary()
+                                            .hd()
+                                            .icon(Icon::new(IconName::Check))
+                                            .label("Allow Once")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.resolve_agent_approval(
+                                                    &req_id_once,
+                                                    AgentApprovalDecision::AllowOnce,
+                                                    cx,
+                                                );
+                                            })),
+                                    ),
+                            ),
+                    )
+                    .into_any_element()
+            }
 
             ActiveModal::ConfirmRecording(cr) => {
                 let tid = cr.tab_id.clone();

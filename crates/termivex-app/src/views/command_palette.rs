@@ -47,6 +47,8 @@ pub enum PaletteAction {
     ToggleDockerPanel,
     ToggleFilesPanel,
     RegisterSshHandler,
+    OpenAgentTestShell,
+    AgentKillSwitch,
 }
 
 #[derive(Clone)]
@@ -276,6 +278,24 @@ impl TermivexApp {
                 PaletteAction::Navigate(NavSection::Recordings),
             ),
             (
+                "Go to AI Agent Broker",
+                "Manage per-host agent permissions, tokens, and encrypted audit log",
+                IconName::Bot,
+                PaletteAction::Navigate(NavSection::Agents),
+            ),
+            (
+                "Open Test Agent Shell (tvx)",
+                "Mint a session token and launch a terminal preconfigured for tvx CLI",
+                IconName::Terminal,
+                PaletteAction::OpenAgentTestShell,
+            ),
+            (
+                "Agent Kill Switch (Revoke All Tokens)",
+                "Ctrl+Shift+K / Cmd+Shift+K — stop all active agents immediately",
+                IconName::OctagonX,
+                PaletteAction::AgentKillSwitch,
+            ),
+            (
                 "Register ssh:// URL Handler",
                 "Handle ssh://user@host:port links in OS",
                 IconName::Link,
@@ -449,6 +469,12 @@ impl TermivexApp {
                 Ok(msg) => self.banner_info = Some(msg),
                 Err(e) => self.banner_error = Some(e.to_string()),
             },
+            PaletteAction::OpenAgentTestShell => {
+                self.open_agent_test_shell_tab(window, cx);
+            }
+            PaletteAction::AgentKillSwitch => {
+                self.trigger_agent_kill_switch(cx);
+            }
         }
         cx.notify();
     }

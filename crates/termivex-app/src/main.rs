@@ -23,17 +23,22 @@ use gpui_kit::component::resizable::{h_resizable, resizable_panel, v_resizable};
 use gpui_kit::component::{Icon, Sizable as _, TitleBar};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use terminal_view::TerminalView;
+use termivex_core::agent::{
+    AgentAccessLevel, AgentApprovalDecision, AgentApprovalPrompt, AgentSessionInfo,
+    ENV_AGENT_TOKEN, ENV_BROKER_ADDR, start_broker_rpc_server,
+};
 use termivex_core::cli_ipc::{
     CLI_USAGE, CliCommand, IpcAction, SshUriTarget, parse_cli_args, register_ssh_url_handler,
     start_ipc_server, try_send_ipc_to_running_instance,
 };
 use termivex_core::db::{
-    HostGroup, HostSummary, KnownHostRecord, PortForwardRule, ProjectRecord, SnippetRecord,
-    SshKeyRecord,
+    AgentAuditRecord, HostGroup, HostSummary, KnownHostRecord, PortForwardRule, ProjectRecord,
+    SnippetRecord, SshKeyRecord,
 };
 use termivex_core::events::{AuthInputPrompt, CoreEvent};
 use termivex_core::forward_manager::PortForwardStatus;
@@ -89,7 +94,14 @@ pub struct TermivexApp {
     pub sftp_ui: SftpUiState,
     pub modal: Option<ActiveModal>,
     pub pending_auth_prompt: Option<AuthInputPrompt>,
+    pub pending_agent_approvals: VecDeque<AgentApprovalPrompt>,
     pub pending_ipc_actions: Vec<IpcAction>,
+    pub broker_endpoint: Option<PathBuf>,
+    pub agent_sessions: Vec<AgentSessionInfo>,
+    pub agent_audit_entries: Vec<AgentAuditRecord>,
+    pub agent_bulk_tag_input: Entity<InputState>,
+    pub agent_bulk_level: AgentAccessLevel,
+    pub tab_agent_sessions: HashMap<String, String>,
     pub updater_state: UpdaterUiState,
     pub agent_status: AgentStatus,
     pub sync_session_passphrase: Option<String>,
@@ -116,6 +128,8 @@ impl TermivexApp {
         let sftp_host_search = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Search saved & ~/.ssh/config hosts...")
         });
+        let agent_bulk_tag_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("e.g. staging, web"));
         let local_listing =
             sftp_manager::list_local_dir(None).unwrap_or(sftp_manager::DirListResponse {
                 current_path: sftp_manager::get_default_local_dir(),
@@ -150,6 +164,17 @@ impl TermivexApp {
                 if handled {
                     cx.stop_propagation();
                 }
+                return;
+            }
+
+            // Global AI Agent Kill Switch (Ctrl+Shift+K / Cmd+Shift+K) — works from anywhere, even over modals!
+            if (ctrl && shift && ks.key.eq_ignore_ascii_case("k"))
+                || (cmd && shift && ks.key.eq_ignore_ascii_case("k"))
+            {
+                app.update(cx, |this, cx| {
+                    this.trigger_agent_kill_switch(cx);
+                });
+                cx.stop_propagation();
                 return;
             }
 
@@ -316,7 +341,14 @@ impl TermivexApp {
             },
             modal: None,
             pending_auth_prompt: None,
+            pending_agent_approvals: VecDeque::new(),
             pending_ipc_actions: startup_action.into_iter().collect(),
+            broker_endpoint: None,
+            agent_sessions: Vec::new(),
+            agent_audit_entries: Vec::new(),
+            agent_bulk_tag_input,
+            agent_bulk_level: AgentAccessLevel::ReadOnly,
+            tab_agent_sessions: HashMap::new(),
             updater_state: UpdaterUiState::Idle,
             agent_status: AgentStatus::default(),
             sync_session_passphrase: None,
@@ -331,6 +363,8 @@ impl TermivexApp {
         app.refresh_recordings(cx);
         app.refresh_sync_status();
         app.refresh_agent_status(cx);
+        app.broker_endpoint = start_broker_rpc_server(&app.rt, app.core.broker.clone(), None).ok();
+        app.refresh_agent_broker_state(cx);
         app.start_event_loop(cx);
         app.start_ipc_listener(cx);
         app.start_wake_monitor();
@@ -527,6 +561,7 @@ impl TermivexApp {
             status_bar_enabled: true,
             status_poll_secs: cx.new(|cx| InputState::new(window, cx).default_value("3")),
             forward_agent: false,
+            agent_access: "none".into(),
         })));
         self.banner_info = Some(format!(
             "Opened ssh://{}:{} — choose authentication and save to connect.",
@@ -820,6 +855,131 @@ impl TermivexApp {
         }
     }
 
+    pub fn resolve_agent_approval(
+        &mut self,
+        request_id: &str,
+        decision: AgentApprovalDecision,
+        cx: &mut Context<Self>,
+    ) {
+        self.core.agent_approvals.resolve(request_id, decision);
+        if matches!(
+            self.modal,
+            Some(ActiveModal::AgentApproval(ref p)) if p.request_id == request_id
+        ) {
+            self.modal = self
+                .pending_agent_approvals
+                .pop_front()
+                .map(ActiveModal::AgentApproval);
+        }
+        self.refresh_agent_broker_state(cx);
+    }
+
+    pub fn open_agent_test_shell_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (agent_sid, token) = self.core.broker.create_session("Test Agent Shell (tvx)");
+        let mut extra_env = HashMap::new();
+        extra_env.insert(ENV_AGENT_TOKEN.to_string(), token);
+        if let Some(ep) = &self.broker_endpoint {
+            extra_env.insert(
+                ENV_BROKER_ADDR.to_string(),
+                ep.to_string_lossy().to_string(),
+            );
+        }
+        // Prepend the directory containing `termivex` / `tvx` to PATH so `tvx` works immediately
+        if let Ok(exe) = std::env::current_exe()
+            && let Some(dir) = exe.parent()
+        {
+            let sep = if cfg!(windows) { ";" } else { ":" };
+            let existing = std::env::var("PATH").unwrap_or_default();
+            let new_path = if existing.is_empty() {
+                dir.to_string_lossy().to_string()
+            } else {
+                format!("{}{sep}{existing}", dir.display())
+            };
+            extra_env.insert("PATH".to_string(), new_path);
+        }
+
+        let tab_id = Uuid::new_v4().to_string();
+        let pane_id = Uuid::new_v4().to_string();
+        let terminal =
+            cx.new(|cx| TerminalView::new(self.core.clone(), self.rt.clone(), window, cx));
+        let files_panel = cx.new(|cx| {
+            FilesPanelView::new(
+                self.core.clone(),
+                self.rt.clone(),
+                String::new(),
+                None,
+                window,
+                cx,
+            )
+        });
+
+        match self.core.pty.spawn_local_shell_with_env(
+            self.core.events.clone(),
+            None,
+            None,
+            100,
+            30,
+            extra_env,
+        ) {
+            Ok(session_id) => {
+                terminal.update(cx, |t, cx| {
+                    t.set_session_id(session_id.clone(), cx);
+                    t.feed_status_line(
+                        "\x1b[38;5;209m● Termivex Agent Broker Shell active (TERMIVEX_AGENT_TOKEN injected · tvx in PATH)\x1b[0m\r\n\
+                         \x1b[38;5;245m  Try: `tvx hosts`, `tvx check <host>`, `tvx status <host>`, `tvx run <host> -- uptime`, `tvx audit`\x1b[0m\r\n\
+                         \x1b[38;5;245m  Closing this tab or pressing Ctrl+Shift+K immediately revokes this session's token.\x1b[0m\r\n\r\n",
+                        cx,
+                    );
+                    t.focus(window, cx);
+                });
+                files_panel.update(cx, |fp, _| fp.set_session(session_id.clone(), None));
+                let title = "Agent Shell (tvx)".to_string();
+                let subtitle = format!("Broker token · {agent_sid}");
+                let pane = TerminalPane {
+                    id: pane_id.clone(),
+                    session_id: Some(session_id),
+                    title: title.clone(),
+                    subtitle: subtitle.clone(),
+                    kind: TabKind::Local {
+                        shell: "agent-shell".into(),
+                    },
+                    status: TabStatus::Connected,
+                    cwd: None,
+                    is_production: false,
+                    mux_notice_shown: false,
+                    server_status: PaneServerStatus::disabled(),
+                    reconnect_tx: None,
+                    recorder: None,
+                    terminal,
+                };
+                let (docker_panel, docker_sub) =
+                    self.make_docker_panel(String::new(), title.clone(), window, cx);
+                self.tabs.push(WorkspaceTab {
+                    id: tab_id.clone(),
+                    title,
+                    subtitle,
+                    layout: PaneNode::leaf(pane_id.clone()),
+                    panes: vec![pane],
+                    focused_pane_id: pane_id,
+                    broadcast: BroadcastState::default(),
+                    files_open: false,
+                    files_panel,
+                    docker_open: false,
+                    docker_panel,
+                    _docker_sub: docker_sub,
+                });
+                self.tab_agent_sessions.insert(tab_id.clone(), agent_sid);
+                self.active_tab_id = Some(tab_id);
+                self.refresh_agent_broker_state(cx);
+            }
+            Err(e) => {
+                self.core.broker.revoke_session(&agent_sid);
+                self.banner_error = Some(e.to_string());
+                cx.notify();
+            }
+        }
+    }
+
     /// Cross-platform system wake-from-sleep monitor (wall-clock jump detection).
     /// Immediately probes active SSH sessions upon wake so dead sockets trigger fast reconnect.
     fn start_wake_monitor(&self) {
@@ -848,6 +1008,14 @@ impl TermivexApp {
             }
             Some(ActiveModal::AuthPrompt(ap)) => {
                 self.core.auth_prompts.resolve(&ap.prompt.request_id, None);
+            }
+            Some(ActiveModal::AgentApproval(prompt)) => {
+                self.core
+                    .agent_approvals
+                    .resolve(&prompt.request_id, AgentApprovalDecision::Deny);
+                if let Some(next) = self.pending_agent_approvals.pop_front() {
+                    self.modal = Some(ActiveModal::AgentApproval(next));
+                }
             }
             _ => {}
         }
@@ -1299,6 +1467,14 @@ impl TermivexApp {
             CoreEvent::AuthInputPrompt(prompt) => {
                 self.pending_auth_prompt = Some(prompt);
                 cx.notify();
+            }
+            CoreEvent::AgentApprovalPrompt(prompt) => {
+                if self.modal.is_none() {
+                    self.modal = Some(ActiveModal::AgentApproval(prompt));
+                } else {
+                    self.pending_agent_approvals.push_back(prompt);
+                }
+                self.refresh_agent_broker_state(cx);
             }
             CoreEvent::SystemWake => {}
         }
@@ -2574,6 +2750,10 @@ impl TermivexApp {
     pub fn force_close_tab(&mut self, tab_id: String, cx: &mut Context<Self>) {
         if let Some(pos) = self.tabs.iter().position(|t| t.id == tab_id) {
             let removed = self.tabs.remove(pos);
+            if let Some(agent_sid) = self.tab_agent_sessions.remove(&tab_id) {
+                self.core.broker.revoke_session(&agent_sid);
+                self.refresh_agent_broker_state(cx);
+            }
             let mut saved_any_recording = false;
             for pane in removed.panes {
                 if let Some(rec) = pane.recorder
@@ -2640,7 +2820,8 @@ impl TermivexApp {
     }
 
     fn render_sidebar(&self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let nav_items: [(NavSection, &str, IconName, Option<usize>); 7] = [
+        let active_agent_sessions = self.core.broker.active_session_count();
+        let nav_items: [(NavSection, &str, IconName, Option<usize>); 8] = [
             (
                 NavSection::Hosts,
                 "Hosts",
@@ -2677,6 +2858,12 @@ impl TermivexApp {
                 "Recordings",
                 IconName::Video,
                 Some(self.recordings.len()),
+            ),
+            (
+                NavSection::Agents,
+                "Agent Broker",
+                IconName::Bot,
+                Some(active_agent_sessions),
             ),
         ];
 
@@ -2823,6 +3010,8 @@ impl TermivexApp {
                                 this.active_tab_id = None;
                                 if sec == NavSection::Recordings {
                                     this.refresh_recordings(cx);
+                                } else if sec == NavSection::Agents {
+                                    this.refresh_agent_broker_state(cx);
                                 }
                                 cx.notify();
                             }))
@@ -4465,7 +4654,23 @@ impl Render for TermivexApp {
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.open_local_shell_tab(None, None, None, window, cx);
                             })),
-                    ),
+                    )
+                    // Global Agent Kill Switch button whenever any agent session is active
+                    .when(self.core.broker.active_session_count() > 0, |d| {
+                        let n = self.core.broker.active_session_count();
+                        d.child(
+                            div().ml_auto().flex_shrink_0().child(
+                                Button::new("top-agent-kill-switch")
+                                    .danger()
+                                    .hd_compact()
+                                    .icon(Icon::new(IconName::OctagonX))
+                                    .label(format!("Kill Agents ({n})"))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.trigger_agent_kill_switch(cx);
+                                    })),
+                            ),
+                        )
+                    }),
             );
 
         let main_body: AnyElement = if let Some(idx) = active_tab_index {
@@ -4483,6 +4688,7 @@ impl Render for TermivexApp {
                 NavSection::Recordings => {
                     self.render_recordings_view(window, cx).into_any_element()
                 }
+                NavSection::Agents => self.render_agents_view(window, cx).into_any_element(),
             };
             div()
                 .flex_1()
