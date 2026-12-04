@@ -5,6 +5,10 @@ All notable changes to **Termivex** will be documented in this file.
 ## [Unreleased]
 
 ### Added
+- **End-to-End Encrypted Cloud Sync (User-Owned Storage)**:
+  - Client-side zero-knowledge vault sync over **S3-compatible** (AWS S3, Cloudflare R2, MinIO with pure-Rust AWS SigV4), **WebDAV** (HTTPS + Basic Auth), and **Git repositories** (`git` CLI with `GIT_TERMINAL_PROMPT=0`), reusing the encrypted `.tvex` format (`Argon2id + ChaCha20-Poly1305`) with a sync passphrase separate from the OS keyring (in-memory per session by default, with optional opt-in OS Keyring storage).
+  - Lossless per-record 3-way merge and interactive conflict resolution modal (`Keep Local` / `Keep Remote` / `Keep Both`), backed by local encrypted `sync_config` and `sync_state` tables.
+  - Added security documentation in `docs/sync-threat-model.md`.
 - **Split Panes & Broadcast Input**:
   - Arbitrary horizontal and vertical split panes per tab with resizable dividers, per-pane focus borders, compact pane headers (status dot, title, `PROD` badge, `BCAST` toggle, close button), independent per-pane auto-reconnect overlays, and a searchable **Split Host** picker modal (Local Shell, Vault hosts, and `~/.ssh/config`).
   - **Broadcast Input** (`Ctrl+Shift+I` / `Cmd+Shift+I`) routing typed keystrokes, snippets, and bracketed pastes simultaneously across selected panes, paired with a high-visibility `"Broadcasting to N panes"` banner, 1-click Stop button, and a **Production Safety Guard** confirmation modal whenever any `production`/`prod`-tagged host is included.
