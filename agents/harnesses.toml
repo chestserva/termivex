@@ -540,66 +540,83 @@ fix = "Run `bun upgrade` so Bun is >= 1.3.14, or use the standalone script / Hom
 # ---------------------------------------------------------------------------
 
 [[harnesses]]
-id = "gemini-cli"
-name = "Gemini CLI"
-homepage = "https://geminicli.com"
-docs = "https://geminicli.com/docs/get-started/installation"
-license = "Apache-2.0"
-open_source = true
-account = "Google account (free tier available) or Gemini API key (`GEMINI_API_KEY`)"
-binaries = ["gemini"]
+id = "antigravity-cli"
+name = "Antigravity CLI"
+homepage = "https://antigravity.google/product/antigravity-cli"
+docs = "https://antigravity.google/docs/cli/overview"
+license = "Proprietary"
+open_source = false
+account = "Google account sign-in via browser (stored in system keyring)"
+binaries = ["agy", "antigravity"]
 version_args = ["--version"]
 version_regex = '(\d+\.\d+\.\d+)'
-candidate_dirs_unix = ["~/.local/bin", "/usr/local/bin", "/opt/homebrew/bin"]
-candidate_dirs_windows = ["%USERPROFILE%\\.local\\bin"]
+candidate_dirs_unix = ["~/.local/bin", "~/.gemini/antigravity-cli/bin", "/usr/local/bin", "/opt/homebrew/bin", "~/.local/share/mise/shims"]
+candidate_dirs_windows = ["%USERPROFILE%\\.local\\bin", "%USERPROFILE%\\.gemini\\antigravity-cli\\bin"]
 auth_env_vars = ["GEMINI_API_KEY", "GOOGLE_API_KEY"]
-login_steps = "Run `gemini` to sign in with your Google account, or set `GEMINI_API_KEY`."
+login_steps = "Run `agy` in a terminal to sign in with your Google account via browser (credentials are stored in your system keyring)."
 adapter_preference = "mcp"
-supports_acp = false
-context_files = ["GEMINI.md"]
-mcp_config_path = ".gemini/settings.json"
+supports_acp = true
+context_files = ["AGENTS.md", "GEMINI.md"]
+mcp_config_path = ".gemini/antigravity-cli/mcp.json"
 mcp_config_format = "json-mcp-servers"
-skills_dir = ".gemini/skills"
-sources = ["https://geminicli.com/docs/get-started/installation", "https://github.com/google-gemini/gemini-cli"]
+skills_dir = ".agents/skills"
+sources = ["https://antigravity.google/product/antigravity-cli", "https://github.com/google-antigravity/antigravity-cli"]
 verified_at = "2026-12-04"
 
 [[harnesses.prerequisites]]
-id = "node"
-label = "Node.js >= 20"
-os = ["linux", "macos", "windows"]
-check_bin = "node"
-min_version = "20.0.0"
-install_url = "https://nodejs.org/"
+id = "curl"
+label = "curl (for native installer)"
+os = ["linux", "macos"]
+check_bin = "curl"
+install_url = "https://curl.se/download.html"
 optional = false
 
 [[harnesses.install_methods]]
-id = "npm"
-label = "npm Global Install (Recommended)"
-os = ["linux", "macos", "windows"]
-command = "npm install -g @google/gemini-cli"
-update_command = "npm install -g @google/gemini-cli@latest"
-uninstall_command = "npm uninstall -g @google/gemini-cli"
-needs = ["node", "npm"]
+id = "native-unix"
+label = "Official Installer (Recommended)"
+os = ["linux", "macos"]
+command = "curl -fsSL https://antigravity.google/cli/install.sh | bash"
+update_command = "agy update"
+uninstall_command = "rm -rf ~/.local/bin/agy ~/.gemini/antigravity-cli"
+needs = ["curl", "bash"]
 requires_admin = false
-pipes_remote_script = false
+pipes_remote_script = true
+script_url = "https://antigravity.google/cli/install.sh"
 recommended = true
-post_install = "Note: Homebrew's `gemini-cli` formula is deprecated; use npm instead. Run `gemini` to sign in."
+post_install = "Ensure `~/.local/bin` is on your PATH, then run `agy` to sign in with Google."
 
 [[harnesses.install_methods]]
-id = "npx"
-label = "Run without installing (npx)"
-os = ["linux", "macos", "windows"]
-command = "npx @google/gemini-cli"
-needs = ["node", "npm"]
+id = "native-win-ps"
+label = "PowerShell Installer (Recommended)"
+os = ["windows"]
+command = "irm https://antigravity.google/cli/install.ps1 | iex"
+update_command = "agy update"
+uninstall_command = "Remove-Item -Recurse -Force \"$env:USERPROFILE\\.local\\bin\\agy.exe\", \"$env:USERPROFILE\\.gemini\\antigravity-cli\""
+needs = []
 requires_admin = false
-pipes_remote_script = false
+pipes_remote_script = true
+script_url = "https://antigravity.google/cli/install.ps1"
+recommended = true
+post_install = "Restart your terminal so `%USERPROFILE%\\.local\\bin` is on PATH, then run `agy`."
+
+[[harnesses.install_methods]]
+id = "native-win-cmd"
+label = "Command Prompt (CMD)"
+os = ["windows"]
+command = "curl -fsSL https://antigravity.google/cli/install.cmd -o install.cmd && install.cmd && del install.cmd"
+update_command = "agy update"
+uninstall_command = "Remove-Item -Recurse -Force \"$env:USERPROFILE\\.local\\bin\\agy.exe\", \"$env:USERPROFILE\\.gemini\\antigravity-cli\""
+needs = ["curl"]
+requires_admin = false
+pipes_remote_script = true
+script_url = "https://antigravity.google/cli/install.cmd"
 recommended = false
-post_install = "Runs ephemerally without global install."
+post_install = "Run `agy --version` in a new terminal to verify."
 
 [[harnesses.troubleshooting]]
-symptom = "Node version too old (< 20)"
-fix = "Install Node.js 20+ via https://nodejs.org or `mise use -g node@22`."
+symptom = "agy: command not found after install"
+fix = "Add `~/.local/bin` (and `~/.gemini/antigravity-cli/bin`) to your shell PATH or run `agy install`."
 
 [[harnesses.troubleshooting]]
-symptom = "Homebrew gemini-cli deprecation warning"
-fix = "Uninstall the deprecated brew formula (`brew uninstall gemini-cli`) and install via `npm install -g @google/gemini-cli`."
+symptom = "Browser sign-in did not open on headless Linux"
+fix = "Run `agy` inside an interactive terminal tab to copy the sign-in URL and complete Google OAuth."

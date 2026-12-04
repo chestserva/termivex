@@ -69,7 +69,7 @@ There is no Electron, no WebView2/WebKitGTK, and no Node.js runtime — just a s
 - **1-Click GitHub Releases Auto-Updater**: Checks GitHub Releases with ETag caching, streams live download progress, verifies SHA-256 checksums against `SHA256SUMS.txt`, and performs 1-click self-update & restart on Linux, macOS (`.app`), and Windows (NSIS).
 
 ### AI Agent Hub & Broker (Bring Your Own Agent)
-- **Zero Bundled Models or API Keys**: Termivex never ships an LLM, never asks for your AI API keys, and never silently installs binaries. Instead, the **Agents** sidebar lets you connect your own installed AI coding agents (**Claude Code**, **OpenAI Codex CLI**, **OpenCode**, **Pi**, **Oh My Pi**, **Gemini CLI**, or custom CLI agents) to your SSH infrastructure through Termivex's local **Agent Broker** (`tvx` CLI).
+- **Zero Bundled Models or API Keys**: Termivex never ships an LLM, never asks for your AI API keys, and never silently installs binaries. Instead, the **Agents** sidebar lets you connect your own installed AI coding agents (**Claude Code**, **OpenAI Codex CLI**, **OpenCode**, **Pi**, **Oh My Pi**, **Antigravity CLI**, or custom CLI agents) to your SSH infrastructure through Termivex's local **Agent Broker** (`tvx` CLI).
 - **Per-Host Access Control & Risk Guard**: Every Vault host defaults to `None` (invisible to agents) and can be explicitly granted `ReadOnly`, `Propose`, `Ask`, or `Auto` access (`production`/`prod`-tagged hosts are automatically capped at `Ask`). Risky commands (`rm -rf`, `systemctl stop/restart`, `docker rm`, `reboot`, `chmod -R`, etc.) always require explicit native confirmation, outputs are redacted for secrets before reaching any agent, and a global **Kill Switch (`Ctrl+Shift+K` / `Cmd+Shift+K`)** immediately cancels active agent operations.
 - **Guided Agent Hub**: Detects installed harnesses across your login-shell `PATH`, checks prerequisites (e.g., Node.js version), warns on legacy package or multi-binary conflicts, previews remote installer scripts before running, and types install commands into a Termivex terminal **without auto-pressing Enter**.
 
@@ -81,7 +81,7 @@ There is no Electron, no WebView2/WebKitGTK, and no Node.js runtime — just a s
 | [OpenCode](https://opencode.ai) | MIT | `mcp` | Install Script V2 (Recommended) | [docs/agents/opencode.md](docs/agents/opencode.md) |
 | [Pi Coding Agent](https://pi.dev) | MIT | `cli` | Official Installer (Recommended) | [docs/agents/pi.md](docs/agents/pi.md) |
 | [omp (Oh My Pi)](https://omp.sh) | MIT | `mcp` / `acp` | Install Script (SHA-256 verified, Recommended) | [docs/agents/omp.md](docs/agents/omp.md) |
-| [Gemini CLI](https://geminicli.com) | Apache-2.0 | `mcp` | npm Global Install (Recommended) | [docs/agents/gemini-cli.md](docs/agents/gemini-cli.md) |
+| [Antigravity CLI](https://antigravity.google/product/antigravity-cli) | Proprietary | `mcp` / `acp` | Official Installer (Recommended) | [docs/agents/antigravity-cli.md](docs/agents/antigravity-cli.md) |
 <!-- AGENTS_TABLE_END -->
 
 ---

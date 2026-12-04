@@ -5,6 +5,7 @@
 //! per-session tokens, and an instant global kill switch.
 
 pub mod broker;
+pub mod chat;
 pub mod hub;
 pub mod manifest;
 pub mod policy;

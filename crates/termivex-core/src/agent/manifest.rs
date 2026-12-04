@@ -310,7 +310,7 @@ mod tests {
                 "opencode",
                 "pi",
                 "omp",
-                "gemini-cli"
+                "antigravity-cli"
             ]
         );
         for h in &m.harnesses {

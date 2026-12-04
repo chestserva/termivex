@@ -72,20 +72,32 @@ pub fn detect_agent_hub() -> HubDetectionReport {
     };
     let search_dirs = resolve_search_directories();
     let npm_prefix = detect_npm_global_prefix(&search_dirs);
-    detect_agent_hub_with_dirs(
+    detect_agent_hub_internal(
         &manifest,
         &search_dirs,
         npm_prefix.as_deref(),
         current_os_key(),
+        true,
     )
 }
 
-/// Testable core detector taking explicit search directories, npm prefix, and OS key.
+/// Testable core detector taking explicit search directories, npm prefix, and OS key
+/// without scanning the host user's home candidate directories.
 pub fn detect_agent_hub_with_dirs(
     manifest: &HarnessManifest,
     search_dirs: &[PathBuf],
     npm_prefix: Option<&Path>,
     os_key: &str,
+) -> HubDetectionReport {
+    detect_agent_hub_internal(manifest, search_dirs, npm_prefix, os_key, false)
+}
+
+fn detect_agent_hub_internal(
+    manifest: &HarnessManifest,
+    search_dirs: &[PathBuf],
+    npm_prefix: Option<&Path>,
+    os_key: &str,
+    include_candidate_dirs: bool,
 ) -> HubDetectionReport {
     let tool_names = [
         "node", "npm", "bun", "git", "brew", "winget", "scoop", "mise", "pacman", "paru", "nix",
@@ -111,6 +123,7 @@ pub fn detect_agent_hub_with_dirs(
             npm_prefix,
             &available_tools,
             os_key,
+            include_candidate_dirs,
         ));
     }
 
@@ -127,30 +140,34 @@ fn detect_single_harness(
     npm_prefix: Option<&Path>,
     available_tools: &HashMap<String, Option<String>>,
     os_key: &str,
+    include_candidate_dirs: bool,
 ) -> DetectedHarness {
     let mut expanded_dirs: Vec<PathBuf> = search_dirs.to_vec();
-    let extra = if os_key == "windows" {
-        &spec.candidate_dirs_windows
-    } else {
-        &spec.candidate_dirs_unix
-    };
-    for raw in extra {
-        if let Some(p) = expand_candidate_dir(raw)
-            && !expanded_dirs.iter().any(|d| d == &p)
-        {
-            expanded_dirs.push(p);
-        }
-    }
-
-    let mut all_found_paths: Vec<PathBuf> = Vec::new();
-    for bin in &spec.binaries {
-        for p in find_binaries_in_dirs(bin, &expanded_dirs) {
-            if !all_found_paths.iter().any(|x| x == &p) {
-                all_found_paths.push(p);
+    if include_candidate_dirs {
+        let extra = if os_key == "windows" {
+            &spec.candidate_dirs_windows
+        } else {
+            &spec.candidate_dirs_unix
+        };
+        for raw in extra {
+            if let Some(p) = expand_candidate_dir(raw)
+                && !expanded_dirs.iter().any(|d| d == &p)
+            {
+                expanded_dirs.push(p);
             }
         }
     }
 
+    let mut raw_found_paths: Vec<PathBuf> = Vec::new();
+    for bin in &spec.binaries {
+        for p in find_binaries_in_dirs(bin, &expanded_dirs) {
+            if !raw_found_paths.iter().any(|x| x == &p) {
+                raw_found_paths.push(p);
+            }
+        }
+    }
+
+    let all_found_paths = deduplicate_install_paths(&raw_found_paths, &spec.binaries);
     let primary_path = all_found_paths.first().cloned();
     let version = primary_path
         .as_deref()
@@ -469,6 +486,104 @@ fn run_command_with_timeout(bin: &Path, args: &[&str], timeout: Duration) -> Opt
     }
 }
 
+/// Collapse duplicate paths that belong to the same single installation:
+/// - symlinks resolving to the same canonical target
+/// - version-manager shim + install + command-wrapper triples (`mise`, `asdf`, `volta`, `nvm`, `fnm`)
+/// - Homebrew Cellar + bin links
+/// - multiple alias binaries in the same install directory (e.g. `agy` + `antigravity`)
+fn deduplicate_install_paths(paths: &[PathBuf], preferred_bins: &[String]) -> Vec<PathBuf> {
+    let mut groups: Vec<(String, PathBuf)> = Vec::new();
+    let mut seen_canonical: HashSet<PathBuf> = HashSet::new();
+
+    for p in paths {
+        let canonical = std::fs::canonicalize(p).unwrap_or_else(|_| p.clone());
+        if !seen_canonical.insert(canonical.clone()) {
+            continue;
+        }
+        let key = install_group_key(p, &canonical);
+        if let Some((_, existing)) = groups.iter_mut().find(|(k, _)| k == &key) {
+            if path_preference_rank(p, preferred_bins)
+                < path_preference_rank(existing, preferred_bins)
+            {
+                *existing = p.clone();
+            }
+        } else {
+            groups.push((key, p.clone()));
+        }
+    }
+
+    groups.into_iter().map(|(_, p)| p).collect()
+}
+
+fn install_group_key(raw: &Path, canonical: &Path) -> String {
+    let norm = raw
+        .to_string_lossy()
+        .replace('\\', "/")
+        .to_ascii_lowercase();
+    let cnorm = canonical
+        .to_string_lossy()
+        .replace('\\', "/")
+        .to_ascii_lowercase();
+
+    for s in [&norm, &cnorm] {
+        if s.contains("/mise/shims/")
+            || s.contains("/mise/installs/")
+            || s.contains("/mise/command-wrappers/")
+        {
+            return "vm:mise".to_string();
+        }
+        if s.contains("/.asdf/shims/") || s.contains("/.asdf/installs/") {
+            return "vm:asdf".to_string();
+        }
+        if s.contains("/.volta/bin/") || s.contains("/.volta/tools/") {
+            return "vm:volta".to_string();
+        }
+        if s.contains("/.nvm/versions/") {
+            return "vm:nvm".to_string();
+        }
+        if s.contains("/.fnm/") {
+            return "vm:fnm".to_string();
+        }
+        if s.contains("/opt/homebrew/")
+            || s.contains("/linuxbrew/")
+            || s.contains("/homebrew/cellar/")
+        {
+            return "pm:homebrew".to_string();
+        }
+    }
+
+    // Group alias binaries that live inside the exact same install directory
+    canonical
+        .parent()
+        .map(|d| format!("dir:{}", d.to_string_lossy()))
+        .unwrap_or_else(|| format!("file:{cnorm}"))
+}
+
+fn path_preference_rank(path: &Path, preferred_bins: &[String]) -> (u8, usize) {
+    let norm = path
+        .to_string_lossy()
+        .replace('\\', "/")
+        .to_ascii_lowercase();
+    // Prefer real installed binaries over shims/command-wrappers so version probe & launch are fastest
+    let kind_rank = if norm.contains("/shims/") {
+        2
+    } else if norm.contains("/command-wrappers/") {
+        1
+    } else {
+        0
+    };
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .trim_end_matches(".exe");
+    let bin_rank = preferred_bins
+        .iter()
+        .position(|b| b.eq_ignore_ascii_case(file_name))
+        .unwrap_or(preferred_bins.len());
+    (kind_rank, bin_rank)
+}
+
 /// Fetch an official install script over HTTPS for read-only preview ("View Script" button).
 pub async fn fetch_install_script_preview(url: &str) -> AppResult<String> {
     if !url.starts_with("https://") {
@@ -566,12 +681,71 @@ mod tests {
         assert_eq!(pi.status, HarnessInstallStatus::Conflict);
         assert!(pi.conflicts[0].contains("@mariozechner/pi-coding-agent"));
 
-        let gemini = by_id("gemini-cli");
-        assert_eq!(gemini.status, HarnessInstallStatus::PrerequisiteMissing);
-        assert!(!gemini.prerequisites[0].satisfied);
+        let agy = by_id("antigravity-cli");
+        assert_eq!(agy.status, HarnessInstallStatus::NotInstalled);
 
         let codex = by_id("codex");
         assert_eq!(codex.status, HarnessInstallStatus::NotInstalled);
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mise_shims_installs_and_alias_binaries_do_not_trigger_false_conflict() {
+        let root = std::env::temp_dir().join(format!("termivex-mise-{}", Uuid::new_v4()));
+        let mise_shims = root.join(".local/share/mise/shims");
+        let mise_wrappers = root.join(".local/share/mise/command-wrappers/bin");
+        let mise_opencode =
+            root.join(".local/share/mise/installs/opencode/latest/node_modules/.bin");
+        let mise_agy = root.join(".local/share/mise/installs/antigravity-cli/1.5.22");
+
+        make_fake_bin(&mise_shims, "opencode", "2.0.1");
+        make_fake_bin(&mise_opencode, "opencode", "2.0.1");
+        make_fake_bin(&mise_wrappers, "opencode", "2.0.1");
+        // Both alias binaries (`agy` and `antigravity`) in the same install dir
+        make_fake_bin(&mise_agy, "agy", "1.5.23");
+        make_fake_bin(&mise_agy, "antigravity", "1.5.23");
+        make_fake_bin(&mise_shims, "agy", "1.5.23");
+
+        let manifest = HarnessManifest::load_bundled().unwrap();
+        let report = detect_agent_hub_with_dirs(
+            &manifest,
+            &[
+                mise_shims,
+                mise_wrappers,
+                mise_opencode.clone(),
+                mise_agy.clone(),
+            ],
+            None,
+            "linux",
+        );
+
+        let opencode = report
+            .harnesses
+            .iter()
+            .find(|h| h.spec.id == "opencode")
+            .unwrap();
+        assert_eq!(opencode.status, HarnessInstallStatus::Installed);
+        assert!(opencode.conflicts.is_empty());
+        assert_eq!(opencode.all_found_paths.len(), 1);
+        assert_eq!(
+            opencode.binary_path.as_deref(),
+            Some(mise_opencode.join("opencode").as_path())
+        );
+
+        let agy = report
+            .harnesses
+            .iter()
+            .find(|h| h.spec.id == "antigravity-cli")
+            .unwrap();
+        assert_eq!(agy.status, HarnessInstallStatus::Installed);
+        assert!(agy.conflicts.is_empty());
+        assert_eq!(agy.all_found_paths.len(), 1);
+        assert_eq!(
+            agy.binary_path.as_deref(),
+            Some(mise_agy.join("agy").as_path())
+        );
 
         let _ = std::fs::remove_dir_all(root);
     }
