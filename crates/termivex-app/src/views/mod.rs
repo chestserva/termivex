@@ -1,3 +1,4 @@
+pub mod command_palette;
 pub mod hosts;
 pub mod import_wizard;
 pub mod keychain;

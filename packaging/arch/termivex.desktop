@@ -1,10 +1,11 @@
 [Desktop Entry]
 Name=Termivex
 Comment=Native GPU-accelerated SSH, SFTP, Keychain, Port Forwarding & Terminal Manager
-Exec=termivex
+Exec=termivex %u
 Icon=termivex
 Terminal=false
 Type=Application
 Categories=System;TerminalEmulator;Network;Development;
 Keywords=ssh;sftp;terminal;shell;tunnel;port-forwarding;
+MimeType=x-scheme-handler/ssh;
 StartupWMClass=termivex

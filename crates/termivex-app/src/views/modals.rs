@@ -4061,6 +4061,144 @@ impl TermivexApp {
             ActiveModal::SftpHostPicker => {
                 self.render_sftp_host_picker_modal(cx).into_any_element()
             }
+
+            ActiveModal::CommandPalette(cp) => {
+                self.render_command_palette_modal(cp, cx).into_any_element()
+            }
+
+            ActiveModal::SnippetRun(sr) => self.render_snippet_run_modal(sr, cx).into_any_element(),
+
+            ActiveModal::ConfirmRecording(cr) => {
+                let tid = cr.tab_id.clone();
+                let pid = cr.pane_id.clone();
+                let path_input = cr.output_path.clone();
+                div()
+                    .w(px(520.))
+                    .rounded_xl()
+                    .bg(theme::c(SURFACE))
+                    .border_1()
+                    .border_color(theme::c(WARN))
+                    .shadow_lg()
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .px_6()
+                            .py_4()
+                            .border_b_1()
+                            .border_color(theme::c(LINE))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_2p5()
+                                    .child(theme::icon(IconName::Video, 18.0, DANGER_SOFT))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_0p5()
+                                            .child(
+                                                div()
+                                                    .text_base()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(theme::c(FG))
+                                                    .child("Record Terminal Session (.cast)"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(theme::c(MUTED))
+                                                    .child(format!("Pane: {}", cr.pane_title)),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                Button::new("rec-x-close")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(Icon::new(IconName::X))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.modal = None;
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .px_6()
+                            .py_5()
+                            .flex()
+                            .flex_col()
+                            .gap_4()
+                            .child(
+                                div()
+                                    .p_3()
+                                    .rounded_lg()
+                                    .bg(theme::hsla(WARN).opacity(0.14))
+                                    .border_1()
+                                    .border_color(theme::c(WARN))
+                                    .flex()
+                                    .flex_row()
+                                    .items_start()
+                                    .gap_2p5()
+                                    .child(theme::icon(IconName::TriangleAlert, 16.0, WARN_SOFT))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .text_xs()
+                                            .text_color(theme::c(WARN_SOFT))
+                                            .child("Security Notice: Session recording captures all output printed to this terminal — including any echoed passwords, API tokens, or secrets. Output is saved in standard asciinema v2 (.cast) format with owner-only permissions (0600)."),
+                                    ),
+                            )
+                            .child(field_group(
+                                "Output .cast File Path",
+                                theme::clean_input(&cr.output_path),
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_end()
+                            .gap_2()
+                            .px_6()
+                            .py_3p5()
+                            .border_t_1()
+                            .border_color(theme::c(LINE))
+                            .bg(theme::c(CHROME))
+                            .child(
+                                Button::new("rec-cancel")
+                                    .ghost()
+                                    .small()
+                                    .label("Cancel")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.modal = None;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("rec-confirm")
+                                    .danger()
+                                    .small()
+                                    .icon(Icon::new(IconName::Video))
+                                    .label("Start Recording")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let raw = path_input.read(cx).value().trim().to_string();
+                                        let path = std::path::PathBuf::from(raw);
+                                        this.confirm_start_recording(&tid, &pid, path, cx);
+                                    })),
+                            ),
+                    )
+                    .into_any_element()
+            }
         };
 
         Some(

@@ -173,6 +173,16 @@ jobs:
             <key>CFBundlePackageType</key><string>APPL</string>
             <key>LSMinimumSystemVersion</key><string>12.0</string>
             <key>NSHighResolutionCapable</key><true/>
+            <key>CFBundleURLTypes</key>
+            <array>
+              <dict>
+                <key>CFBundleURLName</key><string>SSH URL</string>
+                <key>CFBundleURLSchemes</key>
+                <array>
+                  <string>ssh</string>
+                </array>
+              </dict>
+            </array>
           </dict>
           </plist>
           EOF

@@ -3,9 +3,11 @@ use crate::files_panel::FilesPanelView;
 use crate::terminal_view::{BroadcastSink, TerminalView};
 use gpui_kit::component::input::{InputState, TextareaState};
 use gpui_kit::{App, Entity, Subscription};
+use std::collections::HashSet;
 use std::time::Instant;
 use termivex_core::events::{AuthInputPrompt, HostKeyPrompt};
 use termivex_core::pane_tree::{BroadcastState, PaneNode, SplitAxis};
+use termivex_core::recording::SessionRecorder;
 use termivex_core::server_status::{CpuSample, DEFAULT_STATUS_POLL_SECS, ServerStatusSnapshot};
 use termivex_core::sftp_manager::SftpEntry;
 use termivex_core::sync::SyncBackendKind;
@@ -97,6 +99,7 @@ pub struct TerminalPane {
     pub is_production: bool,
     pub mux_notice_shown: bool,
     pub server_status: PaneServerStatus,
+    pub recorder: Option<SessionRecorder>,
     pub reconnect_tx: Option<tokio::sync::watch::Sender<Option<ReconnectSignal>>>,
     pub terminal: Entity<TerminalView>,
 }
@@ -350,6 +353,38 @@ pub struct SplitHostPickerModal {
     pub search: Entity<InputState>,
 }
 
+pub struct ConfirmRecordingModal {
+    pub tab_id: String,
+    pub pane_id: String,
+    pub pane_title: String,
+    pub output_path: Entity<InputState>,
+}
+
+pub struct CommandPaletteModal {
+    pub query: Entity<InputState>,
+    pub selected_index: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct MultiHostSnippetResult {
+    pub host_id: String,
+    pub host_label: String,
+    pub exit_code: Option<u32>,
+    pub stdout: String,
+    pub stderr: String,
+    pub error: Option<String>,
+}
+
+pub struct SnippetRunModal {
+    pub snippet_label: String,
+    pub template: String,
+    pub vars: Vec<(String, Entity<InputState>)>,
+    pub multi_host_mode: bool,
+    pub selected_host_ids: HashSet<String>,
+    pub running: bool,
+    pub results: Vec<MultiHostSnippetResult>,
+}
+
 pub struct PendingSyncConflicts {
     pub plan: MergePlan,
     pub remote_etag: Option<String>,
@@ -401,6 +436,9 @@ pub enum ActiveModal {
     HostKeyVerify(HostKeyPrompt),
     AuthPrompt(AuthPromptModal),
     ConfirmBroadcast(ConfirmBroadcastModal),
+    ConfirmRecording(ConfirmRecordingModal),
+    CommandPalette(CommandPaletteModal),
+    SnippetRun(Box<SnippetRunModal>),
     SplitHostPicker(SplitHostPickerModal),
     UnsavedClose(UnsavedCloseModal),
     UpdateDetails,

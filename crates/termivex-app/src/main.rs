@@ -9,9 +9,9 @@ mod theme;
 mod views;
 
 use app_models::{
-    ActiveModal, AuthPromptModal, ConfirmBroadcastModal, NavSection, PaneServerStatus,
-    ReconnectSignal, SftpUiState, SplitHostPickerModal, TabKind, TabStatus, TerminalPane,
-    UnsavedCloseModal, UpdaterUiState, VaultTransferMode, WorkspaceTab,
+    ActiveModal, AuthPromptModal, ConfirmBroadcastModal, ConfirmRecordingModal, HostFormModal,
+    NavSection, PaneServerStatus, ReconnectSignal, SftpUiState, SplitHostPickerModal, TabKind,
+    TabStatus, TerminalPane, UnsavedCloseModal, UpdaterUiState, VaultTransferMode, WorkspaceTab,
 };
 use assets::TermivexAssets;
 use docker_panel::{DockerExecRequest, DockerPanelView};
@@ -23,9 +23,14 @@ use gpui_kit::component::resizable::{h_resizable, resizable_panel, v_resizable};
 use gpui_kit::component::{Icon, Sizable as _, TitleBar};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use terminal_view::TerminalView;
+use termivex_core::cli_ipc::{
+    CLI_USAGE, CliCommand, IpcAction, SshUriTarget, parse_cli_args, register_ssh_url_handler,
+    start_ipc_server, try_send_ipc_to_running_instance,
+};
 use termivex_core::db::{
     HostGroup, HostSummary, KnownHostRecord, PortForwardRule, ProjectRecord, SnippetRecord,
     SshKeyRecord,
@@ -37,6 +42,7 @@ use termivex_core::pane_tree::{
 };
 use termivex_core::pty_manager::{SshConfigHost, parse_user_ssh_config};
 use termivex_core::reconnect::{BackoffSchedule, WakeDetector};
+use termivex_core::recording::{SessionRecorder, format_recording_timer};
 use termivex_core::server_status::{
     DEFAULT_STATUS_POLL_SECS, LINUX_STATUS_PROBE_CMD, StatusProbeResult, clamp_poll_secs,
     format_bytes_compact, format_uptime_compact, parse_linux_status_output,
@@ -77,6 +83,7 @@ pub struct TermivexApp {
     pub sftp_ui: SftpUiState,
     pub modal: Option<ActiveModal>,
     pub pending_auth_prompt: Option<AuthInputPrompt>,
+    pub pending_ipc_actions: Vec<IpcAction>,
     pub updater_state: UpdaterUiState,
     pub agent_status: AgentStatus,
     pub sync_session_passphrase: Option<String>,
@@ -90,6 +97,7 @@ impl TermivexApp {
     fn new(
         core: Arc<CoreState>,
         rt: tokio::runtime::Handle,
+        startup_action: Option<IpcAction>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -137,6 +145,40 @@ impl TermivexApp {
                     cx.stop_propagation();
                 }
                 return;
+            }
+
+            // Command Palette toggle (Ctrl+K / Cmd+K) — works from anywhere unless another modal is open
+            if (ctrl && !shift && ks.key.eq_ignore_ascii_case("k"))
+                || (cmd && !shift && ks.key.eq_ignore_ascii_case("k"))
+            {
+                let can_toggle = matches!(
+                    app.read(cx).modal,
+                    None | Some(ActiveModal::CommandPalette(_))
+                );
+                if can_toggle {
+                    app.update(cx, |this, cx| {
+                        this.toggle_command_palette(window, cx);
+                    });
+                    cx.stop_propagation();
+                    return;
+                }
+            }
+
+            // Command Palette keyboard navigation (Up / Down / Enter)
+            if matches!(app.read(cx).modal, Some(ActiveModal::CommandPalette(_))) {
+                if ks.key.eq_ignore_ascii_case("up") {
+                    app.update(cx, |this, cx| this.move_palette_selection(-1, cx));
+                    cx.stop_propagation();
+                    return;
+                } else if ks.key.eq_ignore_ascii_case("down") {
+                    app.update(cx, |this, cx| this.move_palette_selection(1, cx));
+                    cx.stop_propagation();
+                    return;
+                } else if ks.key.eq_ignore_ascii_case("enter") {
+                    app.update(cx, |this, cx| this.execute_palette_selection(window, cx));
+                    cx.stop_propagation();
+                    return;
+                }
             }
 
             // Global shortcuts (don't fire while a modal is open)
@@ -266,6 +308,7 @@ impl TermivexApp {
             },
             modal: None,
             pending_auth_prompt: None,
+            pending_ipc_actions: startup_action.into_iter().collect(),
             updater_state: UpdaterUiState::Idle,
             agent_status: AgentStatus::default(),
             sync_session_passphrase: None,
@@ -280,11 +323,327 @@ impl TermivexApp {
         app.refresh_sync_status();
         app.refresh_agent_status(cx);
         app.start_event_loop(cx);
+        app.start_ipc_listener(cx);
         app.start_wake_monitor();
         app.start_status_poller(cx);
         app.start_server_status_poller(cx);
         app.check_github_updates(cx);
         app
+    }
+
+    fn start_ipc_listener(&self, cx: &mut Context<Self>) {
+        let Some(mut rx) = start_ipc_server(&self.rt) else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            while let Some(action) = rx.recv().await {
+                let res = this.update(cx, |this, cx| {
+                    this.pending_ipc_actions.push(action);
+                    cx.notify();
+                });
+                if res.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub fn handle_ipc_action(
+        &mut self,
+        action: IpcAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            IpcAction::Connect { target } => {
+                let needle = target.trim().to_ascii_lowercase();
+                if let Some(h) = self.hosts.iter().find(|h| {
+                    h.label.to_ascii_lowercase() == needle
+                        || h.id.to_ascii_lowercase() == needle
+                        || h.address.to_ascii_lowercase() == needle
+                }) {
+                    let id = h.id.clone();
+                    let label = h.label.clone();
+                    let endpoint = format!("{}@{}:{}", h.username, h.address, h.port);
+                    self.connect_ssh_host_tab(id, label, endpoint, window, cx);
+                    return;
+                }
+                if let Some(c) = self.ssh_config_hosts.iter().find(|c| {
+                    c.alias.to_ascii_lowercase() == needle
+                        || c.hostname.to_ascii_lowercase() == needle
+                }) {
+                    let alias = c.alias.clone();
+                    self.connect_ssh_config_tab(alias, window, cx);
+                    return;
+                }
+                // Try parsing as user@host[:port]
+                let uri_candidate = if target.contains("://") {
+                    target.clone()
+                } else {
+                    format!("ssh://{target}")
+                };
+                if let Ok(uri) = termivex_core::cli_ipc::parse_ssh_uri(&uri_candidate) {
+                    self.open_ssh_uri_target(uri, window, cx);
+                } else {
+                    self.banner_error = Some(format!(
+                        "Host '{target}' not found in Vault or ~/.ssh/config."
+                    ));
+                    cx.notify();
+                }
+            }
+            IpcAction::OpenSftp { target } => {
+                let needle = target.trim().to_ascii_lowercase();
+                let resolved_id = self
+                    .hosts
+                    .iter()
+                    .find(|h| {
+                        h.label.to_ascii_lowercase() == needle
+                            || h.id.to_ascii_lowercase() == needle
+                            || h.address.to_ascii_lowercase() == needle
+                    })
+                    .map(|h| h.id.clone())
+                    .or_else(|| {
+                        self.ssh_config_hosts
+                            .iter()
+                            .find(|c| {
+                                c.alias.to_ascii_lowercase() == needle
+                                    || c.hostname.to_ascii_lowercase() == needle
+                            })
+                            .map(|c| format!("sshcfg:{}", c.alias))
+                    });
+
+                self.active_tab_id = None;
+                self.active_section = NavSection::Sftp;
+                if let Some(host_id) = resolved_id {
+                    self.sftp_ui.selected_host_id = Some(host_id);
+                    self.connect_sftp_selected(cx);
+                } else {
+                    self.banner_error = Some(format!(
+                        "SFTP target '{target}' not found in Vault or ~/.ssh/config."
+                    ));
+                    cx.notify();
+                }
+            }
+            IpcAction::OpenSshUri(uri) => {
+                self.open_ssh_uri_target(uri, window, cx);
+            }
+        }
+    }
+
+    fn open_ssh_uri_target(
+        &mut self,
+        uri: SshUriTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let host_lower = uri.host.to_ascii_lowercase();
+        if let Some(h) = self.hosts.iter().find(|h| {
+            (h.address.to_ascii_lowercase() == host_lower
+                || h.label.to_ascii_lowercase() == host_lower)
+                && h.port == uri.port
+                && uri
+                    .username
+                    .as_deref()
+                    .is_none_or(|u| h.username.eq_ignore_ascii_case(u))
+        }) {
+            let id = h.id.clone();
+            let label = h.label.clone();
+            let endpoint = format!("{}@{}:{}", h.username, h.address, h.port);
+            self.connect_ssh_host_tab(id, label, endpoint, window, cx);
+            return;
+        }
+
+        if let Some(c) = self.ssh_config_hosts.iter().find(|c| {
+            (c.alias.to_ascii_lowercase() == host_lower
+                || c.hostname.to_ascii_lowercase() == host_lower)
+                && c.port == uri.port
+        }) {
+            let alias = c.alias.clone();
+            self.connect_ssh_config_tab(alias, window, cx);
+            return;
+        }
+
+        // Unsaved ssh:// target: open pre-filled New SSH Host modal so user can pick auth safely
+        let default_user = uri.username.clone().unwrap_or_else(|| "root".into());
+        let default_auth = if self.agent_status.available {
+            "agent"
+        } else {
+            "password"
+        };
+        self.active_tab_id = None;
+        self.active_section = NavSection::Hosts;
+        self.modal = Some(ActiveModal::HostForm(Box::new(HostFormModal {
+            editing_id: None,
+            label: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder("e.g. Prod API")
+                    .default_value(uri.host.clone())
+            }),
+            address: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder("Address")
+                    .default_value(uri.host.clone())
+            }),
+            port: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder("22")
+                    .default_value(uri.port.to_string())
+            }),
+            username: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder("root")
+                    .default_value(default_user)
+            }),
+            auth_method: default_auth.into(),
+            password: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder("SSH password")
+                    .masked(true)
+            }),
+            ssh_key_id: None,
+            key_picker_open: false,
+            identity_file_path: None,
+            jump_host_id: None,
+            proxy_command: None,
+            group_id: None,
+            group_picker_open: false,
+            tags: cx.new(|cx| InputState::new(window, cx).placeholder("web, prod, docker")),
+            startup_command: cx
+                .new(|cx| InputState::new(window, cx).placeholder("Optional command")),
+            auto_reconnect: true,
+            keepalive_secs: cx.new(|cx| InputState::new(window, cx).default_value("15")),
+            multiplexer: None,
+            multiplexer_session: cx.new(|cx| InputState::new(window, cx).default_value("main")),
+            status_bar_enabled: true,
+            status_poll_secs: cx.new(|cx| InputState::new(window, cx).default_value("3")),
+            forward_agent: false,
+        })));
+        self.banner_info = Some(format!(
+            "Opened ssh://{}:{} — choose authentication and save to connect.",
+            uri.host, uri.port
+        ));
+        cx.notify();
+    }
+
+    pub fn toggle_focused_pane_recording(
+        &mut self,
+        tab_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) else {
+            return;
+        };
+        let Some(pane) = tab.focused_pane_mut() else {
+            return;
+        };
+        if let Some(rec) = pane.recorder.take() {
+            match rec.stop() {
+                Ok(summary) => {
+                    self.banner_info = Some(format!(
+                        "Saved session recording to {} ({} events)",
+                        summary.path.display(),
+                        summary.event_count
+                    ));
+                }
+                Err(e) => {
+                    self.banner_error = Some(format!("Failed to finalize recording: {e}"));
+                }
+            }
+            cx.notify();
+            return;
+        }
+
+        let pane_id = pane.id.clone();
+        let pane_title = pane.title.clone();
+        let default_path = SessionRecorder::default_cast_path(&pane_title)
+            .to_string_lossy()
+            .to_string();
+        let output_path = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("/path/to/session.cast")
+                .default_value(default_path)
+        });
+        self.modal = Some(ActiveModal::ConfirmRecording(ConfirmRecordingModal {
+            tab_id: tab_id.to_string(),
+            pane_id,
+            pane_title,
+            output_path,
+        }));
+        cx.notify();
+    }
+
+    pub fn confirm_start_recording(
+        &mut self,
+        tab_id: &str,
+        pane_id: &str,
+        path: PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        if path.as_os_str().is_empty() {
+            self.banner_error = Some("Recording output path cannot be empty.".into());
+            cx.notify();
+            return;
+        }
+        let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) else {
+            self.modal = None;
+            cx.notify();
+            return;
+        };
+        let Some(pane) = tab.pane_mut(pane_id) else {
+            self.modal = None;
+            cx.notify();
+            return;
+        };
+        let (cols, rows) = pane.terminal.read(cx).current_grid_size();
+        match SessionRecorder::start(path, cols, rows, Some(&pane.title)) {
+            Ok(rec) => {
+                let p_display = rec.path().display().to_string();
+                pane.recorder = Some(rec);
+                self.modal = None;
+                self.banner_info = Some(format!("Recording session to {p_display}"));
+            }
+            Err(e) => {
+                self.banner_error = Some(format!("Could not start recording: {e}"));
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_tab_docker_panel(&mut self, tab_id: &str, cx: &mut Context<Self>) {
+        if let Some(t) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+            t.docker_open = !t.docker_open;
+            if t.docker_open {
+                t.files_open = false;
+                if let Some(p) = t.focused_pane()
+                    && let Some(sid) = p.session_id.clone()
+                {
+                    let lbl = p.title.clone();
+                    t.docker_panel.update(cx, |dp, cx| {
+                        dp.set_session(sid, lbl);
+                        dp.refresh(cx);
+                    });
+                }
+            } else {
+                t.docker_panel.update(cx, |dp, cx| dp.stop_logs(cx));
+            }
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_tab_files_panel(&mut self, tab_id: &str, cx: &mut Context<Self>) {
+        if let Some(t) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+            t.files_open = !t.files_open;
+            if t.files_open {
+                if t.docker_open {
+                    t.docker_open = false;
+                    t.docker_panel.update(cx, |dp, cx| dp.stop_logs(cx));
+                }
+                t.files_panel.update(cx, |fp, cx| fp.refresh_context(cx));
+            }
+            cx.notify();
+        }
     }
 
     /// Cross-platform system wake-from-sleep monitor (wall-clock jump detection).
@@ -414,9 +773,12 @@ impl TermivexApp {
             loop {
                 cx.background_executor().timer(Duration::from_secs(1)).await;
                 let next_probe = this
-                    .update(cx, |this, _cx| {
+                    .update(cx, |this, cx| {
                         let active_tid = this.active_tab_id.clone()?;
                         let tab = this.tabs.iter_mut().find(|t| t.id == active_tid)?;
+                        if tab.panes.iter().any(|p| p.recorder.is_some()) {
+                            cx.notify();
+                        }
                         let pane = tab.focused_pane_mut()?;
                         if !matches!(pane.kind, TabKind::Ssh { .. } | TabKind::SshConfig { .. }) {
                             return None;
@@ -676,6 +1038,9 @@ impl TermivexApp {
                     let focused_id = tab.focused_pane_id.clone();
                     let files_open = tab.files_open;
                     if let Some(pane) = tab.pane_by_session_mut(&payload.session_id) {
+                        if let Some(ref mut rec) = pane.recorder {
+                            let _ = rec.record_output_bytes(&payload.raw_bytes);
+                        }
                         let pane_id = pane.id.clone();
                         let new_cwd = pane
                             .terminal
@@ -965,6 +1330,7 @@ impl TermivexApp {
                     mux_notice_shown: false,
                     server_status: PaneServerStatus::disabled(),
                     reconnect_tx: None,
+                    recorder: None,
                     terminal,
                 };
                 if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
@@ -1032,6 +1398,7 @@ impl TermivexApp {
             mux_notice_shown: false,
             server_status: PaneServerStatus::for_ssh(status_enabled, status_poll),
             reconnect_tx: None,
+            recorder: None,
             terminal,
         };
 
@@ -1152,6 +1519,15 @@ impl TermivexApp {
         if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
             if let Some(pos) = tab.panes.iter().position(|p| p.id == pane_id) {
                 let removed = tab.panes.remove(pos);
+                if let Some(rec) = removed.recorder
+                    && let Ok(summary) = rec.stop()
+                {
+                    self.banner_info = Some(format!(
+                        "Saved session recording to {} ({} events)",
+                        summary.path.display(),
+                        summary.event_count
+                    ));
+                }
                 if let Some(tx) = removed.reconnect_tx {
                     let _ = tx.send(Some(ReconnectSignal::Cancel));
                 }
@@ -1402,6 +1778,7 @@ impl TermivexApp {
             mux_notice_shown: false,
             server_status: PaneServerStatus::disabled(),
             reconnect_tx: None,
+            recorder: None,
             terminal,
         };
 
@@ -1537,6 +1914,7 @@ impl TermivexApp {
                     mux_notice_shown: false,
                     server_status: PaneServerStatus::disabled(),
                     reconnect_tx: None,
+                    recorder: None,
                     terminal,
                 };
                 let (docker_panel, docker_sub) =
@@ -1612,6 +1990,7 @@ impl TermivexApp {
             mux_notice_shown: false,
             server_status: PaneServerStatus::for_ssh(status_enabled, status_poll),
             reconnect_tx: None,
+            recorder: None,
             terminal,
         };
 
@@ -2004,6 +2383,15 @@ impl TermivexApp {
         if let Some(pos) = self.tabs.iter().position(|t| t.id == tab_id) {
             let removed = self.tabs.remove(pos);
             for pane in removed.panes {
+                if let Some(rec) = pane.recorder
+                    && let Ok(summary) = rec.stop()
+                {
+                    self.banner_info = Some(format!(
+                        "Saved session recording to {} ({} events)",
+                        summary.path.display(),
+                        summary.event_count
+                    ));
+                }
                 if let Some(tx) = pane.reconnect_tx {
                     let _ = tx.send(Some(ReconnectSignal::Cancel));
                 }
@@ -2759,6 +3147,26 @@ impl TermivexApp {
                                                     .text_color(theme::c(theme::DANGER_SOFT))
                                                     .child("PROD"),
                                             )
+                                        })
+                                        .when(pane.recorder.is_some(), |d| {
+                                            let elapsed = pane
+                                                .recorder
+                                                .as_ref()
+                                                .map(|r| format_recording_timer(r.elapsed_secs()))
+                                                .unwrap_or_default();
+                                            d.child(
+                                                div()
+                                                    .px_1()
+                                                    .py_0p5()
+                                                    .rounded_sm()
+                                                    .flex_shrink_0()
+                                                    .bg(theme::hsla(theme::DANGER).opacity(0.28))
+                                                    .font_family(theme::mono_font())
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(theme::c(theme::DANGER_SOFT))
+                                                    .child(format!("REC {elapsed}")),
+                                            )
                                         }),
                                 )
                                 .child(
@@ -2991,6 +3399,7 @@ impl TermivexApp {
         let tab_id_split_host = tab.id.clone();
         let tab_id_bcast = tab.id.clone();
         let tab_id_bcast_stop = tab.id.clone();
+        let tab_id_rec = tab.id.clone();
         let files_open = tab.files_open;
         let files_panel = tab.files_panel.clone();
         let docker_open = tab.docker_open;
@@ -3035,6 +3444,8 @@ impl TermivexApp {
         let term_clear = focused.map(|p| p.terminal.clone());
         let term_search = focused.map(|p| p.terminal.clone());
         let term_paste = focused.map(|p| p.terminal.clone());
+        let focused_rec_elapsed =
+            focused.and_then(|p| p.recorder.as_ref().map(|r| r.elapsed_secs()));
         let tab_id_reconn = tab_id.clone();
         let pane_id_reconn = focused_pane_id.clone();
         let status_bar_state = focused
@@ -3262,6 +3673,25 @@ impl TermivexApp {
                                         })),
                                 )
                             })
+                            .child(if let Some(secs) = focused_rec_elapsed {
+                                Button::new(SharedString::from(format!("ws-rec-{tab_id_rec}")))
+                                    .danger()
+                                    .xsmall()
+                                    .icon(Icon::new(IconName::Video))
+                                    .label(format!("REC · {}", format_recording_timer(secs)))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.toggle_focused_pane_recording(&tab_id_rec, window, cx);
+                                    }))
+                            } else {
+                                Button::new(SharedString::from(format!("ws-rec-{tab_id_rec}")))
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(Icon::new(IconName::Video))
+                                    .label("Record")
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.toggle_focused_pane_recording(&tab_id_rec, window, cx);
+                                    }))
+                            })
                             .when(focused_is_local, |d| {
                                 d.child(
                                     Button::new("ws-save-project")
@@ -3294,27 +3724,7 @@ impl TermivexApp {
                                     .icon(Icon::new(IconName::Box))
                                     .label("Docker")
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        if let Some(t) =
-                                            this.tabs.iter_mut().find(|t| t.id == tab_id_docker)
-                                        {
-                                            t.docker_open = !t.docker_open;
-                                            if t.docker_open {
-                                                t.files_open = false;
-                                                if let Some(p) = t.focused_pane()
-                                                    && let Some(sid) = p.session_id.clone()
-                                                {
-                                                    let lbl = p.title.clone();
-                                                    t.docker_panel.update(cx, |dp, cx| {
-                                                        dp.set_session(sid, lbl);
-                                                        dp.refresh(cx);
-                                                    });
-                                                }
-                                            } else {
-                                                t.docker_panel
-                                                    .update(cx, |dp, cx| dp.stop_logs(cx));
-                                            }
-                                            cx.notify();
-                                        }
+                                        this.toggle_tab_docker_panel(&tab_id_docker, cx);
                                     })),
                                 )
                             })
@@ -3329,21 +3739,7 @@ impl TermivexApp {
                                     .icon(Icon::new(IconName::FolderOpen))
                                     .label("Files")
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        if let Some(t) =
-                                            this.tabs.iter_mut().find(|t| t.id == tab_id_files)
-                                        {
-                                            t.files_open = !t.files_open;
-                                            if t.files_open {
-                                                if t.docker_open {
-                                                    t.docker_open = false;
-                                                    t.docker_panel
-                                                        .update(cx, |dp, cx| dp.stop_logs(cx));
-                                                }
-                                                t.files_panel
-                                                    .update(cx, |fp, cx| fp.refresh_context(cx));
-                                            }
-                                            cx.notify();
-                                        }
+                                        this.toggle_tab_files_panel(&tab_id_files, cx);
                                     })),
                             ),
                     ),
@@ -3648,6 +4044,13 @@ impl TermivexApp {
 
 impl Render for TermivexApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !self.pending_ipc_actions.is_empty() {
+            let actions = std::mem::take(&mut self.pending_ipc_actions);
+            for act in actions {
+                self.handle_ipc_action(act, window, cx);
+            }
+        }
+
         if let Some(prompt) = self.pending_auth_prompt.take() {
             let masked = prompt.masked;
             let input = cx.new(|cx| {
@@ -3949,6 +4352,39 @@ impl Render for TermivexApp {
 }
 
 fn main() {
+    let cli_args: Vec<String> = std::env::args().skip(1).collect();
+    let startup_action = match parse_cli_args(&cli_args) {
+        Ok(CliCommand::Help) => {
+            print!("{CLI_USAGE}");
+            return;
+        }
+        Ok(CliCommand::Version) => {
+            println!("termivex {}", env!("CARGO_PKG_VERSION"));
+            return;
+        }
+        Ok(CliCommand::RegisterSshHandler) => match register_ssh_url_handler() {
+            Ok(msg) => {
+                println!("{msg}");
+                return;
+            }
+            Err(e) => {
+                eprintln!("Error: {e}");
+                std::process::exit(1);
+            }
+        },
+        Ok(CliCommand::Action(act)) => {
+            if try_send_ipc_to_running_instance(&act) {
+                return;
+            }
+            Some(act)
+        }
+        Ok(CliCommand::Gui) => None,
+        Err(e) => {
+            eprintln!("Error: {e}");
+            std::process::exit(2);
+        }
+    };
+
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -3977,9 +4413,10 @@ fn main() {
 
             let core_clone = core.clone();
             let rt_clone = rt_handle.clone();
+            let startup_clone = startup_action.clone();
             gpui_kit::open_window(options, cx, |window, cx| {
                 theme::apply_termivex_theme(Some(window), cx);
-                cx.new(|cx| TermivexApp::new(core_clone, rt_clone, window, cx))
+                cx.new(|cx| TermivexApp::new(core_clone, rt_clone, startup_clone, window, cx))
             })
             .expect("Failed to open Termivex window");
         });
