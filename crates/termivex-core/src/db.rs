@@ -55,6 +55,20 @@ pub struct CustomAgentRecord {
     pub created_at: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentChatThreadRecord {
+    pub id: String,
+    pub harness_id: String,
+    pub title: String,
+    pub resume_session_id: Option<String>,
+    pub model: Option<String>,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub context_window: u64,
+    pub messages_json: String,
+    pub updated_at: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct CustomAgentInput {
     pub name: String,
@@ -499,6 +513,19 @@ impl VaultDb {
             CREATE TABLE IF NOT EXISTS app_settings (
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS agent_chat_threads (
+                id TEXT PRIMARY KEY,
+                harness_id TEXT NOT NULL,
+                title TEXT NOT NULL,
+                resume_session_id TEXT,
+                model TEXT,
+                input_tokens INTEGER NOT NULL DEFAULT 0,
+                output_tokens INTEGER NOT NULL DEFAULT 0,
+                context_window INTEGER NOT NULL DEFAULT 0,
+                messages_json TEXT NOT NULL,
+                updated_at TEXT NOT NULL
             );
             ",
         )?;
@@ -1306,6 +1333,81 @@ impl VaultDb {
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             params![key, value],
         )?;
+        Ok(())
+    }
+
+    pub fn list_agent_chat_threads(&self) -> AppResult<Vec<AgentChatThreadRecord>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::Crypto("Database mutex poisoned".into()))?;
+        let mut stmt = conn.prepare(
+            "SELECT id, harness_id, title, resume_session_id, model,
+                    input_tokens, output_tokens, context_window, messages_json, updated_at
+             FROM agent_chat_threads
+             ORDER BY updated_at ASC",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(AgentChatThreadRecord {
+                    id: r.get(0)?,
+                    harness_id: r.get(1)?,
+                    title: r.get(2)?,
+                    resume_session_id: r.get(3)?,
+                    model: r.get(4)?,
+                    input_tokens: r.get::<_, i64>(5)?.max(0) as u64,
+                    output_tokens: r.get::<_, i64>(6)?.max(0) as u64,
+                    context_window: r.get::<_, i64>(7)?.max(0) as u64,
+                    messages_json: r.get(8)?,
+                    updated_at: r.get(9)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn save_agent_chat_thread(&self, rec: &AgentChatThreadRecord) -> AppResult<()> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::Crypto("Database mutex poisoned".into()))?;
+        conn.execute(
+            "INSERT INTO agent_chat_threads (
+                id, harness_id, title, resume_session_id, model,
+                input_tokens, output_tokens, context_window, messages_json, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             ON CONFLICT(id) DO UPDATE SET
+                harness_id = excluded.harness_id,
+                title = excluded.title,
+                resume_session_id = excluded.resume_session_id,
+                model = excluded.model,
+                input_tokens = excluded.input_tokens,
+                output_tokens = excluded.output_tokens,
+                context_window = excluded.context_window,
+                messages_json = excluded.messages_json,
+                updated_at = excluded.updated_at",
+            params![
+                rec.id,
+                rec.harness_id,
+                rec.title,
+                rec.resume_session_id,
+                rec.model,
+                rec.input_tokens as i64,
+                rec.output_tokens as i64,
+                rec.context_window as i64,
+                rec.messages_json,
+                rec.updated_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_agent_chat_thread(&self, id: &str) -> AppResult<()> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::Crypto("Database mutex poisoned".into()))?;
+        conn.execute("DELETE FROM agent_chat_threads WHERE id = ?1", params![id])?;
         Ok(())
     }
 

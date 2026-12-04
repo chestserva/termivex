@@ -1034,28 +1034,42 @@ pub fn parse_harness_line(
 }
 
 fn extract_usage(val: &Value, state: &mut ParserState) -> Option<(u64, u64, u64)> {
+    // Ignore subagent / sidechain frames (`parent_tool_use_id != null`) so they never distort main context
+    if val.get("parent_tool_use_id").is_some_and(|v| !v.is_null()) {
+        return None;
+    }
+
     let ev_type = val.get("type").and_then(Value::as_str).unwrap_or("");
 
-    // Update context window capacity whenever reported (e.g. Claude `modelUsage.<model>.contextWindow`)
+    // Select contextWindow from `modelUsage`, preferring the main thread's active response model
     if let Some(mu) = val.get("modelUsage").and_then(Value::as_object) {
-        for entry in mu.values() {
-            if let Some(cw) = entry.get("contextWindow").and_then(Value::as_u64)
-                && cw > 0
-            {
-                state.last_context_window = cw;
-                break;
+        let mut best_cw = 0u64;
+        if let Some(main_model) = state.last_model.as_deref()
+            && let Some(entry) = mu.get(main_model)
+            && let Some(cw) = entry.get("contextWindow").and_then(Value::as_u64)
+            && cw > 0
+        {
+            best_cw = cw;
+        }
+        if best_cw == 0 {
+            for entry in mu.values() {
+                if let Some(cw) = entry.get("contextWindow").and_then(Value::as_u64)
+                    && cw > best_cw
+                {
+                    best_cw = cw;
+                }
             }
         }
+        if best_cw > 0 {
+            state.last_context_window = best_cw;
+        }
     }
-    let ctx_win = if state.last_context_window > 0 {
-        state.last_context_window
-    } else {
-        200_000
-    };
 
-    // On Claude `result` events, `val.usage` is the CUMULATIVE sum across all tool-calling rounds
-    // (NOT current single-turn context occupancy). If we already saw per-message `assistant`/`message_start`
-    // usage in this turn, keep that real single-turn context size and only refresh `context_window`!
+    // Never guess a bogus 200k default before the CLI reports the true window (e.g. 1M vs 200k)
+    let ctx_win = state.last_context_window;
+
+    // On Claude `result` events, `val.usage` is the CUMULATIVE sum across all tool-calling rounds.
+    // Keep the real single-turn `last_input_tokens` and only refresh `context_window`!
     if ev_type == "result" && state.last_input_tokens > 0 {
         return Some((state.last_input_tokens, state.last_output_tokens, ctx_win));
     }
@@ -1721,7 +1735,7 @@ mod tests {
         assert!(evs.contains(&AgentChatEvent::Usage {
             input_tokens: 700,
             output_tokens: 100,
-            context_window: 200_000,
+            context_window: 0,
         }));
     }
 
