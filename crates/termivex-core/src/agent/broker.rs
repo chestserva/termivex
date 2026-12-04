@@ -621,10 +621,75 @@ impl AgentBroker {
                 )
                 .await
             }
+            BrokerToolCall::GuardDirectSsh {
+                program,
+                command,
+                targets,
+            } => {
+                self.handle_guard_direct_ssh(
+                    &session_id,
+                    &session_label,
+                    &program,
+                    &command,
+                    &targets,
+                )
+                .await
+            }
             BrokerToolCall::AuditTail { limit } => {
                 self.handle_audit_tail(&session_id, limit.unwrap_or(20))
             }
         }
+    }
+
+    /// Decide whether a direct `ssh`/`scp`/`sftp` from the agent's local shell may proceed.
+    /// Any Vault host is refused — including hosts hidden from agents — so per-host access
+    /// levels cannot be bypassed with the user's own SSH keys.
+    async fn handle_guard_direct_ssh(
+        &self,
+        session_id: &str,
+        session_label: &str,
+        program: &str,
+        command: &str,
+        targets: &[String],
+    ) -> BrokerResponse {
+        let hosts = match self.db.list_host_summaries() {
+            Ok(h) => h,
+            Err(e) => {
+                return BrokerResponse::err(format!("Termivex could not check Vault hosts: {e}"));
+            }
+        };
+        let Some(host) = crate::agent::ssh_guard::find_vault_host(&hosts, targets).await else {
+            return BrokerResponse::ok(serde_json::json!({ "allowed": true }), 0);
+        };
+        let level = AgentAccessLevel::parse(&host.agent_access).effective_for_tags(&host.tags);
+        let _ = self.db.append_agent_audit(AgentAuditInput {
+            session_id: session_id.into(),
+            session_label: session_label.into(),
+            tool: format!("direct_{program}"),
+            host_id: Some(host.id.clone()),
+            host_label: Some(host.label.clone()),
+            command_or_path: crate::agent::redaction::redact_secrets(command).0,
+            policy_decision: "deny_direct_ssh".into(),
+            approval_outcome: None,
+            risk_flags: vec!["broker_bypass".into()],
+            output_sha256: None,
+            redacted_count: 0,
+            exit_code: None,
+        });
+        let msg = if level.is_visible() {
+            format!(
+                "Termivex blocked direct `{program}` to Vault host '{label}'. Agents must go through \
+                 the Termivex broker so the host's access level ({lvl}) applies: use \
+                 `tvx run {label} \"<command>\"`, `tvx read {label} <path>` or the termivex_* MCP tools.",
+                label = host.label,
+                lvl = level.as_str(),
+            )
+        } else {
+            format!(
+                "Termivex blocked direct `{program}`: this address belongs to a host that agents are not allowed to access."
+            )
+        };
+        BrokerResponse::err(msg)
     }
 
     fn handle_list_hosts(&self, session_id: &str, session_label: &str) -> BrokerResponse {
@@ -1314,8 +1379,10 @@ impl AgentBroker {
                 "Host '{host_sel}' not found or not accessible to agents."
             ));
         };
-        if level < AgentAccessLevel::ReadOnly {
-            return BrokerResponse::err("Denied: host access level does not allow file edits.");
+        if level < AgentAccessLevel::Ask {
+            return BrokerResponse::err(
+                "Denied: file edits require 'ask' or 'auto' host access (this host is read-only for agents).",
+            );
         }
         if new_content.len() > MAX_EDIT_FILE_BYTES {
             return BrokerResponse::err("Proposed file content exceeds 512 KB safety limit.");
@@ -1510,6 +1577,11 @@ impl AgentBroker {
             }
         };
 
+        if is_write && level < AgentAccessLevel::Ask {
+            return BrokerResponse::err(format!(
+                "Denied: docker {act_lower} requires 'ask' or 'auto' host access (this host is read-only for agents)."
+            ));
+        }
         let needs_approval = if is_write {
             level != AgentAccessLevel::Auto || !detect_risk_flags(&cmd).is_empty()
         } else {
@@ -1839,6 +1911,7 @@ mod tests {
         let db = Arc::new(VaultDb::open_for_tests(dir.join("vault.sqlite3")).unwrap());
         seed_host(&db, "hidden-db", vec![], "none");
         seed_host(&db, "staging-web", vec!["staging"], "read-only");
+        seed_host(&db, "staging-ask", vec!["staging"], "ask");
         // Attempt Auto on production -> DB + Policy must cap at Ask!
         seed_host(&db, "prod-api", vec!["production"], "auto");
 
@@ -1923,12 +1996,50 @@ mod tests {
         assert!(!stdout.contains("top-secret-db-pass"));
         assert!(stdout.contains("[REDACTED by Termivex]"));
 
-        // 5. non-readonly command prompts once; AllowExactForSession caches exact command
+        // 4b. read-only host hard-denies writes, edits and container restarts — no prompt at all
+        for tool in [
+            BrokerToolCall::Run {
+                host: "staging-web".into(),
+                command: "systemctl restart nginx".into(),
+                reason: None,
+                timeout_secs: None,
+            },
+            BrokerToolCall::Run {
+                host: "staging-web".into(),
+                command: "uptime; rm -rf /tmp/x".into(),
+                reason: None,
+                timeout_secs: None,
+            },
+            BrokerToolCall::ProposeEdit {
+                host: "staging-web".into(),
+                path: "/etc/nginx/nginx.conf".into(),
+                new_content: "x\n".into(),
+                reason: None,
+            },
+            BrokerToolCall::Docker {
+                host: "staging-web".into(),
+                action: "restart".into(),
+                container: Some("api".into()),
+                tail: None,
+                reason: None,
+            },
+        ] {
+            let r = broker
+                .handle_request(BrokerRequest {
+                    token: token.clone(),
+                    tool,
+                })
+                .await;
+            assert!(!r.ok, "read-only host must deny: {:?}", r.error);
+        }
+        assert_eq!(approver.prompt_count.load(Ordering::SeqCst), 0);
+
+        // 5. on an `ask` host a write prompts once; AllowExactForSession caches exact command
         let r_wr1 = broker
             .handle_request(BrokerRequest {
                 token: token.clone(),
                 tool: BrokerToolCall::Run {
-                    host: "staging-web".into(),
+                    host: "staging-ask".into(),
                     command: "systemctl restart nginx".into(),
                     reason: Some("Apply config".into()),
                     timeout_secs: None,
@@ -1942,7 +2053,7 @@ mod tests {
             .handle_request(BrokerRequest {
                 token: token.clone(),
                 tool: BrokerToolCall::Run {
-                    host: "staging-web".into(),
+                    host: "staging-ask".into(),
                     command: "systemctl restart nginx".into(),
                     reason: None,
                     timeout_secs: None,
@@ -1957,7 +2068,7 @@ mod tests {
             .handle_request(BrokerRequest {
                 token: token.clone(),
                 tool: BrokerToolCall::Run {
-                    host: "staging-web".into(),
+                    host: "staging-ask".into(),
                     command: "rm -rf /var/www".into(),
                     reason: None,
                     timeout_secs: None,
@@ -2030,7 +2141,7 @@ mod tests {
             .handle_request(BrokerRequest {
                 token: token.clone(),
                 tool: BrokerToolCall::ProposeEdit {
-                    host: "staging-web".into(),
+                    host: "staging-ask".into(),
                     path: "/etc/nginx/nginx.conf".into(),
                     new_content: "worker_processes 4;\n".into(),
                     reason: Some("Tune workers".into()),

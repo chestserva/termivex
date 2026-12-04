@@ -16,8 +16,9 @@ pub enum AgentAccessLevel {
     None,
     /// Agent can list host metadata and test login connectivity (`check_access`), nothing else.
     Metadata,
-    /// Agent can run curated safe read-only commands and read non-sensitive files without asking;
-    /// everything else escalates to native approval.
+    /// Agent can run curated safe read-only commands, read non-sensitive files and inspect
+    /// containers. Everything else (writes, restarts, edits, non-allowlisted commands) is
+    /// denied outright — there is no approval path; raise the host to `Ask` for that.
     ReadOnly,
     /// Every command or remote read/write requires explicit native approval.
     Ask,
@@ -413,7 +414,9 @@ pub fn evaluate_command_policy(
             if risk_flags.is_empty() && is_safe_readonly_command(command) {
                 CommandPolicyDecision::Allow
             } else {
-                CommandPolicyDecision::RequireApproval { risk_flags }
+                CommandPolicyDecision::Deny {
+                    reason: READ_ONLY_DENY_REASON.into(),
+                }
             }
         }
         AgentAccessLevel::Ask => CommandPolicyDecision::RequireApproval { risk_flags },
@@ -426,6 +429,11 @@ pub fn evaluate_command_policy(
         }
     }
 }
+
+/// Denial message for anything beyond the curated read-only set on a `read-only` host.
+pub const READ_ONLY_DENY_REASON: &str = "Host is read-only for agents: only curated safe \
+    read-only commands are allowed (no chaining, pipes, redirects or writes). Ask the user to \
+    raise this host's access level to 'ask' in Termivex if a change is really needed.";
 
 /// Default sensitive path denylist for `read_file` and `cat`/`head`/`tail` checks.
 pub fn is_path_denied(path: &str, extra_denylist: &[String]) -> bool {
@@ -604,7 +612,7 @@ mod tests {
         );
         assert!(matches!(
             evaluate_command_policy(AgentAccessLevel::ReadOnly, &tags, "systemctl restart nginx"),
-            CommandPolicyDecision::RequireApproval { .. }
+            CommandPolicyDecision::Deny { .. }
         ));
         assert!(matches!(
             evaluate_command_policy(AgentAccessLevel::Ask, &tags, "uptime"),

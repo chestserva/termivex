@@ -1630,6 +1630,7 @@ impl TermivexApp {
                  - `tvx read <host> <path>` — read a remote file\n\
                  - `tvx docker <host>` — list Docker/Podman containers\n\
                  - `tvx propose-edit <host> <path> --content <text>` — propose a diff-reviewed file edit\n\
+                 Direct `ssh`/`scp`/`sftp` to Vault hosts is blocked; always go through `tvx`. Each host's access level is enforced (read-only hosts refuse writes).\n\
                  Keep answers concise, practical, and clearly formatted."
             );
             return (label, system);
@@ -1647,6 +1648,7 @@ impl TermivexApp {
              {allowed_count} Vault host(s) currently have agent access enabled.\n\
              Termivex's local Agent Broker is active (`TERMIVEX_AGENT_TOKEN` & `TERMIVEX_BROKER_ADDR` are set in your environment).\n\
              Use the `tvx` CLI (`tvx hosts`, `tvx status <host>`, `tvx run <host> <cmd>`, `tvx read <host> <path>`, `tvx docker <host>`, `tvx propose-edit <host> <path>`) to inspect and manage allowed hosts.\n\
+             Direct `ssh`/`scp`/`sftp` to Vault hosts is blocked; always go through `tvx`. Each host's access level is enforced (read-only hosts refuse writes).\n\
              Keep answers concise and clear."
         );
         (label, system)

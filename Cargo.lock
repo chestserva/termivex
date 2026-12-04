@@ -8329,6 +8329,7 @@ dependencies = [
  "serde_json",
  "termivex-core",
  "tokio",
+ "uuid",
 ]
 
 [[package]]

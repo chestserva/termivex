@@ -66,6 +66,13 @@ pub enum BrokerToolCall {
         #[serde(default)]
         limit: Option<usize>,
     },
+    /// Internal: asked by the `ssh`/`scp`/`sftp` guard shim before a direct connection.
+    /// Not exposed as an MCP tool.
+    GuardDirectSsh {
+        program: String,
+        command: String,
+        targets: Vec<String>,
+    },
 }
 
 impl BrokerToolCall {
@@ -80,6 +87,7 @@ impl BrokerToolCall {
             Self::ProposeEdit { .. } => "propose_edit",
             Self::Docker { .. } => "docker",
             Self::AuditTail { .. } => "audit_tail",
+            Self::GuardDirectSsh { .. } => "guard_direct_ssh",
         }
     }
 }

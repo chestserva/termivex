@@ -1497,6 +1497,19 @@ fn configure_structured_child_env(cmd: &mut tokio::process::Command, req: &Agent
         cmd.current_dir(cwd);
     }
     let mut path_entries: Vec<PathBuf> = Vec::new();
+    // Direct-SSH guard: `ssh`/`scp`/`sftp` shims (→ `tvx`) first on PATH for broker-backed
+    // sessions, so the agent cannot reach Vault hosts around the broker with the user's keys.
+    let has_broker_token = req
+        .extra_env
+        .iter()
+        .any(|(k, v)| k == crate::agent::ENV_AGENT_TOKEN && !v.is_empty());
+    if has_broker_token
+        && let Some(tvx_bin) = find_sibling_tvx_binary()
+        && let Some(guard_dir) = crate::agent::ssh_guard::ensure_guard_shims(&tvx_bin)
+    {
+        cmd.env(crate::agent::ssh_guard::ENV_GUARD_DIR, &guard_dir);
+        path_entries.push(guard_dir);
+    }
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()
     {

@@ -16,6 +16,7 @@ pub mod policy;
 pub mod protocol;
 pub mod redaction;
 pub mod rpc;
+pub mod ssh_guard;
 
 pub use acp_registry::{
     ACP_REGISTRY_URL, AcpRegistryAgent, fetch_acp_registry, parse_acp_registry_json,

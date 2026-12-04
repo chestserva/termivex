@@ -320,7 +320,123 @@ fn parse_tool_call(args: &[String]) -> Result<(BrokerToolCall, bool), String> {
     Ok((call, json_mode))
 }
 
+/// `tvx` started as `ssh` / `scp` / `sftp` through the guard symlinks Termivex puts first on
+/// a harness's `PATH`: refuse Vault hosts (agents must use the broker), otherwise exec the
+/// real program with the original arguments. Never returns.
+fn run_ssh_guard(program: &str, args: Vec<String>) -> ! {
+    use termivex_core::agent::ssh_guard::{
+        find_real_program, guarded_destinations, parse_ssh_g_output,
+    };
+
+    let Some(real) = find_real_program(program) else {
+        eprintln!("{program}: command not found (Termivex guard could not locate the real binary)");
+        std::process::exit(127);
+    };
+
+    let mut targets = guarded_destinations(program, &args);
+    if !targets.is_empty() {
+        // Resolve `~/.ssh/config` aliases, `Match` blocks and ProxyJump to real hostnames.
+        if let Some(real_ssh) = find_real_program("ssh") {
+            let probes: Vec<Vec<String>> = if program == "ssh" {
+                vec![args.clone()]
+            } else {
+                targets.iter().map(|t| vec![t.clone()]).collect()
+            };
+            for probe in probes {
+                if let Ok(out) = std::process::Command::new(&real_ssh)
+                    .arg("-G")
+                    .args(&probe)
+                    .stdin(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .output()
+                    && out.status.success()
+                {
+                    targets.extend(parse_ssh_g_output(&String::from_utf8_lossy(&out.stdout)));
+                }
+            }
+        }
+        targets.sort();
+        targets.dedup();
+
+        // Inside a guarded harness environment a missing token fails closed.
+        let Some(token) = std::env::var(ENV_AGENT_TOKEN)
+            .ok()
+            .filter(|t| !t.trim().is_empty())
+        else {
+            eprintln!(
+                "Termivex blocked direct `{program}`: no Termivex agent session. Use `tvx run <host> \"<command>\"`."
+            );
+            std::process::exit(255);
+        };
+        let endpoint = std::env::var(ENV_BROKER_ADDR)
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from);
+        let command = std::iter::once(program.to_string())
+            .chain(args.iter().cloned())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let verdict = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| e.to_string())
+            .and_then(|rt| {
+                rt.block_on(send_broker_request(
+                    endpoint.as_deref(),
+                    BrokerRequest {
+                        token,
+                        tool: BrokerToolCall::GuardDirectSsh {
+                            program: program.to_string(),
+                            command,
+                            targets,
+                        },
+                    },
+                ))
+                .map_err(|e| e.to_string())
+            });
+        match verdict {
+            Ok(resp) if resp.ok => {}
+            Ok(resp) => {
+                eprintln!(
+                    "{}",
+                    resp.error.unwrap_or_else(|| "Blocked by Termivex.".into())
+                );
+                std::process::exit(255);
+            }
+            Err(e) => {
+                eprintln!("Termivex blocked direct `{program}`: broker unreachable ({e}).");
+                std::process::exit(255);
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        let err = std::process::Command::new(&real)
+            .arg0(program)
+            .args(&args)
+            .exec();
+        eprintln!("{program}: {err}");
+        std::process::exit(126);
+    }
+    #[cfg(not(unix))]
+    {
+        let status = std::process::Command::new(&real).args(&args).status();
+        std::process::exit(status.ok().and_then(|s| s.code()).unwrap_or(126));
+    }
+}
+
 fn main() {
+    let invoked_as = std::env::args_os()
+        .next()
+        .map(PathBuf::from)
+        .and_then(|p| p.file_stem().map(|s| s.to_string_lossy().to_string()))
+        .unwrap_or_default();
+    if termivex_core::agent::ssh_guard::GUARDED_PROGRAMS.contains(&invoked_as.as_str()) {
+        run_ssh_guard(&invoked_as, std::env::args().skip(1).collect());
+    }
+
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help" | "help") {
         print!("{USAGE}");
