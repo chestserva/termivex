@@ -45,6 +45,24 @@ pub struct AgentAuditRecord {
     pub created_at: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CustomAgentRecord {
+    pub id: String,
+    pub name: String,
+    pub binary_path: String,
+    pub adapter: String, // "cli" | "mcp"
+    pub context_file: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct CustomAgentInput {
+    pub name: String,
+    pub binary_path: String,
+    pub adapter: String,
+    pub context_file: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct AgentAuditInput {
     pub session_id: String,
@@ -466,6 +484,15 @@ impl VaultDb {
                 output_sha256 TEXT,
                 redacted_count INTEGER NOT NULL DEFAULT 0,
                 exit_code INTEGER,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS custom_agents (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                binary_path TEXT NOT NULL,
+                adapter TEXT NOT NULL DEFAULT 'cli',
+                context_file TEXT NOT NULL DEFAULT 'AGENTS.md',
                 created_at TEXT NOT NULL
             );
             ",
@@ -1168,6 +1195,84 @@ impl VaultDb {
             .lock()
             .map_err(|_| AppError::Crypto("Database mutex poisoned".into()))?;
         conn.execute("DELETE FROM agent_audit_log", [])?;
+        Ok(())
+    }
+
+    // --- CUSTOM CLI AGENTS ---
+    pub fn list_custom_agents(&self) -> AppResult<Vec<CustomAgentRecord>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::Crypto("Database mutex poisoned".into()))?;
+        let mut stmt = conn.prepare(
+            "SELECT id, name, binary_path, adapter, context_file, created_at
+             FROM custom_agents ORDER BY name COLLATE NOCASE ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(CustomAgentRecord {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                binary_path: r.get(2)?,
+                adapter: r.get(3)?,
+                context_file: r.get(4)?,
+                created_at: r.get(5)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn save_custom_agent(&self, input: CustomAgentInput) -> AppResult<CustomAgentRecord> {
+        let name = input.name.trim();
+        let binary_path = input.binary_path.trim();
+        if name.is_empty() || binary_path.is_empty() {
+            return Err(AppError::InvalidInput(
+                "Custom agent name and binary path are required.".into(),
+            ));
+        }
+        let adapter = if input.adapter.eq_ignore_ascii_case("mcp") {
+            "mcp".to_string()
+        } else {
+            "cli".to_string()
+        };
+        let context_file = {
+            let cf = input.context_file.trim();
+            if cf.is_empty() {
+                "AGENTS.md".to_string()
+            } else {
+                cf.to_string()
+            }
+        };
+        let id = Uuid::new_v4().to_string();
+        let now = Utc::now().to_rfc3339();
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::Crypto("Database mutex poisoned".into()))?;
+        conn.execute(
+            "INSERT INTO custom_agents (id, name, binary_path, adapter, context_file, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![&id, name, binary_path, &adapter, &context_file, &now],
+        )?;
+        Ok(CustomAgentRecord {
+            id,
+            name: name.to_string(),
+            binary_path: binary_path.to_string(),
+            adapter,
+            context_file,
+            created_at: now,
+        })
+    }
+
+    pub fn delete_custom_agent(&self, id: &str) -> AppResult<()> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::Crypto("Database mutex poisoned".into()))?;
+        conn.execute("DELETE FROM custom_agents WHERE id = ?1", params![id])?;
         Ok(())
     }
 

@@ -10,6 +10,7 @@ description = "UI-agnostic core engine for Termivex (Vault, SSH, SFTP, PTY, Port
 tokio.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+toml.workspace = true
 thiserror.workspace = true
 anyhow.workspace = true
 async-trait.workspace = true
