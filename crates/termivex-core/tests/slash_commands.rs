@@ -9,10 +9,12 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
-use termivex_core::agent::commands::probe::{
-    ProbeRequest, discover_command_catalog, run_bounded_probe,
-};
+use std::time::Duration;
+#[cfg(unix)]
+use std::time::Instant;
+#[cfg(unix)]
+use termivex_core::agent::commands::probe::run_bounded_probe;
+use termivex_core::agent::commands::probe::{ProbeRequest, discover_command_catalog};
 use termivex_core::agent::commands::routing::{
     RoutedCommand, parse_active_slash_query, route_submitted_input,
 };
@@ -20,9 +22,10 @@ use termivex_core::agent::commands::skills::{
     MAX_SKILL_FILE_BYTES, ScannedSkill, resolve_skill_roots, scan_claude_commands_fallback,
     scan_skill_roots,
 };
+#[cfg(unix)]
+use termivex_core::agent::commands::sources::NoSource;
 use termivex_core::agent::commands::sources::{
-    AcpSource, ClaudeStreamJsonSource, CodexAppServerSource, CommandCatalogSource, NoSource,
-    PiRpcSource,
+    AcpSource, ClaudeStreamJsonSource, CodexAppServerSource, CommandCatalogSource, PiRpcSource,
 };
 use termivex_core::agent::commands::{
     CommandOwner, HostAction, Invocation, MAX_CATALOG_ENTRIES, MAX_DESCRIPTION_LEN, MAX_HINT_LEN,
