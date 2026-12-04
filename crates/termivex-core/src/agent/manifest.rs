@@ -60,6 +60,8 @@ pub struct HarnessSpec {
     #[serde(default)]
     pub troubleshooting: Vec<TroubleshootingEntry>,
     #[serde(default)]
+    pub commands: CommandProfile,
+    #[serde(default)]
     pub sources: Vec<String>,
     pub verified_at: String,
     #[serde(default)]
@@ -109,6 +111,102 @@ pub struct InstallMethodSpec {
 pub struct TroubleshootingEntry {
     pub symptom: String,
     pub fix: String,
+}
+
+/// Data-driven per-harness slash command & skill discovery profile (`[harnesses.commands]`).
+/// Adding a new ACP harness requires only a TOML profile entry — no Rust code changes.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CommandProfile {
+    /// `"claude-initialize"` | `"acp"` | `"pi-rpc"` | `"codex-app-server"` | `"none"`
+    #[serde(default = "default_cmd_source")]
+    pub source: String,
+    /// Subcommand / flags to start an ACP stdio session when `source == "acp"` (e.g. `["acp"]` or `["--mode", "acp"]`).
+    #[serde(default)]
+    pub acp_args: Vec<String>,
+    /// `"probe"` | `"session-warmup"` | `"scan"` | `"none"`
+    #[serde(default = "default_at_rest")]
+    pub at_rest: String,
+    /// Prefix used to invoke skills (`"/"` or `"$"`).
+    #[serde(default = "default_skill_prefix")]
+    pub skill_prefix: String,
+    /// Optional prefix prepended to skill names (e.g. `"skill:"` for Pi's `/skill:<name>`).
+    #[serde(default)]
+    pub skill_name_prefix: String,
+    /// Home-relative skill folders to scan for `SKILL.md`.
+    #[serde(default)]
+    pub skill_roots_home: Vec<String>,
+    /// Project-relative skill folders to scan for `SKILL.md`.
+    #[serde(default)]
+    pub skill_roots_project: Vec<String>,
+    /// Other harness IDs whose skill folders this harness also loads (e.g. OpenCode reads Claude's).
+    #[serde(default)]
+    pub reads_skill_roots_of: Vec<String>,
+    /// If true, skip shared `~/.agents/skills` and `<project>/.agents/skills`.
+    #[serde(default)]
+    pub skips_shared_skill_roots: bool,
+    /// If true, keep disk-scanned skills even when the agent reports a live command catalog.
+    #[serde(default)]
+    pub keep_scanned_skills: bool,
+    /// If true, the harness itself parses `/name args` out of submitted message text.
+    #[serde(default)]
+    pub expands_slash_from_text: bool,
+    /// If true, never offer disk-scanned skills (e.g. Hermes sends unknown `/word` as raw text).
+    #[serde(default)]
+    pub disables_scanned_skills: bool,
+    /// Commands with no harness parser that the model understands as prose (e.g. Codex `["goal"]`).
+    #[serde(default)]
+    pub text_driven_commands: Vec<String>,
+    /// Host-owned commands supported for this harness (e.g. `model`, `effort`, `plan`, `clear`, `new`, `stop`, `hosts`, `access`, `audit`, `kill`).
+    #[serde(default = "default_host_commands")]
+    pub host_commands: Vec<String>,
+}
+
+impl Default for CommandProfile {
+    fn default() -> Self {
+        Self {
+            source: default_cmd_source(),
+            acp_args: Vec::new(),
+            at_rest: default_at_rest(),
+            skill_prefix: default_skill_prefix(),
+            skill_name_prefix: String::new(),
+            skill_roots_home: Vec::new(),
+            skill_roots_project: Vec::new(),
+            reads_skill_roots_of: Vec::new(),
+            skips_shared_skill_roots: false,
+            keep_scanned_skills: true,
+            expands_slash_from_text: false,
+            disables_scanned_skills: false,
+            text_driven_commands: Vec::new(),
+            host_commands: default_host_commands(),
+        }
+    }
+}
+
+fn default_cmd_source() -> String {
+    "none".to_string()
+}
+
+fn default_at_rest() -> String {
+    "scan".to_string()
+}
+
+fn default_skill_prefix() -> String {
+    "/".to_string()
+}
+
+fn default_host_commands() -> Vec<String> {
+    vec![
+        "new".into(),
+        "clear".into(),
+        "model".into(),
+        "effort".into(),
+        "plan".into(),
+        "stop".into(),
+        "hosts".into(),
+        "access".into(),
+        "audit".into(),
+        "kill".into(),
+    ]
 }
 
 fn default_version_args() -> Vec<String> {

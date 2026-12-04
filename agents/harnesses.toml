@@ -120,6 +120,17 @@ fix = "Add `~/.local/bin` to your shell profile (~/.bashrc or ~/.zshrc): `export
 symptom = "npm EACCES permission error"
 fix = "Never run `sudo npm`. Set a user prefix: `npm config set prefix ~/.npm-global` and add `~/.npm-global/bin` to PATH."
 
+[harnesses.commands]
+source = "claude-initialize"
+at_rest = "probe"
+skill_prefix = "/"
+skill_roots_home = ["~/.claude/skills"]
+skill_roots_project = [".claude/skills"]
+skips_shared_skill_roots = true
+keep_scanned_skills = false
+expands_slash_from_text = true
+host_commands = ["new", "clear", "model", "effort", "plan", "stop", "hosts", "access", "audit", "kill"]
+
 # ---------------------------------------------------------------------------
 
 [[harnesses]]
@@ -212,6 +223,18 @@ post_install = "Never use `sudo npm`. Verify with `codex --version`."
 symptom = "PowerShell ExecutionPolicy blocks script"
 fix = "Use the exact PowerShell command with `-ExecutionPolicy ByPass` or install via `npm install -g @openai/codex`."
 
+[harnesses.commands]
+source = "codex-app-server"
+at_rest = "probe"
+skill_prefix = "$"
+skill_roots_home = ["~/.codex/skills"]
+skill_roots_project = [".codex/skills"]
+skips_shared_skill_roots = false
+keep_scanned_skills = true
+expands_slash_from_text = false
+text_driven_commands = ["goal"]
+host_commands = ["new", "clear", "model", "effort", "plan", "stop", "hosts", "access", "audit", "kill"]
+
 # ---------------------------------------------------------------------------
 
 [[harnesses]]
@@ -230,7 +253,7 @@ candidate_dirs_windows = ["%USERPROFILE%\\.opencode\\bin", "%USERPROFILE%\\.bun\
 auth_env_vars = ["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY", "OPENROUTER_API_KEY"]
 login_steps = "Run `opencode` and configure your provider API key or OAuth inside the TUI."
 adapter_preference = "mcp"
-supports_acp = false
+supports_acp = true
 context_files = ["AGENTS.md"]
 mcp_config_path = "opencode.json"
 mcp_config_format = "json-opencode-mcp"
@@ -330,6 +353,19 @@ post_install = "Ensure mise shims are activated in your shell."
 [[harnesses.troubleshooting]]
 symptom = "Wrong OpenCode version (V1 vs V2 clash)"
 fix = "Run `which -a opencode` and remove the older V1 package (`npm uninstall -g opencode-ai` or `paru -R opencode-bin`) so only V2 remains."
+
+[harnesses.commands]
+source = "acp"
+acp_args = ["acp"]
+at_rest = "session-warmup"
+skill_prefix = "/"
+skill_roots_home = ["~/.config/opencode/skills"]
+skill_roots_project = [".opencode/skills"]
+reads_skill_roots_of = ["claude-code"]
+skips_shared_skill_roots = false
+keep_scanned_skills = true
+expands_slash_from_text = true
+host_commands = ["new", "clear", "model", "effort", "plan", "stop", "hosts", "access", "audit", "kill"]
 
 # ---------------------------------------------------------------------------
 
@@ -431,6 +467,18 @@ post_install = "Verify with `pi --version`."
 [[harnesses.troubleshooting]]
 symptom = "Old @mariozechner/pi-coding-agent package installed"
 fix = "Run `npm uninstall -g @mariozechner/pi-coding-agent` first, then install `@earendil-works/pi-coding-agent`."
+
+[harnesses.commands]
+source = "pi-rpc"
+at_rest = "probe"
+skill_prefix = "/"
+skill_name_prefix = "skill:"
+skill_roots_home = ["~/.pi/agent/skills"]
+skill_roots_project = [".pi/skills"]
+skips_shared_skill_roots = false
+keep_scanned_skills = false
+expands_slash_from_text = false
+host_commands = ["new", "clear", "model", "effort", "stop", "hosts", "access", "audit", "kill"]
 
 # ---------------------------------------------------------------------------
 
@@ -537,6 +585,18 @@ post_install = "Verify with `omp --version`."
 symptom = "Bun install fails on older Bun version"
 fix = "Run `bun upgrade` so Bun is >= 1.3.14, or use the standalone script / Homebrew method."
 
+[harnesses.commands]
+source = "acp"
+acp_args = ["--mode", "acp"]
+at_rest = "session-warmup"
+skill_prefix = "/"
+skill_roots_home = ["~/.omp/agent/skills"]
+skill_roots_project = [".omp/skills"]
+skips_shared_skill_roots = false
+keep_scanned_skills = false
+expands_slash_from_text = false
+host_commands = ["new", "clear", "model", "effort", "plan", "stop", "hosts", "access", "audit", "kill"]
+
 # ---------------------------------------------------------------------------
 
 [[harnesses]]
@@ -620,3 +680,15 @@ fix = "Add `~/.local/bin` (and `~/.gemini/antigravity-cli/bin`) to your shell PA
 [[harnesses.troubleshooting]]
 symptom = "Browser sign-in did not open on headless Linux"
 fix = "Run `agy` inside an interactive terminal tab to copy the sign-in URL and complete Google OAuth."
+
+[harnesses.commands]
+source = "acp"
+acp_args = ["acp"]
+at_rest = "session-warmup"
+skill_prefix = "/"
+skill_roots_home = ["~/.gemini/skills"]
+skill_roots_project = [".gemini/skills"]
+skips_shared_skill_roots = false
+keep_scanned_skills = true
+expands_slash_from_text = true
+host_commands = ["new", "clear", "model", "effort", "plan", "stop", "hosts", "access", "audit", "kill"]

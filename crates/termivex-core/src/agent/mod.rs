@@ -6,6 +6,7 @@
 
 pub mod broker;
 pub mod chat;
+pub mod commands;
 pub mod hub;
 pub mod manifest;
 pub mod policy;
@@ -22,9 +23,9 @@ pub use hub::{
     fetch_install_script_preview,
 };
 pub use manifest::{
-    BUNDLED_HARNESSES_TOML, HarnessManifest, HarnessSpec, InstallMethodSpec, current_os_key,
-    extract_version_string, infer_install_method_from_path, verify_manifest_ed25519_signature,
-    version_meets_min,
+    BUNDLED_HARNESSES_TOML, CommandProfile, HarnessManifest, HarnessSpec, InstallMethodSpec,
+    current_os_key, extract_version_string, infer_install_method_from_path,
+    verify_manifest_ed25519_signature, version_meets_min,
 };
 pub use policy::{
     AgentAccessLevel, CommandPolicyDecision, RiskFlag, detect_risk_flags, evaluate_command_policy,

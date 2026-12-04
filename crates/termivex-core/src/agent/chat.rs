@@ -600,6 +600,7 @@ pub enum AgentChatEvent {
         output_tokens: u64,
         context_window: u64,
     },
+    CommandsUpdate(Vec<crate::agent::commands::SlashCommand>),
     Error(String),
     Done {
         exit_code: i32,
@@ -1276,6 +1277,20 @@ fn parse_claude_or_agy(val: &Value, state: &mut ParserState, out: &mut Vec<Agent
                 output_preview: preview,
                 is_error,
             });
+        }
+        "system" => {
+            let sub = val.get("subtype").and_then(Value::as_str).unwrap_or("");
+            if (sub == "init" || sub == "commands_changed")
+                && let Ok(line) = serde_json::to_string(val)
+            {
+                let mut src = crate::agent::commands::sources::ClaudeStreamJsonSource::new();
+                use crate::agent::commands::sources::CommandCatalogSource as _;
+                if let Some(cmds) = src.observe_line(&line)
+                    && !cmds.is_empty()
+                {
+                    out.push(AgentChatEvent::CommandsUpdate(cmds));
+                }
+            }
         }
         "result" => {
             let is_error = val
