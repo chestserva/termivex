@@ -37,6 +37,8 @@ There is no Electron, no WebView2/WebKitGTK, and no Node.js runtime — just a s
 - Full 256-color and truecolor support, alternate screen buffer, scrollback with jump-to-bottom indicator, and in-terminal search.
 - Smart clipboard paste (text with bracketed-paste support, files, or screenshots saved to temp PNG), `Shift+Enter` multi-line CLI input, and resize deduplication.
 - **Split Panes & Broadcast Input**: Arbitrarily split any terminal tab horizontally or vertically with resizable dividers (`Split →`, `Split ↓`, or `Split Host` picker for local shells, Vault hosts, and `~/.ssh/config` hosts), cycle pane focus with keyboard shortcuts, and toggle **Broadcast Input** across selected panes (keystrokes and bracketed paste) with a high-visibility `"Broadcasting to N panes"` banner, per-pane `BCAST` toggles, and an explicit confirmation guard whenever a `production`/`prod`-tagged host is in the broadcast group.
+- **Session Recording (asciinema v2 `.cast`)**: Opt-in per-pane terminal recording with an explicit security notice before capture, live `REC · MM:SS` indicator in the action bar & pane header, automatic flush on stop/pane close, and owner-only file permissions (`0600` / Windows owner-only ACL) — fully compatible with `asciinema play` and `agg`.
+- **Keyboard-Driven Command Palette (`Ctrl+K` / `Cmd+K`)**: Instant zero-latency fuzzy search across open terminal tabs, saved Vault hosts, `~/.ssh/config` hosts, command snippets, projects, and workspace/app actions (split, broadcast, record, Docker, Files, Cloud Sync, Import, Backup/Restore).
 - Automatic pane/tab close on shell/SSH exit (`exit` / `Ctrl+D`) with unsaved-file protection when the Files Panel has pending edits.
 
 ### Native SSH Client (`russh`) & `~/.ssh/config` Integration
@@ -62,7 +64,8 @@ There is no Electron, no WebView2/WebKitGTK, and no Node.js runtime — just a s
 - **SSH Keychain & System SSH Agent / Hardware Keys**: Generate `Ed25519`, `ECDSA`, or `RSA` key pairs, import OpenSSH PEM keys, copy public keys, inspect/revoke trusted `known_hosts`, and export keys locked to owner-only permissions (`0600` / Windows owner-only ACL). Authenticate directly via your local **SSH Agent** (`SSH_AUTH_SOCK`, 1Password, Bitwarden, Windows OpenSSH Agent named pipe, and PuTTY Pageant), inspect loaded agent identities including **FIDO2 hardware keys** (`sk-ssh-ed25519@openssh.com` via SSH agent), and enable per-host **SSH Agent Forwarding** (off by default with an explicit security warning). *(Direct USB/CTAP2 signing of `sk-*` key files without an SSH agent is not yet supported by `russh`; load FIDO2 keys into your SSH agent via `ssh-add -K` or 1Password/Bitwarden.)*
 - **Port Forwarding & SOCKS5 Tunnels**: Manage Local (`-L`), Remote (`-R`), and Dynamic SOCKS5 (`-D`) tunnels over Vault or `~/.ssh/config` hosts with live connection counts and transfer metrics.
 - **Projects**: Bookmark local workspaces and open a terminal directly inside the project directory in one click.
-- **Command Snippets**: Save reusable shell commands and copy or execute them straight into the active terminal.
+- **Command Snippets with Template Variables & Multi-Host Execution**: Save reusable shell commands supporting `{{var}}` and `{{var:default}}` placeholders (safely ignoring Docker/Go templates like `{{json .}}`), fill variables via a live-preview prompt, and run snippets in the active terminal or concurrently across multiple selected SSH hosts with per-host exit status, stdout/stderr results, and 1-click copy.
+- **`ssh://` URL Scheme Handler & CLI Entry Point**: Open hosts or SFTP directly from your terminal, scripts, or browser (`termivex connect <alias>`, `termivex open --sftp <alias>`, `termivex ssh://user@host:port`, `termivex register-ssh-handler`). Reuses an already-running Termivex window via local user-only IPC (`0600` Unix socket / authenticated Windows loopback).
 - **1-Click GitHub Releases Auto-Updater**: Checks GitHub Releases with ETag caching, streams live download progress, verifies SHA-256 checksums against `SHA256SUMS.txt`, and performs 1-click self-update & restart on Linux, macOS (`.app`), and Windows (NSIS).
 
 ---
@@ -71,6 +74,7 @@ There is no Electron, no WebView2/WebKitGTK, and no Node.js runtime — just a s
 
 | Shortcut | Action |
 | --- | --- |
+| `Ctrl+K` / `Cmd+K` | Open / close fuzzy Command Palette |
 | `Ctrl+Shift+T` / `Cmd+T` | Open a new local terminal tab |
 | `Ctrl+Shift+W` / `Cmd+W` | Close focused pane (or tab if single pane) |
 | `Ctrl+Shift+E` / `Cmd+D` | Split focused pane right (horizontal) |

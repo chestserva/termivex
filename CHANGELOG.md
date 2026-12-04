@@ -5,6 +5,18 @@ All notable changes to **Termivex** will be documented in this file.
 ## [Unreleased]
 
 ### Added
+- **`ssh://` URL Handler, CLI Entry Point & Single-Instance IPC**:
+  - Added CLI subcommands: `termivex connect <host-alias>`, `termivex open --sftp <host-alias>`, `termivex ssh://[user@]host[:port]`, `termivex register-ssh-handler`, `--help`, and `--version`.
+  - Local user-only single-instance IPC (owner-only `0600` Unix domain socket on Linux/macOS; loopback TCP + random 256-bit secret token on Windows) forwards CLI & `ssh://` URL invocations directly to an already-running Termivex window.
+  - Cross-platform OS URL scheme registration (`xdg-mime` + `.desktop` on Linux, `HKCU\Software\Classes\ssh` on Windows, `CFBundleURLTypes` + `lsregister` on macOS) and updated `packaging/arch/termivex.desktop` + macOS `Info.plist`.
+- **Snippet Template Variables & Multi-Host Execution**:
+  - Added `{{var}}` and `{{var:default}}` template variable parsing & rendering (while safely ignoring Go templates like `{{json .}}`).
+  - Added interactive **Run Snippet** modal with variable inputs, live rendered preview, segmented `Active Terminal | Multi-Host Exec` switcher, multi-host Vault + `~/.ssh/config` selector, concurrent SSH execution (`SshManager::run_oneshot_exec`), and per-host exit status / stdout / stderr result cards with copy support.
+- **Command Palette (`Ctrl+K` / `Cmd+K`)**:
+  - Zero-dependency fuzzy matcher and keyboard-driven palette (`↑`/`↓`, `Enter`, `Esc`) searching open terminal tabs, saved Vault hosts, `~/.ssh/config` hosts, snippets, local projects, and workspace/app actions.
+- **Opt-In Session Recording (asciinema v2 `.cast`)**:
+  - Records any local or SSH terminal pane to standard asciinema v2 `.cast` files with owner-only file permissions (`0600` / Windows owner-only ACL).
+  - Explicit pre-recording security notice modal (warning that echoed secrets/tokens are captured), editable output path, live `REC · MM:SS` timer in the workspace action bar and multi-pane headers, and automatic file finalization on stop or pane/tab close.
 - **SSH Agent, Agent Forwarding & FIDO2 Hardware Keys**:
   - Cross-platform local SSH Agent authentication (`SSH_AUTH_SOCK` + 1Password & Bitwarden socket auto-discovery on Linux/macOS; OpenSSH Agent named pipe & PuTTY Pageant on Windows) via new **SSH Agent** Auth Method in HostForm and automatic agent support for `~/.ssh/config` hosts.
   - Per-host **SSH Agent Forwarding** (`forward_agent`, strictly **off by default** with an explicit security warning in HostForm; unsolicited server forwarding channels are explicitly rejected when disabled).
