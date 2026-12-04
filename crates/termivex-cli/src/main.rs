@@ -265,13 +265,7 @@ fn parse_tool_call(args: &[String]) -> Result<(BrokerToolCall, bool), String> {
                         .to_string()
                 })?
                 .clone();
-            let action = rest
-                .get(1)
-                .ok_or_else(|| {
-                    "Usage: tvx docker <host> <ps|logs|inspect|start|stop|restart> [container]"
-                        .to_string()
-                })?
-                .clone();
+            let action = rest.get(1).cloned().unwrap_or_else(|| "ps".to_string());
             let mut container: Option<String> = None;
             let mut tail: Option<u32> = None;
             let mut reason: Option<String> = None;

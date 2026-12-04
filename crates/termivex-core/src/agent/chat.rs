@@ -967,6 +967,9 @@ pub struct ParserState {
     pub emitted_any_text: bool,
     pub last_session_id: Option<String>,
     pub last_model: Option<String>,
+    pub last_input_tokens: u64,
+    pub last_output_tokens: u64,
+    pub last_context_window: u64,
 }
 
 /// Parse one stdout line from a harness into zero or more normalized `AgentChatEvent`s.
@@ -1011,7 +1014,7 @@ pub fn parse_harness_line(
     }
 
     // Extract live token usage whenever present in any harness payload
-    if let Some((in_tok, out_tok, ctx_win)) = extract_usage(&val) {
+    if let Some((in_tok, out_tok, ctx_win)) = extract_usage(&val, state) {
         events.push(AgentChatEvent::Usage {
             input_tokens: in_tok,
             output_tokens: out_tok,
@@ -1030,23 +1033,37 @@ pub fn parse_harness_line(
     events
 }
 
-fn extract_usage(val: &Value) -> Option<(u64, u64, u64)> {
-    // Claude `result` payload has `modelUsage.<model>.contextWindow` + `usage`
-    let mut ctx_win = 200_000u64;
+fn extract_usage(val: &Value, state: &mut ParserState) -> Option<(u64, u64, u64)> {
+    let ev_type = val.get("type").and_then(Value::as_str).unwrap_or("");
+
+    // Update context window capacity whenever reported (e.g. Claude `modelUsage.<model>.contextWindow`)
     if let Some(mu) = val.get("modelUsage").and_then(Value::as_object) {
         for entry in mu.values() {
             if let Some(cw) = entry.get("contextWindow").and_then(Value::as_u64)
                 && cw > 0
             {
-                ctx_win = cw;
+                state.last_context_window = cw;
                 break;
             }
         }
     }
+    let ctx_win = if state.last_context_window > 0 {
+        state.last_context_window
+    } else {
+        200_000
+    };
+
+    // On Claude `result` events, `val.usage` is the CUMULATIVE sum across all tool-calling rounds
+    // (NOT current single-turn context occupancy). If we already saw per-message `assistant`/`message_start`
+    // usage in this turn, keep that real single-turn context size and only refresh `context_window`!
+    if ev_type == "result" && state.last_input_tokens > 0 {
+        return Some((state.last_input_tokens, state.last_output_tokens, ctx_win));
+    }
 
     let u = val
-        .get("usage")
-        .or_else(|| val.pointer("/message/usage"))
+        .pointer("/message/usage")
+        .or_else(|| val.pointer("/event/message/usage"))
+        .or_else(|| val.get("usage"))
         .or_else(|| val.pointer("/part/tokens"))?;
 
     let input = u
@@ -1077,6 +1094,8 @@ fn extract_usage(val: &Value) -> Option<(u64, u64, u64)> {
     if total_in == 0 && output == 0 {
         None
     } else {
+        state.last_input_tokens = total_in;
+        state.last_output_tokens = output;
         Some((total_in, output, ctx_win))
     }
 }

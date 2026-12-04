@@ -72,8 +72,8 @@ fn redact_known_tokens(line: &str, count: &mut usize) -> String {
     let mut i = 0;
 
     while i < bytes.len() {
-        // Bearer / Basic Authorization headers
-        if line[i..].len() >= 7 && line[i..i + 7].eq_ignore_ascii_case("bearer ") {
+        // Bearer / Basic Authorization headers (byte-slice check avoids UTF-8 char-boundary panics)
+        if bytes[i..].len() >= 7 && bytes[i..i + 7].eq_ignore_ascii_case(b"bearer ") {
             out.push_str(&line[i..i + 7]);
             i += 7;
             let start = i;
@@ -286,6 +286,7 @@ SLACK=xoxb-1234567890-1234567890-abcdefghijkl
 Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U
 DB_PASSWORD=my-super-secret-password
 NORMAL_VAR=hello-world
+DOCKER_LABEL=🚀 traefik — ready → ✓
 ";
 
         let (redacted, count) = redact_secrets(sample);
@@ -297,6 +298,7 @@ NORMAL_VAR=hello-world
         assert!(!redacted.contains("eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9"));
         assert!(!redacted.contains("my-super-secret-password"));
         assert!(redacted.contains("NORMAL_VAR=hello-world"));
+        assert!(redacted.contains("DOCKER_LABEL=🚀 traefik — ready → ✓"));
         assert!(redacted.contains(REDACTED_MARKER));
     }
 
