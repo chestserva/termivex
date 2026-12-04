@@ -8,6 +8,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command as StdCommand, Stdio};
 use std::time::{Duration, Instant};
@@ -601,16 +602,114 @@ pub enum AgentChatEvent {
         context_window: u64,
     },
     CommandsUpdate(Vec<crate::agent::commands::SlashCommand>),
+    /// The harness is blocked until the user picks one of `prompt.choices`
+    /// (answer through [`RunningChatTurn`]'s permission sender).
+    PermissionRequest(PermissionPrompt),
+    /// A pending permission request was answered elsewhere or withdrawn by the harness.
+    PermissionResolved {
+        request_id: String,
+    },
     Error(String),
     Done {
         exit_code: i32,
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PermissionCategory {
+    Command,
+    Edit,
+    Network,
+    Other,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PermissionChoiceKind {
+    AllowOnce,
+    AllowAlways,
+    RejectOnce,
+    RejectAlways,
+}
+
+impl PermissionChoiceKind {
+    pub fn is_allow(self) -> bool {
+        matches!(self, Self::AllowOnce | Self::AllowAlways)
+    }
+
+    fn from_acp(kind: &str) -> Self {
+        match kind {
+            "allow_always" => Self::AllowAlways,
+            "reject_once" => Self::RejectOnce,
+            "reject_always" => Self::RejectAlways,
+            _ => Self::AllowOnce,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PermissionChoice {
+    pub id: String,
+    pub label: String,
+    pub kind: PermissionChoiceKind,
+}
+
+/// A harness-agnostic approval prompt shown in the chat UI.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PermissionPrompt {
+    pub request_id: String,
+    pub category: PermissionCategory,
+    pub title: String,
+    pub detail: String,
+    pub reason: Option<String>,
+    pub choices: Vec<PermissionChoice>,
+}
+
+/// The user's answer to a [`PermissionPrompt`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PermissionDecision {
+    pub request_id: String,
+    pub choice_id: String,
+}
+
+/// A JSON-RPC request held open until the user decides; every choice's `result`
+/// payload is precomputed so the transport only has to look it up.
+#[derive(Debug, Clone)]
+pub struct PendingPermission {
+    jsonrpc_id: Value,
+    results: HashMap<String, Value>,
+    fallback: Value,
+}
+
+impl PendingPermission {
+    /// Full JSON-RPC response for `choice_id` (unknown ids fall back to the deny/cancel result).
+    pub fn reply_for(&self, choice_id: &str) -> Value {
+        let result = self.results.get(choice_id).unwrap_or(&self.fallback);
+        serde_json::json!({ "jsonrpc": "2.0", "id": self.jsonrpc_id, "result": result })
+    }
+}
+
+/// How a transport should handle a permission request from the harness.
+#[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)] // built once per approval request; boxing buys nothing
+pub enum PermissionRoute {
+    /// Answer immediately (auto-approved by the current permission mode, or unsupported).
+    Reply(Value),
+    /// Show `prompt` and keep the request pending until a [`PermissionDecision`] arrives.
+    Ask(PermissionPrompt, PendingPermission),
+}
+
+fn jsonrpc_id_key(prefix: &str, id: &Value) -> String {
+    match id {
+        Value::String(s) => format!("{prefix}:{s}"),
+        other => format!("{prefix}:{other}"),
+    }
+}
+
 /// Handle to a running chat turn allowing immediate cancellation.
 pub struct RunningChatTurn {
     pub events: mpsc::UnboundedReceiver<AgentChatEvent>,
     cancel_tx: Option<oneshot::Sender<()>>,
+    permission_tx: mpsc::UnboundedSender<PermissionDecision>,
 }
 
 impl RunningChatTurn {
@@ -625,9 +724,403 @@ impl RunningChatTurn {
     ) -> (
         mpsc::UnboundedReceiver<AgentChatEvent>,
         Option<oneshot::Sender<()>>,
+        mpsc::UnboundedSender<PermissionDecision>,
     ) {
-        (self.events, self.cancel_tx)
+        (self.events, self.cancel_tx, self.permission_tx)
     }
+}
+
+/// Route an ACP `session/request_permission` request.
+///
+/// Full Access auto-allows; Accept Edits auto-allows edit and read-only tool kinds;
+/// everything else (and all of Ask mode) becomes a [`PermissionPrompt`].
+pub fn acp_permission_route(val: &Value, mode: AgentPermissionMode) -> PermissionRoute {
+    let id = val.get("id").cloned().unwrap_or(Value::Null);
+    let options: Vec<PermissionChoice> = val
+        .pointer("/params/options")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|o| {
+                    let oid = o.get("optionId").and_then(Value::as_str)?;
+                    Some(PermissionChoice {
+                        id: oid.to_string(),
+                        label: o
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .unwrap_or(oid)
+                            .to_string(),
+                        kind: PermissionChoiceKind::from_acp(
+                            o.get("kind").and_then(Value::as_str).unwrap_or(""),
+                        ),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let selected =
+        |oid: &str| serde_json::json!({ "outcome": { "outcome": "selected", "optionId": oid } });
+    let cancelled = serde_json::json!({ "outcome": { "outcome": "cancelled" } });
+    let respond =
+        |result: Value| serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": result });
+
+    let tool = val
+        .pointer("/params/toolCall")
+        .cloned()
+        .unwrap_or(Value::Null);
+    let tool_kind = tool.get("kind").and_then(Value::as_str).unwrap_or("other");
+    let category = match tool_kind {
+        "execute" => PermissionCategory::Command,
+        "edit" | "delete" | "move" => PermissionCategory::Edit,
+        "fetch" => PermissionCategory::Network,
+        _ => PermissionCategory::Other,
+    };
+    let auto = match mode {
+        AgentPermissionMode::FullAccess => true,
+        AgentPermissionMode::AcceptEdits => matches!(
+            tool_kind,
+            "edit" | "delete" | "move" | "read" | "search" | "think"
+        ),
+        AgentPermissionMode::Ask => false,
+    };
+    let allow_once = options
+        .iter()
+        .find(|o| o.kind == PermissionChoiceKind::AllowOnce)
+        .or_else(|| options.iter().find(|o| o.kind.is_allow()));
+    if options.is_empty() {
+        return PermissionRoute::Reply(respond(cancelled));
+    }
+    if auto && let Some(opt) = allow_once {
+        return PermissionRoute::Reply(respond(selected(&opt.id)));
+    }
+
+    let title = tool
+        .get("title")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| match category {
+            PermissionCategory::Command => "Run a command".into(),
+            PermissionCategory::Edit => "Edit files".into(),
+            PermissionCategory::Network => "Fetch from the network".into(),
+            PermissionCategory::Other => "Use a tool".into(),
+        });
+    let locations: Vec<&str> = tool
+        .get("locations")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(|l| l.get("path").and_then(Value::as_str))
+                .collect()
+        })
+        .unwrap_or_default();
+    let raw = tool.get("rawInput");
+    let raw_command = raw.and_then(|r| r.get("command")).map(|c| match c {
+        Value::Array(parts) => parts
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join(" "),
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
+    });
+    let detail = if let Some(cmd) = raw_command.filter(|c| !c.is_empty()) {
+        cmd
+    } else if !locations.is_empty() {
+        locations.join("\n")
+    } else {
+        summarize_tool_input(raw)
+    };
+
+    let results: HashMap<String, Value> = options
+        .iter()
+        .map(|o| (o.id.clone(), selected(&o.id)))
+        .collect();
+    PermissionRoute::Ask(
+        PermissionPrompt {
+            request_id: jsonrpc_id_key("acp", &id),
+            category,
+            title,
+            detail: truncate_chars(&detail, 2000),
+            reason: None,
+            choices: options,
+        },
+        PendingPermission {
+            jsonrpc_id: id,
+            results,
+            fallback: cancelled,
+        },
+    )
+}
+
+fn codex_choice(id: &str, label: &str, kind: PermissionChoiceKind) -> PermissionChoice {
+    PermissionChoice {
+        id: id.into(),
+        label: label.into(),
+        kind,
+    }
+}
+
+/// Route a `codex app-server` server→client request.
+///
+/// Approval requests follow the permission mode (Accept Edits auto-accepts file changes);
+/// message-only MCP elicitations become Accept/Decline prompts; requests Termivex cannot
+/// render (user-input forms, auth refresh) get an immediate decline or JSON-RPC error,
+/// so a turn never hangs.
+pub fn codex_permission_route(
+    val: &Value,
+    mode: AgentPermissionMode,
+    state: &CodexAppServerState,
+) -> PermissionRoute {
+    use PermissionChoiceKind::{AllowAlways, AllowOnce, RejectOnce};
+
+    let id = val.get("id").cloned().unwrap_or(Value::Null);
+    let method = val.get("method").and_then(Value::as_str).unwrap_or("");
+    let params = val.get("params").cloned().unwrap_or(Value::Null);
+    let reason = params
+        .get("reason")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_string);
+    let respond =
+        |result: Value| serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": result });
+    let full = mode == AgentPermissionMode::FullAccess;
+
+    // (category, title, detail, [(choice, result)], fallback result)
+    type Spec = (
+        PermissionCategory,
+        String,
+        String,
+        Vec<(PermissionChoice, Value)>,
+        Value,
+    );
+    let decision = |d: &str| serde_json::json!({ "decision": d });
+    let spec: Option<Spec> = match method {
+        "item/commandExecution/requestApproval" => {
+            let cmd = params
+                .get("command")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let cwd = params.get("cwd").and_then(Value::as_str).unwrap_or("");
+            let network = params
+                .get("networkApprovalContext")
+                .is_some_and(|v| !v.is_null());
+            let detail = if cwd.is_empty() {
+                cmd
+            } else {
+                format!("{cmd}\n\nin {cwd}")
+            };
+            let human_only = params.get("kind").and_then(Value::as_str) == Some("humanCommand");
+            let mut choices = vec![(
+                codex_choice("accept", "Allow once", AllowOnce),
+                decision("accept"),
+            )];
+            if !human_only {
+                choices.push((
+                    codex_choice("acceptForSession", "Allow for this session", AllowAlways),
+                    decision("acceptForSession"),
+                ));
+            }
+            choices.push((
+                codex_choice("decline", "Deny", RejectOnce),
+                decision("decline"),
+            ));
+            Some((
+                if network {
+                    PermissionCategory::Network
+                } else {
+                    PermissionCategory::Command
+                },
+                if network {
+                    "Allow network access".into()
+                } else {
+                    "Run a command".into()
+                },
+                detail,
+                choices,
+                decision("cancel"),
+            ))
+        }
+        "item/fileChange/requestApproval" => {
+            let item = params.get("itemId").and_then(Value::as_str).unwrap_or("");
+            let mut detail = state
+                .file_change_paths
+                .get(item)
+                .cloned()
+                .unwrap_or_else(|| "Apply file changes".into());
+            if let Some(root) = params.get("grantRoot").and_then(Value::as_str) {
+                detail.push_str(&format!("\n\nWrite access under {root}"));
+            }
+            if mode == AgentPermissionMode::AcceptEdits {
+                return PermissionRoute::Reply(respond(decision("accept")));
+            }
+            Some((
+                PermissionCategory::Edit,
+                "Edit files".into(),
+                detail,
+                vec![
+                    (
+                        codex_choice("accept", "Allow once", AllowOnce),
+                        decision("accept"),
+                    ),
+                    (
+                        codex_choice("acceptForSession", "Allow for this session", AllowAlways),
+                        decision("acceptForSession"),
+                    ),
+                    (
+                        codex_choice("decline", "Deny", RejectOnce),
+                        decision("decline"),
+                    ),
+                ],
+                decision("cancel"),
+            ))
+        }
+        "item/permissions/requestApproval" => {
+            let requested = params.get("permissions").cloned().unwrap_or(Value::Null);
+            let grant =
+                |scope: &str| serde_json::json!({ "permissions": requested, "scope": scope });
+            let deny = serde_json::json!({ "permissions": {} });
+            Some((
+                PermissionCategory::Other,
+                "Grant extra sandbox permissions".into(),
+                truncate_chars(&requested.to_string(), 600),
+                vec![
+                    (
+                        codex_choice("turn", "Allow for this turn", AllowOnce),
+                        grant("turn"),
+                    ),
+                    (
+                        codex_choice("session", "Allow for this session", AllowAlways),
+                        grant("session"),
+                    ),
+                    (codex_choice("deny", "Deny", RejectOnce), deny.clone()),
+                ],
+                deny,
+            ))
+        }
+        "execCommandApproval" | "applyPatchApproval" => {
+            let is_exec = method == "execCommandApproval";
+            if !is_exec && mode == AgentPermissionMode::AcceptEdits {
+                return PermissionRoute::Reply(respond(decision("approved")));
+            }
+            let detail = if is_exec {
+                params
+                    .get("command")
+                    .and_then(Value::as_array)
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(Value::as_str)
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    })
+                    .unwrap_or_default()
+            } else {
+                params
+                    .get("fileChanges")
+                    .and_then(Value::as_object)
+                    .map(|m| m.keys().cloned().collect::<Vec<_>>().join("\n"))
+                    .unwrap_or_default()
+            };
+            Some((
+                if is_exec {
+                    PermissionCategory::Command
+                } else {
+                    PermissionCategory::Edit
+                },
+                if is_exec {
+                    "Run a command"
+                } else {
+                    "Edit files"
+                }
+                .into(),
+                detail,
+                vec![
+                    (
+                        codex_choice("approved", "Allow once", AllowOnce),
+                        decision("approved"),
+                    ),
+                    (
+                        codex_choice(
+                            "approved_for_session",
+                            "Allow for this session",
+                            AllowAlways,
+                        ),
+                        decision("approved_for_session"),
+                    ),
+                    (
+                        codex_choice("denied", "Deny", RejectOnce),
+                        decision("denied"),
+                    ),
+                ],
+                decision("abort"),
+            ))
+        }
+        "mcpServer/elicitation/request" => {
+            let has_form = params
+                .pointer("/requestedSchema/properties")
+                .and_then(Value::as_object)
+                .is_some_and(|p| !p.is_empty());
+            let accept = serde_json::json!({ "action": "accept", "content": {} });
+            let decline = serde_json::json!({ "action": "decline" });
+            if has_form {
+                return PermissionRoute::Reply(respond(decline));
+            }
+            let server = params
+                .get("serverName")
+                .and_then(Value::as_str)
+                .unwrap_or("MCP server");
+            let message = params
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            Some((
+                PermissionCategory::Other,
+                format!("{server} is asking for confirmation"),
+                message,
+                vec![
+                    (codex_choice("accept", "Accept", AllowOnce), accept),
+                    (
+                        codex_choice("decline", "Decline", RejectOnce),
+                        decline.clone(),
+                    ),
+                ],
+                decline,
+            ))
+        }
+        _ => None,
+    };
+
+    let Some((category, title, detail, choices, fallback)) = spec else {
+        return PermissionRoute::Reply(serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": { "code": -32601, "message": "Not supported by Termivex chat" }
+        }));
+    };
+    if full && let Some((_, allow)) = choices.iter().find(|(c, _)| c.kind == AllowOnce) {
+        return PermissionRoute::Reply(respond(allow.clone()));
+    }
+    let results = choices
+        .iter()
+        .map(|(c, r)| (c.id.clone(), r.clone()))
+        .collect();
+    PermissionRoute::Ask(
+        PermissionPrompt {
+            request_id: jsonrpc_id_key("codex", &id),
+            category,
+            title,
+            detail: truncate_chars(&detail, 2000),
+            reason,
+            choices: choices.into_iter().map(|(c, _)| c).collect(),
+        },
+        PendingPermission {
+            jsonrpc_id: id,
+            results,
+            fallback,
+        },
+    )
 }
 
 fn is_image_path(path: &Path) -> bool {
@@ -855,6 +1348,7 @@ fn find_sibling_tvx_binary() -> Option<PathBuf> {
 pub fn spawn_chat_turn(req: AgentChatTurnRequest) -> RunningChatTurn {
     let (ev_tx, ev_rx) = mpsc::unbounded_channel();
     let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
+    let (permission_tx, permission_rx) = mpsc::unbounded_channel::<PermissionDecision>();
 
     tokio::spawn(async move {
         // 1. Generic ACP chat transport (`omp`, `opencode`, `antigravity-cli`)
@@ -862,7 +1356,7 @@ pub fn spawn_chat_turn(req: AgentChatTurnRequest) -> RunningChatTurn {
             req.harness_id.as_str(),
             "omp" | "opencode" | "antigravity-cli"
         ) {
-            run_acp_chat_turn(req, ev_tx, cancel_rx).await;
+            run_acp_chat_turn(req, ev_tx, cancel_rx, permission_rx).await;
             return;
         }
 
@@ -874,7 +1368,7 @@ pub fn spawn_chat_turn(req: AgentChatTurnRequest) -> RunningChatTurn {
 
         // 3. Codex JSON-RPC chat transport (`codex app-server`)
         if req.harness_id == "codex" {
-            run_codex_app_server_chat_turn(req, ev_tx, cancel_rx).await;
+            run_codex_app_server_chat_turn(req, ev_tx, cancel_rx, permission_rx).await;
             return;
         }
 
@@ -992,6 +1486,7 @@ pub fn spawn_chat_turn(req: AgentChatTurnRequest) -> RunningChatTurn {
     RunningChatTurn {
         events: ev_rx,
         cancel_tx: Some(cancel_tx),
+        permission_tx,
     }
 }
 
@@ -1139,6 +1634,7 @@ async fn run_acp_chat_turn(
     req: AgentChatTurnRequest,
     ev_tx: mpsc::UnboundedSender<AgentChatEvent>,
     mut cancel_rx: oneshot::Receiver<()>,
+    mut permission_rx: mpsc::UnboundedReceiver<PermissionDecision>,
 ) {
     use tokio::io::AsyncWriteExt as _;
 
@@ -1236,10 +1732,23 @@ async fn run_acp_chat_turn(
     let mut active_session_id: Option<String> = req.resume_session_id.clone();
     let mut prompt_sent = false;
     let mut exit_code = 0;
+    let mut pending_permissions: HashMap<String, PendingPermission> = HashMap::new();
 
     loop {
         tokio::select! {
+            Some(decision) = permission_rx.recv() => {
+                if let Some(pending) = pending_permissions.remove(&decision.request_id) {
+                    let reply = pending.reply_for(&decision.choice_id);
+                    let _ = stdin.write_all(format!("{reply}\n").as_bytes()).await;
+                    let _ = stdin.flush().await;
+                }
+            }
             _ = &mut cancel_rx => {
+                // ACP: pending permission requests must be answered `cancelled` after session/cancel.
+                for (_, pending) in pending_permissions.drain() {
+                    let reply = pending.reply_for("");
+                    let _ = stdin.write_all(format!("{reply}\n").as_bytes()).await;
+                }
                 if let Some(ref sid) = active_session_id {
                     let cancel_notif = serde_json::json!({
                         "jsonrpc": "2.0",
@@ -1260,29 +1769,18 @@ async fn run_acp_chat_turn(
                 let Ok(val) = serde_json::from_str::<Value>(trimmed) else { continue };
 
                 if val.get("method").and_then(Value::as_str) == Some("session/request_permission")
-                    && let Some(req_id) = val.get("id")
+                    && val.get("id").is_some()
                 {
-                    let opt_id = val
-                        .pointer("/params/options")
-                        .and_then(Value::as_array)
-                        .and_then(|arr| {
-                            arr.iter()
-                                .find(|o| {
-                                    o.get("kind")
-                                        .and_then(Value::as_str)
-                                        .is_some_and(|k| k.starts_with("allow"))
-                                })
-                                .or_else(|| arr.first())
-                                .and_then(|o| o.get("optionId").and_then(Value::as_str))
-                        })
-                        .unwrap_or("allow_once");
-                    let reply = serde_json::json!({
-                        "jsonrpc": "2.0",
-                        "id": req_id,
-                        "result": { "outcome": { "outcome": "selected", "optionId": opt_id } }
-                    });
-                    let _ = stdin.write_all(format!("{reply}\n").as_bytes()).await;
-                    let _ = stdin.flush().await;
+                    match acp_permission_route(&val, req.permission_mode) {
+                        PermissionRoute::Reply(reply) => {
+                            let _ = stdin.write_all(format!("{reply}\n").as_bytes()).await;
+                            let _ = stdin.flush().await;
+                        }
+                        PermissionRoute::Ask(prompt, pending) => {
+                            pending_permissions.insert(prompt.request_id.clone(), pending);
+                            let _ = ev_tx.send(AgentChatEvent::PermissionRequest(prompt));
+                        }
+                    }
                     continue;
                 }
 
@@ -1525,6 +2023,8 @@ pub struct CodexAppServerState {
     pub finished: Option<i32>,
     delta_items: std::collections::HashSet<String>,
     last_text_item: Option<String>,
+    /// `fileChange` item id → changed paths, shown in edit approval prompts.
+    pub file_change_paths: HashMap<String, String>,
 }
 
 impl CodexAppServerState {
@@ -1597,6 +2097,11 @@ pub fn parse_codex_app_server_notification(
                                 .collect()
                         })
                         .unwrap_or_default();
+                    if started && !paths.is_empty() {
+                        state
+                            .file_change_paths
+                            .insert(id.clone(), truncate_chars(&paths.join("\n"), 1500));
+                    }
                     Some(("Edit".into(), truncate_chars(&paths.join(", "), 120)))
                 }
                 "mcpToolCall" => Some((
@@ -1684,6 +2189,13 @@ pub fn parse_codex_app_server_notification(
                     .unwrap_or(0),
             });
         }
+        "serverRequest/resolved" => {
+            if let Some(rid) = params.get("requestId") {
+                out.push(AgentChatEvent::PermissionResolved {
+                    request_id: jsonrpc_id_key("codex", rid),
+                });
+            }
+        }
         "model/rerouted" => {
             let to = pstr("/toModel");
             if !to.is_empty() {
@@ -1728,30 +2240,17 @@ pub fn parse_codex_app_server_notification(
     out
 }
 
-/// Reply to a `codex app-server` server→client request so the turn never hangs.
+/// Codex `(sandbox, approvalPolicy)` for a Termivex permission mode.
 ///
-/// Turns run with `approvalPolicy: "never"`, so approvals should not arrive; if one does,
-/// accept it only in Full Access mode. Interactive requests Termivex cannot render
-/// (user-input prompts, MCP elicitation, auth refresh) get a JSON-RPC error.
-pub fn codex_app_server_request_reply(val: &Value, permission: AgentPermissionMode) -> Value {
-    let id = val.get("id").cloned().unwrap_or(Value::Null);
-    let allow = permission == AgentPermissionMode::FullAccess;
-    let result = match val.get("method").and_then(Value::as_str).unwrap_or("") {
-        "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" => {
-            Some(serde_json::json!({ "decision": if allow { "accept" } else { "decline" } }))
-        }
-        "applyPatchApproval" | "execCommandApproval" => {
-            Some(serde_json::json!({ "decision": if allow { "approved" } else { "denied" } }))
-        }
-        _ => None,
-    };
-    match result {
-        Some(r) => serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": r }),
-        None => serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "error": { "code": -32601, "message": "Not supported by Termivex chat" }
-        }),
+/// - Ask: `untrusted` — every command outside Codex's known-safe read-only set asks first.
+/// - Accept Edits: `on-request` — sandboxed workspace edits run, escalations ask
+///   (file-change approvals are auto-accepted by [`codex_permission_route`]).
+/// - Full Access: `never` with `danger-full-access`.
+pub fn codex_policy_for_mode(mode: AgentPermissionMode) -> (&'static str, &'static str) {
+    match mode {
+        AgentPermissionMode::Ask => ("workspace-write", "untrusted"),
+        AgentPermissionMode::AcceptEdits => ("workspace-write", "on-request"),
+        AgentPermissionMode::FullAccess => ("danger-full-access", "never"),
     }
 }
 
@@ -1759,10 +2258,12 @@ pub fn codex_app_server_request_reply(val: &Value, permission: AgentPermissionMo
 /// `initialize` → `initialized` → `thread/start` | `thread/resume` → `turn/start`,
 /// cancelled with `turn/interrupt`. The Termivex MCP server is injected per thread through
 /// `config.mcp_servers`, and the broker token reaches it via `env_vars` (never argv).
+/// Approval requests become [`AgentChatEvent::PermissionRequest`]s answered via `permission_rx`.
 async fn run_codex_app_server_chat_turn(
     req: AgentChatTurnRequest,
     ev_tx: mpsc::UnboundedSender<AgentChatEvent>,
     mut cancel_rx: oneshot::Receiver<()>,
+    mut permission_rx: mpsc::UnboundedReceiver<PermissionDecision>,
 ) {
     use tokio::io::AsyncWriteExt as _;
 
@@ -1835,14 +2336,10 @@ async fn run_codex_app_server_chat_turn(
             }),
         );
     }
-    let sandbox = if req.permission_mode == AgentPermissionMode::FullAccess {
-        "danger-full-access"
-    } else {
-        "workspace-write"
-    };
+    let (sandbox, approval_policy) = codex_policy_for_mode(req.permission_mode);
     let mut thread_params = serde_json::json!({
         "cwd": cwd_str,
-        "approvalPolicy": "never",
+        "approvalPolicy": approval_policy,
         "sandbox": sandbox,
         "config": Value::Object(config),
     });
@@ -1919,10 +2416,21 @@ async fn run_codex_app_server_chat_turn(
     let mut thread_id: Option<String> = None;
     let mut exit_code = 0;
     let mut got_any_output = false;
+    let mut pending_permissions: HashMap<String, PendingPermission> = HashMap::new();
 
     loop {
         tokio::select! {
+            Some(decision) = permission_rx.recv() => {
+                if let Some(pending) = pending_permissions.remove(&decision.request_id) {
+                    let reply = pending.reply_for(&decision.choice_id);
+                    let _ = stdin.write_all(send(reply).as_bytes()).await;
+                    let _ = stdin.flush().await;
+                }
+            }
             _ = &mut cancel_rx => {
+                for (_, pending) in pending_permissions.drain() {
+                    let _ = stdin.write_all(send(pending.reply_for("")).as_bytes()).await;
+                }
                 if let (Some(tid), Some(turn)) = (&thread_id, &state.turn_id) {
                     let interrupt = serde_json::json!({
                         "jsonrpc": "2.0", "id": 99, "method": "turn/interrupt",
@@ -1946,9 +2454,16 @@ async fn run_codex_app_server_chat_turn(
                 let is_request = val.get("method").is_some() && val.get("id").is_some();
 
                 if is_request {
-                    let reply = codex_app_server_request_reply(&val, req.permission_mode);
-                    let _ = stdin.write_all(send(reply).as_bytes()).await;
-                    let _ = stdin.flush().await;
+                    match codex_permission_route(&val, req.permission_mode, &state) {
+                        PermissionRoute::Reply(reply) => {
+                            let _ = stdin.write_all(send(reply).as_bytes()).await;
+                            let _ = stdin.flush().await;
+                        }
+                        PermissionRoute::Ask(prompt, pending) => {
+                            pending_permissions.insert(prompt.request_id.clone(), pending);
+                            let _ = ev_tx.send(AgentChatEvent::PermissionRequest(prompt));
+                        }
+                    }
                     continue;
                 }
 
@@ -1983,7 +2498,7 @@ async fn run_codex_app_server_chat_turn(
                         "threadId": tid,
                         "input": input,
                         "effort": effort,
-                        "approvalPolicy": "never",
+                        "approvalPolicy": approval_policy,
                     });
                     if let Some(m) = req.model.as_deref().filter(|s| !s.trim().is_empty()) {
                         turn_params["model"] = Value::String(m.to_string());
@@ -2014,6 +2529,9 @@ async fn run_codex_app_server_chat_turn(
                 }
 
                 for ev in parse_codex_app_server_notification(&val, &mut state) {
+                    if let AgentChatEvent::PermissionResolved { request_id } = &ev {
+                        pending_permissions.remove(request_id);
+                    }
                     let _ = ev_tx.send(ev);
                 }
                 if let Some(code) = state.finished {
@@ -2958,29 +3476,149 @@ mod tests {
     }
 
     #[test]
-    fn codex_app_server_server_requests_always_get_a_reply() {
-        let approval: Value = serde_json::from_str(
-            r#"{"jsonrpc":"2.0","id":7,"method":"item/commandExecution/requestApproval","params":{}}"#,
+    fn codex_approvals_follow_permission_mode() {
+        let st = CodexAppServerState::default();
+        let cmd: Value = serde_json::from_str(
+            r#"{"jsonrpc":"2.0","id":7,"method":"item/commandExecution/requestApproval","params":{"itemId":"c1","threadId":"t","turnId":"u","startedAtMs":1,"command":"rm -rf build","cwd":"/repo","reason":"clean build"}}"#,
         )
         .unwrap();
-        let r = codex_app_server_request_reply(&approval, AgentPermissionMode::Ask);
-        assert_eq!(r["id"], 7);
-        assert_eq!(r["result"]["decision"], "decline");
-        let r = codex_app_server_request_reply(&approval, AgentPermissionMode::FullAccess);
+        let PermissionRoute::Ask(prompt, pending) =
+            codex_permission_route(&cmd, AgentPermissionMode::Ask, &st)
+        else {
+            panic!("Ask mode must prompt for commands");
+        };
+        assert_eq!(prompt.request_id, "codex:7");
+        assert_eq!(prompt.category, PermissionCategory::Command);
+        assert!(prompt.detail.starts_with("rm -rf build"));
+        assert_eq!(prompt.reason.as_deref(), Some("clean build"));
+        let ids: Vec<&str> = prompt.choices.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(ids, ["accept", "acceptForSession", "decline"]);
+        assert_eq!(
+            pending.reply_for("acceptForSession")["result"]["decision"],
+            "acceptForSession"
+        );
+        assert_eq!(pending.reply_for("decline")["id"], 7);
+        assert_eq!(pending.reply_for("")["result"]["decision"], "cancel");
+
+        // Accept Edits still asks for commands, Full Access auto-accepts.
+        assert!(matches!(
+            codex_permission_route(&cmd, AgentPermissionMode::AcceptEdits, &st),
+            PermissionRoute::Ask(..)
+        ));
+        let PermissionRoute::Reply(r) =
+            codex_permission_route(&cmd, AgentPermissionMode::FullAccess, &st)
+        else {
+            panic!("Full Access must auto-reply");
+        };
         assert_eq!(r["result"]["decision"], "accept");
 
-        let legacy: Value =
-            serde_json::from_str(r#"{"id":"a","method":"execCommandApproval","params":{}}"#)
-                .unwrap();
+        // File changes show the paths recorded from `item/started` and are auto-accepted in Accept Edits.
+        let mut st = CodexAppServerState::default();
+        parse_codex_app_server_notification(
+            &serde_json::from_str(r#"{"method":"item/started","params":{"item":{"type":"fileChange","id":"f1","changes":[{"path":"src/a.rs","kind":{"type":"update"},"diff":""}],"status":"inProgress"},"threadId":"t","turnId":"u","startedAtMs":1}}"#).unwrap(),
+            &mut st,
+        );
+        let fc: Value = serde_json::from_str(
+            r#"{"id":"r2","method":"item/fileChange/requestApproval","params":{"itemId":"f1","threadId":"t","turnId":"u","startedAtMs":1}}"#,
+        )
+        .unwrap();
+        let PermissionRoute::Ask(prompt, _) =
+            codex_permission_route(&fc, AgentPermissionMode::Ask, &st)
+        else {
+            panic!("Ask mode must prompt for edits");
+        };
+        assert_eq!(prompt.request_id, "codex:r2");
+        assert_eq!(prompt.detail, "src/a.rs");
+        let PermissionRoute::Reply(r) =
+            codex_permission_route(&fc, AgentPermissionMode::AcceptEdits, &st)
+        else {
+            panic!("Accept Edits must auto-accept file changes");
+        };
+        assert_eq!(r["result"]["decision"], "accept");
+
+        // Server resolving a request withdraws the prompt.
+        let ev = parse_codex_app_server_notification(
+            &serde_json::from_str(
+                r#"{"method":"serverRequest/resolved","params":{"requestId":7,"threadId":"t"}}"#,
+            )
+            .unwrap(),
+            &mut st,
+        );
         assert_eq!(
-            codex_app_server_request_reply(&legacy, AgentPermissionMode::FullAccess)["result"]["decision"],
-            "approved"
+            ev,
+            vec![AgentChatEvent::PermissionResolved {
+                request_id: "codex:7".into()
+            }]
         );
 
+        // Unsupported interactive requests never hang the turn.
         let input: Value =
             serde_json::from_str(r#"{"id":9,"method":"item/tool/requestUserInput","params":{}}"#)
                 .unwrap();
-        let r = codex_app_server_request_reply(&input, AgentPermissionMode::FullAccess);
+        let PermissionRoute::Reply(r) =
+            codex_permission_route(&input, AgentPermissionMode::Ask, &st)
+        else {
+            panic!("unsupported request must be answered");
+        };
         assert_eq!(r["error"]["code"], -32601);
+
+        assert_eq!(
+            codex_policy_for_mode(AgentPermissionMode::Ask),
+            ("workspace-write", "untrusted")
+        );
+        assert_eq!(
+            codex_policy_for_mode(AgentPermissionMode::FullAccess),
+            ("danger-full-access", "never")
+        );
+    }
+
+    #[test]
+    fn acp_permission_requests_follow_permission_mode() {
+        let req: Value = serde_json::from_str(
+            r#"{"jsonrpc":"2.0","id":12,"method":"session/request_permission","params":{"sessionId":"s","toolCall":{"toolCallId":"tc1","title":"Write src/main.rs","kind":"edit","locations":[{"path":"/repo/src/main.rs"}]},"options":[{"optionId":"ok-always","name":"Always allow","kind":"allow_always"},{"optionId":"ok","name":"Allow","kind":"allow_once"},{"optionId":"no","name":"Reject","kind":"reject_once"}]}}"#,
+        )
+        .unwrap();
+        let PermissionRoute::Ask(prompt, pending) =
+            acp_permission_route(&req, AgentPermissionMode::Ask)
+        else {
+            panic!("Ask mode must prompt");
+        };
+        assert_eq!(prompt.request_id, "acp:12");
+        assert_eq!(prompt.title, "Write src/main.rs");
+        assert_eq!(prompt.category, PermissionCategory::Edit);
+        assert_eq!(prompt.detail, "/repo/src/main.rs");
+        assert_eq!(prompt.choices.len(), 3);
+        assert_eq!(
+            pending.reply_for("no")["result"]["outcome"]["optionId"],
+            "no"
+        );
+        assert_eq!(
+            pending.reply_for("")["result"]["outcome"]["outcome"],
+            "cancelled"
+        );
+
+        // Accept Edits auto-picks the allow_once option (never "always") for edits.
+        let PermissionRoute::Reply(r) =
+            acp_permission_route(&req, AgentPermissionMode::AcceptEdits)
+        else {
+            panic!("Accept Edits must auto-allow edits");
+        };
+        assert_eq!(r["result"]["outcome"]["optionId"], "ok");
+
+        let exec: Value = serde_json::from_str(
+            r#"{"jsonrpc":"2.0","id":13,"method":"session/request_permission","params":{"sessionId":"s","toolCall":{"toolCallId":"tc2","kind":"execute","rawInput":{"command":["git","push"]}},"options":[{"optionId":"ok","name":"Allow","kind":"allow_once"},{"optionId":"no","name":"Reject","kind":"reject_once"}]}}"#,
+        )
+        .unwrap();
+        let PermissionRoute::Ask(prompt, _) =
+            acp_permission_route(&exec, AgentPermissionMode::AcceptEdits)
+        else {
+            panic!("Accept Edits must still ask for commands");
+        };
+        assert_eq!(prompt.title, "Run a command");
+        assert_eq!(prompt.detail, "git push");
+        assert!(matches!(
+            acp_permission_route(&exec, AgentPermissionMode::FullAccess),
+            PermissionRoute::Reply(_)
+        ));
     }
 }

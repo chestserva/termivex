@@ -602,6 +602,8 @@ impl TermivexApp {
                 broker_session_id: None,
                 broker_token: None,
                 active_cancel_tx: None,
+                pending_permissions: Vec::new(),
+                active_permission_tx: None,
             },
             updater_state: UpdaterUiState::Idle,
             agent_status: AgentStatus::default(),

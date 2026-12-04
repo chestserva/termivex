@@ -642,4 +642,8 @@ pub struct AgentDrawerState {
     pub broker_session_id: Option<String>,
     pub broker_token: Option<String>,
     pub active_cancel_tx: Option<tokio::sync::oneshot::Sender<()>>,
+    /// Approval prompts the running harness is blocked on, as `(thread_id, prompt)`.
+    pub pending_permissions: Vec<(String, termivex_core::agent::chat::PermissionPrompt)>,
+    pub active_permission_tx:
+        Option<tokio::sync::mpsc::UnboundedSender<termivex_core::agent::chat::PermissionDecision>>,
 }

@@ -36,7 +36,8 @@ use std::path::PathBuf;
 use std::time::Duration;
 use termivex_core::agent::chat::{
     AgentChatEvent, AgentChatTurnRequest, AgentEffortLevel, AgentPermissionMode,
-    HarnessModelOption, default_model_entry, discover_harness_models, spawn_chat_turn,
+    HarnessModelOption, PermissionCategory, PermissionChoiceKind, PermissionDecision,
+    default_model_entry, discover_harness_models, spawn_chat_turn,
 };
 use termivex_core::agent::commands::mcp::{
     McpServerStatus, discover_mcp_servers_streaming, toggle_mcp_server,
@@ -1091,6 +1092,8 @@ impl TermivexApp {
         if let Some(tx) = self.agent_drawer.active_cancel_tx.take() {
             let _ = tx.send(());
         }
+        self.agent_drawer.pending_permissions.clear();
+        self.agent_drawer.active_permission_tx = None;
         let now_ms = chrono::Utc::now().timestamp_millis();
         let mut modified_ids: Vec<String> = Vec::new();
         for thread in &mut self.agent_drawer.threads {
@@ -1111,6 +1114,25 @@ impl TermivexApp {
         }
         for tid in modified_ids {
             self.persist_agent_thread(&tid);
+        }
+        cx.notify();
+    }
+
+    /// Send the user's choice for a pending harness approval prompt back to the running turn.
+    pub fn answer_agent_permission(
+        &mut self,
+        request_id: String,
+        choice_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.agent_drawer
+            .pending_permissions
+            .retain(|(_, p)| p.request_id != request_id);
+        if let Some(tx) = &self.agent_drawer.active_permission_tx {
+            let _ = tx.send(PermissionDecision {
+                request_id,
+                choice_id,
+            });
         }
         cx.notify();
     }
@@ -1283,8 +1305,10 @@ impl TermivexApp {
 
         let _guard = self.rt.enter();
         let running = spawn_chat_turn(req);
-        let (mut ev_rx, cancel_tx) = running.into_parts();
+        let (mut ev_rx, cancel_tx, permission_tx) = running.into_parts();
         self.agent_drawer.active_cancel_tx = cancel_tx;
+        self.agent_drawer.active_permission_tx = Some(permission_tx);
+        self.agent_drawer.pending_permissions.clear();
         self.refresh_agent_broker_state(cx);
 
         // Live 1-second clock ticker for Orca-style "Working for Ns" elapsed indicator
@@ -1479,6 +1503,17 @@ impl TermivexApp {
                     }
                 }
             }
+            AgentChatEvent::PermissionRequest(prompt) => {
+                should_scroll = true;
+                self.agent_drawer
+                    .pending_permissions
+                    .push((thread_id.to_string(), prompt));
+            }
+            AgentChatEvent::PermissionResolved { request_id } => {
+                self.agent_drawer
+                    .pending_permissions
+                    .retain(|(_, p)| p.request_id != request_id);
+            }
             AgentChatEvent::Error(err_text) => {
                 should_scroll = true;
                 should_persist = true;
@@ -1503,6 +1538,10 @@ impl TermivexApp {
                 should_persist = true;
                 thread.streaming = false;
                 self.agent_drawer.active_cancel_tx = None;
+                self.agent_drawer.active_permission_tx = None;
+                self.agent_drawer
+                    .pending_permissions
+                    .retain(|(tid, _)| tid != thread_id);
                 let has_err = thread
                     .messages
                     .last()
@@ -2899,6 +2938,7 @@ impl TermivexApp {
             None
         };
         let mcp_panel = self.render_mcp_servers_panel(content_max_w, cx);
+        let permission_card = self.render_permission_request_card(harness_name, content_max_w, cx);
 
         div()
             .relative()
@@ -2916,12 +2956,149 @@ impl TermivexApp {
                     .px_3p5()
                     .pb_3()
                     .pt_1()
+                    .children(permission_card)
                     .children(mcp_panel)
                     .children(slash_picker)
                     .children(mention_picker)
                     .child(composer_card)
                     .child(footer_strip),
             )
+    }
+
+    /// Inline approval card shown above the composer while a harness waits for a decision.
+    fn render_permission_request_card(
+        &self,
+        harness_name: &str,
+        content_max_w: f32,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let pending = &self.agent_drawer.pending_permissions;
+        let (thread_id, prompt) = pending
+            .iter()
+            .find(|(tid, _)| self.agent_drawer.active_thread_id.as_deref() == Some(tid.as_str()))
+            .or_else(|| pending.first())?;
+        let other_thread_title = (self.agent_drawer.active_thread_id.as_deref()
+            != Some(thread_id.as_str()))
+        .then(|| {
+            self.agent_drawer
+                .threads
+                .iter()
+                .find(|t| &t.id == thread_id)
+                .map(|t| t.title.clone())
+        })
+        .flatten();
+        let more = pending.len().saturating_sub(1);
+
+        let (icon, accent) = match prompt.category {
+            PermissionCategory::Command => (IconName::SquareTerminal, WARN),
+            PermissionCategory::Edit => (IconName::FilePen, ACCENT),
+            PermissionCategory::Network => (IconName::Globe, WARN),
+            PermissionCategory::Other => (IconName::ShieldAlert, WARN),
+        };
+
+        let mut buttons: Vec<AnyElement> = Vec::new();
+        for (idx, choice) in prompt.choices.iter().enumerate() {
+            let rid = prompt.request_id.clone();
+            let cid = choice.id.clone();
+            let btn = Button::new(SharedString::from(format!("perm-choice-{idx}")))
+                .hd_compact()
+                .label(choice.label.clone())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.answer_agent_permission(rid.clone(), cid.clone(), cx);
+                }));
+            let btn = match choice.kind {
+                PermissionChoiceKind::AllowOnce => btn.primary(),
+                PermissionChoiceKind::AllowAlways => btn.hd_outline(),
+                PermissionChoiceKind::RejectOnce | PermissionChoiceKind::RejectAlways => {
+                    btn.ghost()
+                }
+            };
+            buttons.push(btn.into_any_element());
+        }
+
+        Some(
+            div()
+                .id("agent-permission-card")
+                .w_full()
+                .max_w(px(content_max_w))
+                .mx_auto()
+                .mb_2()
+                .rounded_xl()
+                .bg(theme::c(SURFACE))
+                .border_1()
+                .border_color(theme::c(accent))
+                .shadow_lg()
+                .flex()
+                .flex_col()
+                .gap_2p5()
+                .p_3p5()
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .child(theme::icon(icon, 15.0, accent))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_sm()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme::c(FG))
+                                .truncate()
+                                .child(format!("{harness_name} · {}", prompt.title)),
+                        )
+                        .when(more > 0, |d| {
+                            d.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme::c(MUTED))
+                                    .child(format!("+{more} waiting")),
+                            )
+                        }),
+                )
+                .when_some(other_thread_title, |d, title| {
+                    d.child(
+                        div()
+                            .text_xs()
+                            .text_color(theme::c(MUTED))
+                            .truncate()
+                            .child(format!("In conversation: {title}")),
+                    )
+                })
+                .when(!prompt.detail.trim().is_empty(), |d| {
+                    d.child(
+                        div()
+                            .id("agent-permission-detail")
+                            .max_h(px(150.))
+                            .overflow_y_scroll()
+                            .px_2p5()
+                            .py_2()
+                            .rounded_md()
+                            .bg(theme::c(CANVAS))
+                            .border_1()
+                            .border_color(theme::c(LINE))
+                            .font_family(theme::mono_font())
+                            .text_xs()
+                            .text_color(theme::c(FG))
+                            .child(prompt.detail.clone()),
+                    )
+                })
+                .when_some(prompt.reason.clone(), |d, reason| {
+                    d.child(div().text_xs().text_color(theme::c(SOFT)).child(reason))
+                })
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .justify_end()
+                        .gap_2()
+                        .children(buttons),
+                )
+                .into_any_element(),
+        )
     }
 
     /// Orca-style `@` Mention Picker for Vault SSH hosts & workspace files.
