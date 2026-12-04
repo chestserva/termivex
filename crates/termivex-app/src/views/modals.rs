@@ -67,7 +67,9 @@ impl TermivexApp {
 
         let card: AnyElement = match modal {
             ActiveModal::HostForm(f) => {
+                let auth_is_password = f.auth_method == "password";
                 let auth_is_key = f.auth_method == "key";
+                let auth_is_agent = f.auth_method == "agent";
                 let editing_id = f.editing_id.clone();
                 let label_e = f.label.clone();
                 let addr_e = f.address.clone();
@@ -82,6 +84,7 @@ impl TermivexApp {
                 let current_mux = f.multiplexer.clone();
                 let status_bar_on = f.status_bar_enabled;
                 let status_poll_e = f.status_poll_secs.clone();
+                let forward_agent_on = f.forward_agent;
                 let key_picker_open = f.key_picker_open;
                 let group_picker_open = f.group_picker_open;
                 let selected_key = f
@@ -195,7 +198,7 @@ impl TermivexApp {
                                     .child(
                                         div().flex_1().child(
                                             Button::new("auth-pw")
-                                                .with_variant(if !auth_is_key {
+                                                .with_variant(if auth_is_password {
                                                     gpui_kit::component::button::ButtonVariant::Primary
                                                 } else {
                                                     gpui_kit::component::button::ButtonVariant::Ghost
@@ -239,10 +242,90 @@ impl TermivexApp {
                                                     }
                                                 })),
                                         ),
+                                    )
+                                    .child(
+                                        div().flex_1().child(
+                                            Button::new("auth-agent")
+                                                .with_variant(if auth_is_agent {
+                                                    gpui_kit::component::button::ButtonVariant::Primary
+                                                } else {
+                                                    gpui_kit::component::button::ButtonVariant::Ghost
+                                                })
+                                                .small()
+                                                .w_full()
+                                                .label("SSH Agent")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    if let Some(ActiveModal::HostForm(ref mut hf)) =
+                                                        this.modal
+                                                    {
+                                                        hf.auth_method = "agent".into();
+                                                    }
+                                                    this.refresh_agent_status(cx);
+                                                    cx.notify();
+                                                })),
+                                        ),
                                     ),
                             ))
-                            .when(!auth_is_key, |d| {
+                            .when(auth_is_password, |d| {
                                 d.child(field_group("Password", theme::clean_input(&f.password)))
+                            })
+                            .when(auth_is_agent, |d| {
+                                let hw_count = self
+                                    .agent_status
+                                    .identities
+                                    .iter()
+                                    .filter(|k| k.is_hardware_key)
+                                    .count();
+                                let detail = if self.agent_status.available {
+                                    if hw_count > 0 {
+                                        format!(
+                                            "{} · {} key(s) loaded ({hw_count} FIDO2 hardware)",
+                                            self.agent_status.source_label,
+                                            self.agent_status.identities.len()
+                                        )
+                                    } else {
+                                        format!(
+                                            "{} · {} key(s) loaded",
+                                            self.agent_status.source_label,
+                                            self.agent_status.identities.len()
+                                        )
+                                    }
+                                } else {
+                                    "No SSH agent detected (start ssh-agent, 1Password, Bitwarden, or Pageant).".into()
+                                };
+                                d.child(
+                                    div()
+                                        .px_3()
+                                        .py_2p5()
+                                        .rounded_lg()
+                                        .bg(theme::c(CHROME))
+                                        .border_1()
+                                        .border_color(theme::c(if self.agent_status.available {
+                                            theme::OK
+                                        } else {
+                                            LINE
+                                        }))
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(theme::c(if self.agent_status.available {
+                                                    theme::OK_SOFT
+                                                } else {
+                                                    WARN_SOFT
+                                                }))
+                                                .child(detail),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme::c(MUTED))
+                                                .child("Private keys stay inside your agent (supports 1Password, Bitwarden, ssh-agent, Pageant & FIDO2 sk-* keys)."),
+                                        ),
+                                )
                             })
                             .when(auth_is_key, |d| {
                                 let trigger_label = if let Some(ref k) = selected_key {
@@ -902,7 +985,84 @@ impl TermivexApp {
                                         "Poll (sec)",
                                         theme::clean_input(&f.status_poll_secs),
                                     ))),
-                            ),
+                            )
+                            .child(field_group(
+                                "SSH Agent Forwarding (Off by default)",
+                                div()
+                                    .w_full()
+                                    .p_1()
+                                    .rounded_lg()
+                                    .bg(theme::c(CHROME))
+                                    .border_1()
+                                    .border_color(theme::c(LINE))
+                                    .flex()
+                                    .flex_row()
+                                    .gap_1()
+                                    .child(
+                                        div().flex_1().child(
+                                            Button::new("hf-fwd-agent-off")
+                                                .with_variant(if !forward_agent_on {
+                                                    gpui_kit::component::button::ButtonVariant::Primary
+                                                } else {
+                                                    gpui_kit::component::button::ButtonVariant::Ghost
+                                                })
+                                                .small()
+                                                .w_full()
+                                                .label("Off (Recommended)")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    if let Some(ActiveModal::HostForm(ref mut m)) =
+                                                        this.modal
+                                                    {
+                                                        m.forward_agent = false;
+                                                    }
+                                                    cx.notify();
+                                                })),
+                                        ),
+                                    )
+                                    .child(
+                                        div().flex_1().child(
+                                            Button::new("hf-fwd-agent-on")
+                                                .with_variant(if forward_agent_on {
+                                                    gpui_kit::component::button::ButtonVariant::Danger
+                                                } else {
+                                                    gpui_kit::component::button::ButtonVariant::Ghost
+                                                })
+                                                .small()
+                                                .w_full()
+                                                .label("On (Forward Agent)")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    if let Some(ActiveModal::HostForm(ref mut m)) =
+                                                        this.modal
+                                                    {
+                                                        m.forward_agent = true;
+                                                    }
+                                                    cx.notify();
+                                                })),
+                                        ),
+                                    ),
+                            ))
+                            .when(forward_agent_on, |d| {
+                                d.child(
+                                    div()
+                                        .px_3()
+                                        .py_2()
+                                        .rounded_lg()
+                                        .bg(theme::hsla(WARN).opacity(0.16))
+                                        .border_1()
+                                        .border_color(theme::c(WARN))
+                                        .flex()
+                                        .flex_row()
+                                        .items_start()
+                                        .gap_2()
+                                        .child(theme::icon(IconName::TriangleAlert, 14.0, WARN_SOFT))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme::c(WARN_SOFT))
+                                                .child("Security warning: Agent forwarding lets anyone with root access on the remote server use your local SSH agent while connected. Enable only on hosts you trust."),
+                                        ),
+                                )
+                            }),
                     )
                     .child(
                         div()
@@ -1006,6 +1166,7 @@ impl TermivexApp {
                                             multiplexer_session,
                                             status_bar_enabled: hf.status_bar_enabled,
                                             status_poll_secs,
+                                            forward_agent: hf.forward_agent,
                                         };
                                         match this.core.db.save_host(input) {
                                             Ok(_) => {

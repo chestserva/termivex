@@ -41,6 +41,7 @@ use termivex_core::server_status::{
     DEFAULT_STATUS_POLL_SECS, LINUX_STATUS_PROBE_CMD, StatusProbeResult, clamp_poll_secs,
     format_bytes_compact, format_uptime_compact, parse_linux_status_output,
 };
+use termivex_core::ssh_agent::{AgentStatus, probe_agent_status};
 use termivex_core::sync::SyncBackendKind;
 use termivex_core::{CoreState, sftp_manager};
 use termivex_updater::{
@@ -77,6 +78,7 @@ pub struct TermivexApp {
     pub modal: Option<ActiveModal>,
     pub pending_auth_prompt: Option<AuthInputPrompt>,
     pub updater_state: UpdaterUiState,
+    pub agent_status: AgentStatus,
     pub sync_session_passphrase: Option<String>,
     pub sync_status: Option<(SyncBackendKind, Option<String>)>,
     pub banner_error: Option<String>,
@@ -265,6 +267,7 @@ impl TermivexApp {
             modal: None,
             pending_auth_prompt: None,
             updater_state: UpdaterUiState::Idle,
+            agent_status: AgentStatus::default(),
             sync_session_passphrase: None,
             sync_status: None,
             banner_error: None,
@@ -275,6 +278,7 @@ impl TermivexApp {
         cleanup_stale_update_files();
         app.refresh_vault(cx);
         app.refresh_sync_status();
+        app.refresh_agent_status(cx);
         app.start_event_loop(cx);
         app.start_wake_monitor();
         app.start_status_poller(cx);
@@ -315,6 +319,20 @@ impl TermivexApp {
             _ => {}
         }
         cx.notify();
+    }
+
+    pub fn refresh_agent_status(&mut self, cx: &mut Context<Self>) {
+        let rt = self.rt.clone();
+        cx.spawn(async move |this, cx| {
+            let status = rt.spawn(async move { probe_agent_status().await }).await;
+            if let Ok(status) = status {
+                let _ = this.update(cx, |this, cx| {
+                    this.agent_status = status;
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
     }
 
     pub fn refresh_vault(&mut self, cx: &mut Context<Self>) {

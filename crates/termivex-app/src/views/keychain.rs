@@ -1,6 +1,9 @@
 use crate::TermivexApp;
 use crate::app_models::{ActiveModal, KeyExportFormModal, KeyGenFormModal, KeyImportFormModal};
-use crate::theme::{self, CANVAS, CHROME, FG, INFO_SOFT, LINE, MUTED, OK, SOFT, SURFACE};
+use crate::theme::{
+    self, ACCENT, ACCENT_SOFT, CANVAS, CHROME, FG, INFO_SOFT, LINE, MUTED, OK, OK_SOFT, SOFT,
+    SURFACE,
+};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{InputState, TextareaState};
@@ -134,6 +137,181 @@ impl TermivexApp {
                     .flex()
                     .flex_col()
                     .gap_6()
+                    // System SSH Agent Section (ssh-agent, 1Password, Bitwarden, Pageant, FIDO2)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_2p5()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .w(px(8.))
+                                                    .h(px(8.))
+                                                    .rounded_full()
+                                                    .bg(theme::c(if self.agent_status.available {
+                                                        OK
+                                                    } else {
+                                                        MUTED
+                                                    })),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(theme::c(FG))
+                                                    .child(format!(
+                                                        "System SSH Agent ({})",
+                                                        self.agent_status.identities.len()
+                                                    )),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(theme::c(
+                                                        if self.agent_status.available {
+                                                            OK_SOFT
+                                                        } else {
+                                                            MUTED
+                                                        },
+                                                    ))
+                                                    .child(self.agent_status.source_label.clone()),
+                                            ),
+                                    )
+                                    .child(
+                                        Button::new("refresh-ssh-agent")
+                                            .ghost()
+                                            .xsmall()
+                                            .icon(Icon::new(IconName::RefreshCw))
+                                            .label("Refresh")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.refresh_agent_status(cx);
+                                            })),
+                                    ),
+                            )
+                            .child(if !self.agent_status.available {
+                                div()
+                                    .px_4()
+                                    .py_3()
+                                    .rounded_xl()
+                                    .bg(theme::c(SURFACE))
+                                    .border_1()
+                                    .border_color(theme::c(LINE))
+                                    .text_xs()
+                                    .text_color(theme::c(MUTED))
+                                    .child("No local SSH agent detected. Start `ssh-agent`, 1Password SSH Agent, Bitwarden SSH Agent, Windows OpenSSH Agent, or Pageant to authenticate without importing private keys (supports FIDO2 `sk-ssh-ed25519` hardware keys).")
+                                    .into_any_element()
+                            } else if self.agent_status.identities.is_empty() {
+                                div()
+                                    .px_4()
+                                    .py_3()
+                                    .rounded_xl()
+                                    .bg(theme::c(SURFACE))
+                                    .border_1()
+                                    .border_color(theme::c(LINE))
+                                    .text_xs()
+                                    .text_color(theme::c(MUTED))
+                                    .child("SSH agent connected, but no identities are currently loaded. Run `ssh-add` (or `ssh-add -K` for FIDO2 hardware keys) or unlock your password manager.")
+                                    .into_any_element()
+                            } else {
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_2()
+                                    .children(self.agent_status.identities.iter().map(|id| {
+                                        div()
+                                            .px_4()
+                                            .py_2p5()
+                                            .rounded_xl()
+                                            .bg(theme::c(SURFACE))
+                                            .border_1()
+                                            .border_color(theme::c(LINE))
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap_3()
+                                            .child(
+                                                div()
+                                                    .min_w_0()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap_0p5()
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .flex_row()
+                                                            .items_center()
+                                                            .gap_2()
+                                                            .child(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .font_weight(
+                                                                        FontWeight::SEMIBOLD,
+                                                                    )
+                                                                    .text_color(theme::c(FG))
+                                                                    .truncate()
+                                                                    .child(if id.comment.is_empty()
+                                                                    {
+                                                                        "(no comment)".into()
+                                                                    } else {
+                                                                        id.comment.clone()
+                                                                    }),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .px_1p5()
+                                                                    .py_0p5()
+                                                                    .rounded_sm()
+                                                                    .bg(theme::c(CHROME))
+                                                                    .font_family(theme::mono_font())
+                                                                    .text_xs()
+                                                                    .text_color(theme::c(INFO_SOFT))
+                                                                    .child(id.algorithm.clone()),
+                                                            )
+                                                            .when(id.is_hardware_key, |d| {
+                                                                d.child(
+                                                                    div()
+                                                                        .px_1p5()
+                                                                        .py_0p5()
+                                                                        .rounded_sm()
+                                                                        .bg(theme::hsla(ACCENT)
+                                                                            .opacity(0.20))
+                                                                        .text_xs()
+                                                                        .font_weight(
+                                                                            FontWeight::SEMIBOLD,
+                                                                        )
+                                                                        .text_color(theme::c(
+                                                                            ACCENT_SOFT,
+                                                                        ))
+                                                                        .child("FIDO2 / HW"),
+                                                                )
+                                                            }),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .font_family(theme::mono_font())
+                                                            .text_color(theme::c(SOFT))
+                                                            .truncate()
+                                                            .child(id.fingerprint.clone()),
+                                                    ),
+                                            )
+                                    }))
+                                    .into_any_element()
+                            }),
+                    )
                     // SSH Keys Section
                     .child(
                         div()

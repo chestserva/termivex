@@ -242,6 +242,7 @@ pub struct HostFormModal {
     pub multiplexer_session: Entity<InputState>,
     pub status_bar_enabled: bool,
     pub status_poll_secs: Entity<InputState>,
+    pub forward_agent: bool,
 }
 
 pub struct GroupFormModal {
