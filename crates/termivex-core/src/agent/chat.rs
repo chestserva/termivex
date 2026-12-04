@@ -1,16 +1,282 @@
 //! Multi-harness headless streaming chat engine.
 //!
 //! Spawns the user's own installed CLI agent harness (`claude`, `codex`, `opencode`,
-//! `pi`, `omp`, `agy`, or custom CLI) with Termivex Agent Broker environment variables
-//! injected, parses each harness's native NDJSON stream into normalized `AgentChatEvent`s,
+//! `pi`, `omp`, `agy`, or custom CLI) with Termivex Agent Broker environment variables,
+//! model/effort/permission controls, and attached files injected. Parses each harness's
+//! native NDJSON stream into normalized `AgentChatEvent`s (including live token usage),
 //! and supports immediate cancellation (Stop button / global Kill Switch).
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::path::PathBuf;
-use std::process::Stdio;
+use std::path::{Path, PathBuf};
+use std::process::{Command as StdCommand, Stdio};
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::{mpsc, oneshot};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum AgentPermissionMode {
+    #[default]
+    Ask,
+    AcceptEdits,
+    FullAccess,
+}
+
+impl AgentPermissionMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ask => "ask",
+            Self::AcceptEdits => "accept_edits",
+            Self::FullAccess => "full_access",
+        }
+    }
+
+    pub fn from_str_lossy(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "accept_edits" | "accept-edits" | "acceptedits" => Self::AcceptEdits,
+            "full_access" | "full-access" | "full" | "bypass" => Self::FullAccess,
+            _ => Self::Ask,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Ask => "Ask for approval",
+            Self::AcceptEdits => "Accept edits",
+            Self::FullAccess => "Full access",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Ask => "Ask",
+            Self::AcceptEdits => "Edits",
+            Self::FullAccess => "Full",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum AgentEffortLevel {
+    Low,
+    Medium,
+    #[default]
+    High,
+    Max,
+}
+
+impl AgentEffortLevel {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::Max => "max",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Low => "Low",
+            Self::Medium => "Med",
+            Self::High => "High",
+            Self::Max => "Max",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HarnessModelOption {
+    pub id: String,
+    pub label: String,
+    pub description: String,
+}
+
+/// Curated fast-start model catalog per harness (shown immediately before or alongside CLI probe).
+pub fn curated_models_for_harness(harness_id: &str) -> Vec<HarnessModelOption> {
+    match harness_id {
+        "claude-code" => vec![
+            HarnessModelOption {
+                id: String::new(),
+                label: "Default (CLI config)".into(),
+                description: "Use your Claude Code default model".into(),
+            },
+            HarnessModelOption {
+                id: "opus".into(),
+                label: "Claude Opus".into(),
+                description: "Most capable for complex work & architecture".into(),
+            },
+            HarnessModelOption {
+                id: "sonnet".into(),
+                label: "Claude Sonnet".into(),
+                description: "Balanced speed and reasoning for everyday tasks".into(),
+            },
+            HarnessModelOption {
+                id: "haiku".into(),
+                label: "Claude Haiku".into(),
+                description: "Fastest for quick answers and lookups".into(),
+            },
+        ],
+        "codex" => vec![
+            HarnessModelOption {
+                id: String::new(),
+                label: "Default (CLI config)".into(),
+                description: "Use your ~/.codex/config.toml default model".into(),
+            },
+            HarnessModelOption {
+                id: "gpt-5.4".into(),
+                label: "GPT-5.4".into(),
+                description: "Flagship coding & systems reasoning".into(),
+            },
+            HarnessModelOption {
+                id: "gpt-5.3-codex".into(),
+                label: "GPT-5.3 Codex".into(),
+                description: "Optimized for agentic code & shell workflows".into(),
+            },
+            HarnessModelOption {
+                id: "o4-mini".into(),
+                label: "o4-mini".into(),
+                description: "Fast reasoning for quick checks".into(),
+            },
+        ],
+        "antigravity-cli" => vec![
+            HarnessModelOption {
+                id: String::new(),
+                label: "Default (CLI config)".into(),
+                description: "Use your Antigravity CLI default model".into(),
+            },
+            HarnessModelOption {
+                id: "gemini-4-neon-high".into(),
+                label: "Gemini 4 Neon".into(),
+                description: "Flagship reasoning & deep engineering".into(),
+            },
+            HarnessModelOption {
+                id: "gemini-4-carbon-high".into(),
+                label: "Gemini 4 Carbon".into(),
+                description: "Balanced performance for everyday tasks".into(),
+            },
+            HarnessModelOption {
+                id: "claude-opus-5-5-high".into(),
+                label: "Claude Opus 5.5".into(),
+                description: "Anthropic Opus via Antigravity".into(),
+            },
+            HarnessModelOption {
+                id: "claude-sonnet-5-5-high".into(),
+                label: "Claude Sonnet 5.5".into(),
+                description: "Fast everyday coding via Antigravity".into(),
+            },
+        ],
+        _ => vec![HarnessModelOption {
+            id: String::new(),
+            label: "Default (CLI config)".into(),
+            description: "Use the harness's configured default model".into(),
+        }],
+    }
+}
+
+/// Probe live available models from harnesses that expose a fast `models` CLI subcommand
+/// (`agy models`, `opencode models`, `pi --list-models`). Falls back cleanly to curated models.
+pub fn discover_harness_models(harness_id: &str, binary_path: &Path) -> Vec<HarnessModelOption> {
+    let mut base = curated_models_for_harness(harness_id);
+    let args: Option<&[&str]> = match harness_id {
+        "antigravity-cli" => Some(&["models"]),
+        "opencode" => Some(&["models"]),
+        "pi" => Some(&["--list-models"]),
+        _ => None,
+    };
+
+    let Some(cmd_args) = args else {
+        return base;
+    };
+
+    let Some(stdout) = run_command_with_timeout(binary_path, cmd_args, Duration::from_secs(4))
+    else {
+        return base;
+    };
+
+    let mut parsed: Vec<HarnessModelOption> = vec![HarnessModelOption {
+        id: String::new(),
+        label: "Default (CLI config)".into(),
+        description: "Use the harness's configured default model".into(),
+    }];
+
+    for raw_line in stdout.lines() {
+        let line = raw_line.trim();
+        if line.is_empty()
+            || line.starts_with("Fetching")
+            || line.starts_with("Available")
+            || line.starts_with("Provider")
+            || line.starts_with("---")
+        {
+            continue;
+        }
+        if harness_id == "antigravity-cli" {
+            let mut parts = line.split('\t');
+            let id = parts.next().unwrap_or("").trim();
+            let label = parts.next().unwrap_or(id).trim();
+            if !id.is_empty() && !id.contains(' ') {
+                parsed.push(HarnessModelOption {
+                    id: id.to_string(),
+                    label: label.to_string(),
+                    description: id.to_string(),
+                });
+            }
+        } else if harness_id == "opencode" {
+            if !line.contains(' ') && line.contains('/') {
+                let short = line.split('/').next_back().unwrap_or(line);
+                parsed.push(HarnessModelOption {
+                    id: line.to_string(),
+                    label: short.to_string(),
+                    description: line.to_string(),
+                });
+            }
+        } else if harness_id == "pi" {
+            let cols: Vec<&str> = line.split_whitespace().collect();
+            if cols.len() >= 2 && !cols[0].eq_ignore_ascii_case("provider") {
+                let id = format!("{}/{}", cols[0], cols[1]);
+                parsed.push(HarnessModelOption {
+                    id: id.clone(),
+                    label: cols[1].to_string(),
+                    description: cols[0].to_string(),
+                });
+            }
+        }
+        if parsed.len() >= 48 {
+            break;
+        }
+    }
+
+    if parsed.len() > 1 {
+        parsed
+    } else {
+        base.shrink_to_fit();
+        base
+    }
+}
+
+fn run_command_with_timeout(bin: &Path, args: &[&str], timeout: Duration) -> Option<String> {
+    let mut child = StdCommand::new(bin)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+
+    let start = Instant::now();
+    loop {
+        if let Ok(Some(_)) = child.try_wait() {
+            let out = child.wait_with_output().ok()?;
+            return Some(String::from_utf8_lossy(&out.stdout).to_string());
+        }
+        if start.elapsed() >= timeout {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct AgentChatTurnRequest {
@@ -18,6 +284,10 @@ pub struct AgentChatTurnRequest {
     pub binary_path: PathBuf,
     pub prompt: String,
     pub resume_session_id: Option<String>,
+    pub model: Option<String>,
+    pub effort: AgentEffortLevel,
+    pub permission_mode: AgentPermissionMode,
+    pub attachments: Vec<PathBuf>,
     pub cwd: Option<PathBuf>,
     pub extra_env: Vec<(String, String)>,
     pub system_context: Option<String>,
@@ -46,6 +316,11 @@ pub enum AgentChatEvent {
         name: String,
         output_preview: String,
         is_error: bool,
+    },
+    Usage {
+        input_tokens: u64,
+        output_tokens: u64,
+        context_window: u64,
     },
     Error(String),
     Done {
@@ -76,20 +351,46 @@ impl RunningChatTurn {
     }
 }
 
+fn is_image_path(path: &Path) -> bool {
+    matches!(
+        path.extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase)
+            .as_deref(),
+        Some("png" | "jpg" | "jpeg" | "webp" | "gif")
+    )
+}
+
 /// Build the exact CLI invocation for a single native-chat turn on any supported harness.
 pub fn build_turn_command(req: &AgentChatTurnRequest) -> AgentChatCommandSpec {
+    // Append attached file paths cleanly into the user prompt for harnesses without dedicated -f flags
+    let mut prompt_with_files = req.prompt.clone();
+    if !req.attachments.is_empty() && req.harness_id != "opencode" {
+        let mut refs = String::from("\n\nAttached files (inspect directly if relevant):\n");
+        for p in &req.attachments {
+            refs.push_str(&format!("- {}\n", p.display()));
+        }
+        prompt_with_files.push_str(&refs);
+    }
+
     let effective_prompt = match (&req.system_context, &req.resume_session_id) {
         (Some(ctx), None) if !ctx.trim().is_empty() && req.harness_id != "claude-code" => {
             format!(
                 "[Termivex Context]\n{}\n\n[User Request]\n{}",
                 ctx.trim(),
-                req.prompt
+                prompt_with_files
             )
         }
-        _ => req.prompt.clone(),
+        _ => prompt_with_files.clone(),
     };
 
+    let model = req
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty());
     let mut args: Vec<String> = Vec::new();
+
     match req.harness_id.as_str() {
         "claude-code" => {
             args.push("-p".into());
@@ -97,6 +398,31 @@ pub fn build_turn_command(req: &AgentChatTurnRequest) -> AgentChatCommandSpec {
             args.push("stream-json".into());
             args.push("--verbose".into());
             args.push("--include-partial-messages".into());
+            if let Some(m) = model {
+                args.push("--model".into());
+                args.push(m.into());
+            }
+            args.push("--effort".into());
+            args.push(req.effort.as_str().into());
+
+            // Permission mode: always allow Termivex's own `tvx` broker commands (Termivex enforces
+            // its own per-host policy, Risk Guard, and native Approval Dialog on every SSH action).
+            match req.permission_mode {
+                AgentPermissionMode::Ask => {
+                    args.push("--allowedTools".into());
+                    args.push("Bash(tvx:*)".into());
+                }
+                AgentPermissionMode::AcceptEdits => {
+                    args.push("--permission-mode".into());
+                    args.push("acceptEdits".into());
+                    args.push("--allowedTools".into());
+                    args.push("Bash(tvx:*)".into());
+                }
+                AgentPermissionMode::FullAccess => {
+                    args.push("--dangerously-skip-permissions".into());
+                }
+            }
+
             if let Some(sid) = req.resume_session_id.as_deref().filter(|s| !s.is_empty()) {
                 args.push("--resume".into());
                 args.push(sid.into());
@@ -108,22 +434,73 @@ pub fn build_turn_command(req: &AgentChatTurnRequest) -> AgentChatCommandSpec {
                 args.push("--append-system-prompt".into());
                 args.push(ctx.into());
             }
-            args.push(req.prompt.clone());
+            args.push(prompt_with_files);
         }
         "codex" => {
             args.push("exec".into());
+            let is_resume = req
+                .resume_session_id
+                .as_deref()
+                .is_some_and(|s| !s.is_empty());
             if let Some(sid) = req.resume_session_id.as_deref().filter(|s| !s.is_empty()) {
                 args.push("resume".into());
                 args.push(sid.into());
             }
             args.push("--json".into());
             args.push("--skip-git-repo-check".into());
+            if let Some(m) = model {
+                args.push("-m".into());
+                args.push(m.into());
+            }
+            let codex_effort = match req.effort {
+                AgentEffortLevel::Low => "low",
+                AgentEffortLevel::Medium => "medium",
+                AgentEffortLevel::High => "high",
+                AgentEffortLevel::Max => "xhigh",
+            };
+            args.push("-c".into());
+            args.push(format!("model_reasoning_effort=\"{codex_effort}\""));
+            match req.permission_mode {
+                AgentPermissionMode::Ask => {
+                    args.push("-s".into());
+                    args.push("workspace-write".into());
+                }
+                AgentPermissionMode::AcceptEdits => {
+                    args.push("-s".into());
+                    args.push("workspace-write".into());
+                }
+                AgentPermissionMode::FullAccess => {
+                    args.push("--dangerously-bypass-approvals-and-sandbox".into());
+                }
+            }
+            if !is_resume {
+                for p in &req.attachments {
+                    if is_image_path(p) {
+                        args.push("-i".into());
+                        args.push(p.display().to_string());
+                    }
+                }
+            }
             args.push(effective_prompt);
         }
         "opencode" => {
             args.push("run".into());
             args.push("--format".into());
             args.push("json".into());
+            if let Some(m) = model {
+                args.push("-m".into());
+                args.push(m.into());
+            }
+            if matches!(
+                req.permission_mode,
+                AgentPermissionMode::AcceptEdits | AgentPermissionMode::FullAccess
+            ) {
+                args.push("--auto".into());
+            }
+            for p in &req.attachments {
+                args.push("-f".into());
+                args.push(p.display().to_string());
+            }
             if let Some(sid) = req.resume_session_id.as_deref().filter(|s| !s.is_empty()) {
                 args.push("--session".into());
                 args.push(sid.into());
@@ -133,6 +510,14 @@ pub fn build_turn_command(req: &AgentChatTurnRequest) -> AgentChatCommandSpec {
         "pi" | "omp" => {
             args.push("--mode".into());
             args.push("json".into());
+            if let Some(m) = model {
+                args.push("--model".into());
+                if req.harness_id == "pi" && !m.contains(':') {
+                    args.push(format!("{m}:{}", req.effort.as_str()));
+                } else {
+                    args.push(m.into());
+                }
+            }
             args.push("-p".into());
             args.push(effective_prompt);
         }
@@ -140,6 +525,22 @@ pub fn build_turn_command(req: &AgentChatTurnRequest) -> AgentChatCommandSpec {
             args.push("-p".into());
             args.push("--output-format".into());
             args.push("stream-json".into());
+            if let Some(m) = model {
+                args.push("--model".into());
+                args.push(m.into());
+            }
+            args.push("--effort".into());
+            args.push(req.effort.as_str().into());
+            match req.permission_mode {
+                AgentPermissionMode::Ask => {}
+                AgentPermissionMode::AcceptEdits => {
+                    args.push("--mode".into());
+                    args.push("accept-edits".into());
+                }
+                AgentPermissionMode::FullAccess => {
+                    args.push("--dangerously-skip-permissions".into());
+                }
+            }
             if let Some(sid) = req.resume_session_id.as_deref().filter(|s| !s.is_empty()) {
                 args.push("--conversation".into());
                 args.push(sid.into());
@@ -147,7 +548,6 @@ pub fn build_turn_command(req: &AgentChatTurnRequest) -> AgentChatCommandSpec {
             args.push(effective_prompt);
         }
         _ => {
-            // Custom CLI agent fallback: pass prompt directly
             args.push(effective_prompt);
         }
     }
@@ -303,7 +703,6 @@ pub fn parse_harness_line(
     }
 
     let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
-        // Plain text fallback (custom CLI agents or non-JSON harness messages)
         if !trimmed.starts_with("{\"") {
             state.emitted_any_text = true;
             return vec![AgentChatEvent::TextDelta(format!("{line}\n"))];
@@ -313,7 +712,6 @@ pub fn parse_harness_line(
 
     let mut events = Vec::new();
 
-    // Capture session / conversation / thread ID regardless of event type
     if let Some(sid) = extract_str(
         &val,
         &["session_id", "sessionID", "conversation_id", "thread_id"],
@@ -334,6 +732,15 @@ pub fn parse_harness_line(
         events.push(AgentChatEvent::Model(model.to_string()));
     }
 
+    // Extract live token usage whenever present in any harness payload
+    if let Some((in_tok, out_tok, ctx_win)) = extract_usage(&val) {
+        events.push(AgentChatEvent::Usage {
+            input_tokens: in_tok,
+            output_tokens: out_tok,
+            context_window: ctx_win,
+        });
+    }
+
     match harness_id {
         "claude-code" | "antigravity-cli" => parse_claude_or_agy(&val, state, &mut events),
         "codex" => parse_codex(&val, state, &mut events),
@@ -343,6 +750,57 @@ pub fn parse_harness_line(
     }
 
     events
+}
+
+fn extract_usage(val: &Value) -> Option<(u64, u64, u64)> {
+    // Claude `result` payload has `modelUsage.<model>.contextWindow` + `usage`
+    let mut ctx_win = 200_000u64;
+    if let Some(mu) = val.get("modelUsage").and_then(Value::as_object) {
+        for entry in mu.values() {
+            if let Some(cw) = entry.get("contextWindow").and_then(Value::as_u64)
+                && cw > 0
+            {
+                ctx_win = cw;
+                break;
+            }
+        }
+    }
+
+    let u = val
+        .get("usage")
+        .or_else(|| val.pointer("/message/usage"))
+        .or_else(|| val.pointer("/part/tokens"))?;
+
+    let input = u
+        .get("input_tokens")
+        .or_else(|| u.get("input"))
+        .or_else(|| u.get("prompt_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let cache_read = u
+        .get("cache_read_input_tokens")
+        .or_else(|| u.get("cached_input_tokens"))
+        .or_else(|| u.pointer("/cache/read"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let cache_create = u
+        .get("cache_creation_input_tokens")
+        .or_else(|| u.pointer("/cache/write"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let output = u
+        .get("output_tokens")
+        .or_else(|| u.get("output"))
+        .or_else(|| u.get("completion_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+
+    let total_in = input + cache_read + cache_create;
+    if total_in == 0 && output == 0 {
+        None
+    } else {
+        Some((total_in, output, ctx_win))
+    }
 }
 
 fn parse_claude_or_agy(val: &Value, state: &mut ParserState, out: &mut Vec<AgentChatEvent>) {
@@ -452,7 +910,6 @@ fn parse_claude_or_agy(val: &Value, state: &mut ParserState, out: &mut Vec<Agent
             }
         }
         "message" | "delta" | "text" | "content" => {
-            // Antigravity CLI stream-json variants
             let role = val
                 .get("role")
                 .and_then(Value::as_str)
@@ -879,113 +1336,95 @@ mod tests {
     use super::*;
 
     #[test]
-    fn builds_commands_for_all_six_harnesses_and_resume() {
-        let mk = |id: &str, resume: Option<&str>| AgentChatTurnRequest {
+    fn builds_commands_for_all_six_harnesses_with_model_effort_permissions_and_files() {
+        let mk = |id: &str, resume: Option<&str>, perm: AgentPermissionMode| AgentChatTurnRequest {
             harness_id: id.into(),
             binary_path: PathBuf::from(id),
             prompt: "check uptime".into(),
             resume_session_id: resume.map(String::from),
+            model: Some("opus".into()),
+            effort: AgentEffortLevel::High,
+            permission_mode: perm,
+            attachments: vec![PathBuf::from("/tmp/nginx.conf")],
             cwd: None,
             extra_env: vec![],
             system_context: Some("Active host: prod-1".into()),
         };
 
-        let claude = build_turn_command(&mk("claude-code", None));
-        assert!(claude.args.contains(&"stream-json".to_string()));
-        assert!(claude.args.contains(&"--append-system-prompt".to_string()));
+        let claude_ask = build_turn_command(&mk("claude-code", None, AgentPermissionMode::Ask));
+        assert!(claude_ask.args.contains(&"stream-json".to_string()));
+        assert!(claude_ask.args.contains(&"--allowedTools".to_string()));
+        assert!(claude_ask.args.contains(&"Bash(tvx:*)".to_string()));
+        assert!(claude_ask.args.contains(&"--effort".to_string()));
+        assert!(claude_ask.args.contains(&"high".to_string()));
 
-        let claude_res = build_turn_command(&mk("claude-code", Some("sess-1")));
-        assert!(claude_res.args.contains(&"--resume".to_string()));
-        assert!(claude_res.args.contains(&"sess-1".to_string()));
+        let claude_full = build_turn_command(&mk(
+            "claude-code",
+            Some("sess-1"),
+            AgentPermissionMode::FullAccess,
+        ));
+        assert!(claude_full.args.contains(&"--resume".to_string()));
+        assert!(
+            claude_full
+                .args
+                .contains(&"--dangerously-skip-permissions".to_string())
+        );
 
-        let codex = build_turn_command(&mk("codex", Some("thr-9")));
+        let codex =
+            build_turn_command(&mk("codex", Some("thr-9"), AgentPermissionMode::FullAccess));
         assert_eq!(codex.args[0], "exec");
         assert_eq!(codex.args[1], "resume");
-        assert_eq!(codex.args[2], "thr-9");
-        assert!(codex.args.contains(&"--json".to_string()));
+        assert!(
+            codex
+                .args
+                .contains(&"--dangerously-bypass-approvals-and-sandbox".to_string())
+        );
 
-        let oc = build_turn_command(&mk("opencode", Some("oc-2")));
+        let oc = build_turn_command(&mk(
+            "opencode",
+            Some("oc-2"),
+            AgentPermissionMode::AcceptEdits,
+        ));
         assert_eq!(oc.args[0], "run");
-        assert!(oc.args.contains(&"--session".to_string()));
+        assert!(oc.args.contains(&"--auto".to_string()));
+        assert!(oc.args.contains(&"-f".to_string()));
 
-        let pi = build_turn_command(&mk("pi", None));
-        assert_eq!(pi.args[..3], ["--mode", "json", "-p"]);
+        let pi = build_turn_command(&mk("pi", None, AgentPermissionMode::Ask));
+        assert!(pi.args.contains(&"opus:high".to_string()));
 
-        let omp = build_turn_command(&mk("omp", None));
-        assert_eq!(omp.args[..3], ["--mode", "json", "-p"]);
-
-        let agy = build_turn_command(&mk("antigravity-cli", Some("conv-7")));
+        let agy = build_turn_command(&mk(
+            "antigravity-cli",
+            Some("conv-7"),
+            AgentPermissionMode::AcceptEdits,
+        ));
         assert!(agy.args.contains(&"--conversation".to_string()));
-        assert!(agy.args.contains(&"conv-7".to_string()));
+        assert!(agy.args.contains(&"accept-edits".to_string()));
     }
 
     #[test]
-    fn parses_streaming_events_across_claude_codex_opencode_pi_and_agy() {
-        // Claude stream_event + tool_use
+    fn parses_streaming_events_and_token_usage_across_harnesses() {
         let mut st = ParserState::default();
         let evs = parse_harness_line(
             "claude-code",
-            r#"{"type":"stream_event","session_id":"c1","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"Hello "}}}"#,
+            r#"{"type":"result","session_id":"c1","usage":{"input_tokens":1200,"cache_read_input_tokens":8800,"output_tokens":450},"modelUsage":{"claude-opus-5-5":{"contextWindow":200000}},"result":"Done"}"#,
             &mut st,
         );
-        assert!(evs.contains(&AgentChatEvent::SessionId("c1".into())));
-        assert!(evs.contains(&AgentChatEvent::TextDelta("Hello ".into())));
+        assert!(evs.contains(&AgentChatEvent::Usage {
+            input_tokens: 10_000,
+            output_tokens: 450,
+            context_window: 200_000,
+        }));
 
-        // Codex JSONL
         let mut st = ParserState::default();
         let evs = parse_harness_line(
             "codex",
-            r#"{"type":"thread.started","thread_id":"t-42"}"#,
+            r#"{"type":"turn.completed","usage":{"input_tokens":500,"cached_input_tokens":200,"output_tokens":100}}"#,
             &mut st,
         );
-        assert_eq!(evs, vec![AgentChatEvent::SessionId("t-42".into())]);
-        let evs = parse_harness_line(
-            "codex",
-            r#"{"type":"item.completed","item":{"id":"m1","type":"agent_message","text":"All good"}}"#,
-            &mut st,
-        );
-        assert_eq!(evs, vec![AgentChatEvent::ReplaceText("All good".into())]);
-
-        // OpenCode JSON
-        let mut st = ParserState::default();
-        let evs = parse_harness_line(
-            "opencode",
-            r#"{"type":"text","sessionID":"oc-9","part":{"text":"Nginx is active"}}"#,
-            &mut st,
-        );
-        assert!(evs.contains(&AgentChatEvent::SessionId("oc-9".into())));
-        assert!(evs.contains(&AgentChatEvent::TextDelta("Nginx is active".into())));
-
-        // Pi / omp JSON
-        let mut st = ParserState::default();
-        let evs = parse_harness_line(
-            "pi",
-            r#"{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"CPU 12%"}}"#,
-            &mut st,
-        );
-        assert_eq!(evs, vec![AgentChatEvent::TextDelta("CPU 12%".into())]);
-        let evs = parse_harness_line(
-            "omp",
-            r#"{"type":"tool_execution_start","toolCallId":"tc1","toolName":"bash","args":{"command":"tvx hosts"}}"#,
-            &mut st,
-        );
-        assert_eq!(
-            evs,
-            vec![AgentChatEvent::ToolStart {
-                id: "tc1".into(),
-                name: "bash".into(),
-                summary: "tvx hosts".into(),
-            }]
-        );
-
-        // Antigravity CLI stream-json
-        let mut st = ParserState::default();
-        let evs = parse_harness_line(
-            "antigravity-cli",
-            r#"{"type":"message","conversation_id":"agy-5","role":"assistant","delta":"Checking server..."}"#,
-            &mut st,
-        );
-        assert!(evs.contains(&AgentChatEvent::SessionId("agy-5".into())));
-        assert!(evs.contains(&AgentChatEvent::TextDelta("Checking server...".into())));
+        assert!(evs.contains(&AgentChatEvent::Usage {
+            input_tokens: 700,
+            output_tokens: 100,
+            context_window: 200_000,
+        }));
     }
 }

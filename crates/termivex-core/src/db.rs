@@ -495,6 +495,11 @@ impl VaultDb {
                 context_file TEXT NOT NULL DEFAULT 'AGENTS.md',
                 created_at TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS app_settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
             ",
         )?;
 
@@ -1273,6 +1278,34 @@ impl VaultDb {
             .lock()
             .map_err(|_| AppError::Crypto("Database mutex poisoned".into()))?;
         conn.execute("DELETE FROM custom_agents WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    pub fn get_app_setting(&self, key: &str) -> AppResult<Option<String>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::Crypto("Database mutex poisoned".into()))?;
+        let val = conn
+            .query_row(
+                "SELECT value FROM app_settings WHERE key = ?1",
+                params![key],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?;
+        Ok(val)
+    }
+
+    pub fn set_app_setting(&self, key: &str, value: &str) -> AppResult<()> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::Crypto("Database mutex poisoned".into()))?;
+        conn.execute(
+            "INSERT INTO app_settings (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )?;
         Ok(())
     }
 
