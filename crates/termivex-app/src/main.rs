@@ -223,6 +223,25 @@ impl TermivexApp {
                 return;
             }
 
+            // Agent Chat Composer: Enter sends message, Shift+Enter inserts newline
+            if ks.key.eq_ignore_ascii_case("enter") && !shift && !ctrl && !cmd && !ks.modifiers.alt
+            {
+                let drawer_composer_focused = {
+                    let st = app.read(cx);
+                    (st.agent_drawer.open || st.agent_drawer.full_screen)
+                        && st.modal.is_none()
+                        && st.agent_drawer.open_popover.is_none()
+                        && st.agent_drawer.composer.focus_handle(cx).is_focused(window)
+                };
+                if drawer_composer_focused {
+                    app.update(cx, |this, cx| {
+                        this.submit_agent_drawer_composer(window, cx);
+                    });
+                    cx.stop_propagation();
+                    return;
+                }
+            }
+
             // Command Palette toggle (Ctrl+K / Cmd+K) — works from anywhere unless another modal is open
             if (ctrl && !shift && ks.key.eq_ignore_ascii_case("k"))
                 || (cmd && !shift && ks.key.eq_ignore_ascii_case("k"))
@@ -4923,7 +4942,7 @@ impl Render for TermivexApp {
                                 this.open_local_shell_tab(None, None, None, window, cx);
                             })),
                     )
-                    // Right-aligned titlebar controls: Kill Agents (when active) + Right Agent Sidebar toggle
+                    // Right-aligned titlebar controls: Emergency Stop (only when an agent is actively running/open) + Agents Mode + Right Sidebar icon
                     .child(
                         div()
                             .ml_auto()
@@ -4932,19 +4951,24 @@ impl Render for TermivexApp {
                             .items_center()
                             .gap_1p5()
                             .flex_shrink_0()
-                            .when(self.core.broker.active_session_count() > 0, |d| {
-                                let n = self.core.broker.active_session_count();
-                                d.child(
-                                    Button::new("top-agent-kill-switch")
-                                        .danger()
-                                        .hd_compact()
-                                        .icon(Icon::new(IconName::OctagonX))
-                                        .label(format!("Kill Agents ({n})"))
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.trigger_agent_kill_switch(cx);
-                                        })),
-                                )
-                            })
+                            .when(
+                                self.agent_drawer.threads.iter().any(|t| t.streaming)
+                                    || self.agent_drawer.tui.is_some()
+                                    || !self.tab_agent_sessions.is_empty(),
+                                |d| {
+                                    d.child(
+                                        Button::new("top-agent-kill-switch")
+                                            .danger()
+                                            .hd_compact()
+                                            .icon(Icon::new(IconName::OctagonX))
+                                            .label("Stop Agents")
+                                            .tooltip("Emergency Kill Switch (Ctrl+Shift+K): cancel running agents & revoke broker tokens")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.trigger_agent_kill_switch(cx);
+                                            })),
+                                    )
+                                },
+                            )
                             .child({
                                 let fs_active = self.agent_drawer.full_screen;
                                 div()

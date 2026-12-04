@@ -22,8 +22,9 @@ use crate::theme::{
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::input::Textarea;
+use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::text::TextView;
-use gpui_kit::component::{Disableable as _, Icon};
+use gpui_kit::component::{Disableable as _, Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     AnyElement, AppContext as _, Context, FontWeight, InteractiveElement, IntoElement, MouseButton,
@@ -1744,16 +1745,10 @@ impl TermivexApp {
                         .gap_2()
                         .px_1()
                         .py_1()
+                        .child(Spinner::new().xsmall().color(theme::hsla(SOFT)))
                         .child(
                             div()
-                                .w(px(8.))
-                                .h(px(8.))
-                                .rounded_full()
-                                .bg(theme::c(WARN)),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
+                                .text_sm()
                                 .text_color(theme::c(MUTED))
                                 .child("Working…"),
                         ),
@@ -2608,7 +2603,8 @@ impl TermivexApp {
                         })
                         .child(
                             div()
-                                .text_xs()
+                                .text_size(px(14.))
+                                .line_height(px(21.))
                                 .text_color(theme::c(FG))
                                 .whitespace_normal()
                                 .child(msg.text.clone()),
@@ -2673,53 +2669,7 @@ impl TermivexApp {
                     .min_w_0()
                     .flex()
                     .flex_col()
-                    .gap_2()
-                    // Minimal Orca-style assistant header row
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap_1p5()
-                                    .child(theme::harness_logo(&msg.harness_id, 15.0))
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(theme::c(SOFT))
-                                            .truncate()
-                                            .child(
-                                                msg.model
-                                                    .clone()
-                                                    .unwrap_or_else(|| msg.harness_id.clone()),
-                                            ),
-                                    ),
-                            )
-                            .when(!msg.text.is_empty(), |d| {
-                                d.child(
-                                    Button::new(SharedString::from(format!("copy-msg-{mid}")))
-                                        .ghost()
-                                        .hd_icon()
-                                        .icon(Icon::new(IconName::Copy))
-                                        .tooltip("Copy response")
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            let _ = write_clipboard_text(copy_text.clone());
-                                            this.banner_info =
-                                                Some("Agent response copied to clipboard.".into());
-                                            cx.notify();
-                                        })),
-                                )
-                            }),
-                    )
+                    .gap_2p5()
                     // Compact Thinking block
                     .when(!msg.thinking.trim().is_empty(), |d| {
                         let preview: String = msg.thinking.trim().chars().take(240).collect();
@@ -2800,14 +2750,26 @@ impl TermivexApp {
                                                             }),
                                                     ),
                                             )
-                                            .child(
+                                            .child(if tc.running {
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .flex()
+                                                    .items_center()
+                                                    .child(
+                                                        Spinner::new()
+                                                            .xsmall()
+                                                            .color(theme::hsla(WARN_SOFT)),
+                                                    )
+                                                    .into_any_element()
+                                            } else {
                                                 div()
                                                     .flex_shrink_0()
                                                     .text_xs()
                                                     .font_weight(FontWeight::MEDIUM)
                                                     .text_color(theme::c(status_col))
-                                                    .child(status_lbl),
-                                            ),
+                                                    .child(status_lbl)
+                                                    .into_any_element()
+                                            }),
                                     )
                                     .when(tc.is_error && !tc.output_preview.is_empty(), |td| {
                                         td.child(
@@ -2838,7 +2800,8 @@ impl TermivexApp {
                                 .w_full()
                                 .min_w_0()
                                 .px_0p5()
-                                .text_sm()
+                                .text_size(px(14.5))
+                                .line_height(px(22.5))
                                 .text_color(theme::c(FG))
                                 .child(
                                     TextView::markdown(
@@ -2847,6 +2810,29 @@ impl TermivexApp {
                                     )
                                     .selectable(true)
                                     .inline_code_style(inline_code),
+                                ),
+                        )
+                    })
+                    // Unobtrusive bottom Copy action once finished
+                    .when(!msg.streaming && !msg.text.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_start()
+                                .child(
+                                    Button::new(SharedString::from(format!("copy-msg-{mid}")))
+                                        .ghost()
+                                        .hd_icon()
+                                        .icon(Icon::new(IconName::Copy))
+                                        .tooltip("Copy response")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            let _ = write_clipboard_text(copy_text.clone());
+                                            this.banner_info =
+                                                Some("Agent response copied to clipboard.".into());
+                                            cx.notify();
+                                        })),
                                 ),
                         )
                     })
