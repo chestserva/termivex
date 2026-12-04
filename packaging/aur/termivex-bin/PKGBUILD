@@ -1,8 +1,8 @@
 # Maintainer: chestserva <https://github.com/chestserva/termivex>
 pkgname=termivex-bin
-pkgver=0.3.2
+pkgver=0.3.3
 pkgrel=1
-pkgdesc="Native GPU-accelerated SSH client, SFTP manager, keychain, port forwarding & terminal workspace (prebuilt binary)"
+pkgdesc="Native GPU-accelerated SSH/SFTP client, terminal & zero-trust AI agent broker in pure Rust (prebuilt binary)"
 arch=('x86_64')
 url="https://github.com/chestserva/termivex"
 license=('MIT')
@@ -15,6 +15,7 @@ sha256sums=('SKIP')
 package() {
   cd "${srcdir}/termivex-${pkgver}-linux-x86_64"
   install -Dm755 termivex "${pkgdir}/usr/bin/termivex"
+  install -Dm755 tvx "${pkgdir}/usr/bin/tvx"
   install -Dm644 termivex.desktop "${pkgdir}/usr/share/applications/termivex.desktop"
   install -Dm644 icons/32x32.png "${pkgdir}/usr/share/icons/hicolor/32x32/apps/termivex.png"
   install -Dm644 icons/64x64.png "${pkgdir}/usr/share/icons/hicolor/64x64/apps/termivex.png"

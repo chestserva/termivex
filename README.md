@@ -1,7 +1,7 @@
 <div align="center">
   <img src="assets/icons/icon.svg" alt="Termivex Logo" width="96" height="96" />
   <h1>Termivex</h1>
-  <p><strong>Native GPU-accelerated SSH, SFTP, Keychain, Port Forwarding &amp; Terminal Manager built in 100% pure Rust.</strong></p>
+  <p><strong>Native GPU-accelerated SSH/SFTP Client, Terminal &amp; Zero-Trust AI Agent Workspace built in 100% pure Rust.</strong></p>
 
   <p>
     <a href="https://github.com/chestserva/termivex/actions/workflows/ci.yml">
@@ -24,13 +24,36 @@
 
 ## Overview
 
-**Termivex** is a fast, native desktop SSH client, SFTP file manager, tunnel controller, and local terminal built entirely in **Rust** using **GPUI** (Zed's GPU-accelerated UI framework) and **`alacritty_terminal`**.
+**Termivex** is a fast, native desktop SSH client, SFTP file manager, tunnel controller, local terminal, and **Zero-Trust AI Agent Harness & Broker** built entirely in **Rust** using **GPUI** (Zed's GPU-accelerated UI framework) and **`alacritty_terminal`**.
 
-There is no Electron, no WebView2/WebKitGTK, and no Node.js runtime — just a single native binary with crisp typography, strict fixed-cell GPU terminal rendering, low memory usage, and instant startup on Linux, Windows, and macOS.
+There is no Electron, no WebView2/WebKitGTK, no Node.js runtime, and no bundled LLM or cloud lock-in — just a crisp native binary (`termivex` + `tvx`) with fixed-cell GPU terminal rendering, bring-your-own AI coding agents (**Claude Code**, **OpenAI Codex CLI**, **OpenCode**, **Pi**, **Oh My Pi**, **Antigravity CLI**, plus the official **ACP Registry**), per-host Zero-Trust SSH access controls, and instant startup on Linux, Windows, and macOS.
 
 ---
 
 ## Key Features
+
+### AI Agent Harnesses & Zero-Trust Broker (Bring Your Own Agent)
+- **Zero Bundled Models or API Keys**: Termivex never ships an LLM, never asks for your AI API keys, and never silently installs binaries. Connect the AI coding agents you already run (**Claude Code**, **OpenAI Codex CLI**, **OpenCode**, **Pi**, **Oh My Pi / `omp`**, **Antigravity CLI**, custom CLI harnesses, or agents discovered from the official **ACP Registry**) directly to your SSH infrastructure through Termivex's local **Zero-Trust Agent Broker** (`tvx` & `tvx mcp`).
+- **Native Chat UI, Resizable Agent Sidebar & Full-Screen Agents Mode**: Chat with any installed harness in a dynamically resizable right sidebar (`Ctrl+Shift+A` / `Cmd+Shift+A`, `340px–960px` persisted across restarts) or switch to full-screen **Agents Mode**. Features live zero-hardcoded model discovery directly from each CLI, reasoning effort & permission popovers, `Enter` send / `Shift+Enter` newline, `Ctrl+V` screenshot/file paste with thumbnails, GPUI Markdown rendering with elevated Code Cards & copy checkmark feedback, live `Working for Ns` + collapsible activity timelines, a circular GPU-rendered Context progress ring, visible scrollbar, auto-scroll to latest & Jump-to-Latest (`↓`), and SQLite thread persistence.
+- **Hybrid Structured Transports & Built-in `tvx mcp` Stdio Server**: Runs each harness natively over its structured protocol — Claude `stream-json`, Codex `app-server` JSON-RPC, Pi `--mode rpc`, and generic ACP (`omp`, `opencode`, `antigravity-cli`) — with session resume and clean cancellation. Every chat session automatically receives Termivex's pure-Rust **`tvx mcp`** stdio server scoped strictly to that session (Claude `--mcp-config`, Codex `config.mcp_servers` + `env_vars`, ACP `mcpServers`), exposing all 8 Broker tools (`hosts`, `check`, `status`, `run`, `run_many`, `read`, `propose_edit`, `docker`) without ever touching your global agent configs.
+- **Universal Slash Command Menu (`/` & `$`), Live `/mcp` Panel & `@` Mentions**: Shared GPUI slash command picker combining Termivex host/broker commands (`/hosts`, `/access`, `/audit`, `/kill`, `/new`, `/clear`, `/model`, `/effort`, `/plan`, `/stop`), live zero-cost per-transport agent catalogs, and defensively scanned `SKILL.md` folders (re-scanned automatically when Termivex regains window focus). Run `/mcp` for a live streaming MCP server drawer with per-server toggles, or type `@` to attach workspace files or Vault host aliases to your prompt. Terminal-mode PTY tabs remain untouched so each CLI's native TUI works normally.
+- **Zero-Trust Access Matrix, Hard Read-Only & Direct-SSH Guard**:
+  - Every Vault host defaults to **`None`** (completely invisible to agents) and can be explicitly granted `ReadOnly`, `Propose`, `Ask`, or `Auto` access individually or in bulk by tag (`production`/`prod`-tagged hosts are capped at `Ask`).
+  - **Hard Read-Only**: Hosts set to `ReadOnly` reject anything outside curated safe read-only commands outright (no approval bypass), as well as file edits and Docker mutations.
+  - **Direct-SSH Guard**: Agent sessions put `ssh`/`scp`/`sftp` guard shims (`tvx`) first on `PATH`, resolving targets via `ssh -G` and DNS so agents cannot bypass the Broker by shelling directly to any Vault host (including hidden hosts) while non-Vault hosts like `git@github.com` pass through untouched.
+  - **Real Interactive Approvals, Secret Redaction, Audit Log & Kill Switch**: Both Broker Risk Guard prompts (`rm -rf`, `systemctl`, `docker rm`, `reboot`, etc.) and live ACP `session/request_permission` / Codex `app-server` approval prompts pause execution with inline approval cards (Allow once / Allow for session / Deny). Tool outputs are redacted for secrets before reaching any model, all actions are logged in an encrypted Audit Log, and the **Global Kill Switch (`Ctrl+Shift+K` / `Cmd+Shift+K`)** immediately cancels running agents and revokes broker tokens.
+- **Guided Agent Hub & Official ACP Registry**: Detects installed harnesses across your login-shell `PATH`, checks prerequisites (e.g. Node.js version), warns on legacy or conflicting binaries, lets you browse the official ACP Registry with transparent install commands, previews remote install scripts before running, and types install commands into a Termivex terminal **without auto-pressing Enter**.
+
+<!-- AGENTS_TABLE_START -->
+| Agent Harness | License | Adapter | Recommended Install | Guide |
+| --- | --- | --- | --- | --- |
+| [Claude Code](https://code.claude.com) | Proprietary | `mcp` | Native Installer (Recommended) | [docs/agents/claude-code.md](docs/agents/claude-code.md) |
+| [OpenAI Codex CLI](https://github.com/openai/codex) | Apache-2.0 | `mcp` | Standalone Installer (Recommended) | [docs/agents/codex.md](docs/agents/codex.md) |
+| [OpenCode](https://opencode.ai) | MIT | `mcp` / `acp` | Install Script V2 (Recommended) | [docs/agents/opencode.md](docs/agents/opencode.md) |
+| [Pi Coding Agent](https://pi.dev) | MIT | `cli` | Official Installer (Recommended) | [docs/agents/pi.md](docs/agents/pi.md) |
+| [omp (Oh My Pi)](https://omp.sh) | MIT | `mcp` / `acp` | Install Script (SHA-256 verified, Recommended) | [docs/agents/omp.md](docs/agents/omp.md) |
+| [Antigravity CLI](https://antigravity.google/product/antigravity-cli) | Proprietary | `mcp` / `acp` | Official Installer (Recommended) | [docs/agents/antigravity-cli.md](docs/agents/antigravity-cli.md) |
+<!-- AGENTS_TABLE_END -->
 
 ### GPU-Accelerated Native Terminal
 - Powered by **`alacritty_terminal`** with a dedicated fixed-cell GPU canvas renderer for pixel-accurate vertical column alignment (including Nerd Font glyphs, `eza`, `starship`, `vim`, `htop`, and modern TUIs).
@@ -68,26 +91,6 @@ There is no Electron, no WebView2/WebKitGTK, and no Node.js runtime — just a s
 - **`ssh://` URL Scheme Handler & CLI Entry Point**: Open hosts or SFTP directly from your terminal, scripts, or browser (`termivex connect <alias>`, `termivex open --sftp <alias>`, `termivex ssh://user@host:port`, `termivex register-ssh-handler`). Reuses an already-running Termivex window via local user-only IPC (`0600` Unix socket / authenticated Windows loopback).
 - **1-Click GitHub Releases Auto-Updater**: Checks GitHub Releases with ETag caching, streams live download progress, verifies SHA-256 checksums against `SHA256SUMS.txt`, and performs 1-click self-update & restart on Linux, macOS (`.app`), and Windows (NSIS). System-managed Linux installs (Arch/Omarchy `pacman` packages, `/usr/bin`) elevate through `pkexec`, so your desktop's Polkit password dialog appears and Termivex reopens on the new version — no copy-paste commands.
 
-### AI Agent Hub & Broker (Bring Your Own Agent)
-- **Zero Bundled Models or API Keys**: Termivex never ships an LLM, never asks for your AI API keys, and never silently installs binaries. Instead, the **Agents** sidebar lets you connect your own installed AI coding agents (**Claude Code**, **OpenAI Codex CLI**, **OpenCode**, **Pi**, **Oh My Pi**, **Antigravity CLI**, or custom CLI agents) to your SSH infrastructure through Termivex's local **Agent Broker** (`tvx` CLI).
-- **Native Chat UI & Resizable Agent Sidebar**: Chat directly with any installed harness in a dynamically resizable right sidebar (`340px–960px`, persisted across restarts) or full-screen **Agents Mode** with live model discovery, reasoning effort & permission popovers, `Ctrl+V` screenshot/file paste, Markdown rendering with elevated Code Cards, live `Working for Ns` + grouped activity timelines, visible scrollbar, Jump-to-Latest, right-edge Message Rail ticks, and SQLite chat persistence.
-- **Universal Slash Command Menu (`/` and `$`)**: Shared GPUI slash command picker across all chat harnesses combining Termivex broker commands (`/hosts`, `/access`, `/audit`, `/kill`, `/new`, `/clear`, `/model`, `/effort`, `/plan`, `/stop`), live zero-cost agent catalogs (Claude `control_request: initialize` + `system/init`, generic ACP `available_commands_update` for `omp`/`opencode`/`agy`, Pi `--mode rpc` `get_commands`, Codex `app-server` `skills/list`), and defensively scanned `SKILL.md` folders driven by `[harnesses.commands]` profiles in `agents/harnesses.toml`. Terminal-mode PTY tabs are untouched so each CLI's native TUI slash menu works as expected.
-- **Structured Chat Transports & `tvx mcp`**: Each harness runs over its own structured protocol — Claude `stream-json`, Codex `app-server` JSON-RPC, Pi `--mode rpc`, and generic ACP (`omp`, `opencode`, `antigravity-cli`) — with session resume and clean cancellation. Every chat session gets the built-in `tvx mcp` stdio server injected for that session only (Claude `--mcp-config`, Codex `config.mcp_servers`, ACP `mcpServers`), exposing the Termivex Broker tools natively without touching your global agent configs.
-- **ACP Registry & `@` Mentions**: Browse agents from the official ACP Registry in the Agent Hub, with each agent's install command (`npx`, `uvx`, or release archive) shown for you to run — nothing is downloaded automatically — and type `@` in the composer to attach workspace files or Vault host aliases to a prompt. Skill folders are re-scanned whenever the Termivex window regains focus.
-- **Per-Host Access Control & Risk Guard**: Every Vault host defaults to `None` (invisible to agents) and can be explicitly granted `ReadOnly`, `Propose`, `Ask`, or `Auto` access (`production`/`prod`-tagged hosts are automatically capped at `Ask`). Risky commands (`rm -rf`, `systemctl stop/restart`, `docker rm`, `reboot`, `chmod -R`, etc.) always require explicit native confirmation, outputs are redacted for secrets before reaching any agent, and a global **Kill Switch (`Ctrl+Shift+K` / `Cmd+Shift+K`)** immediately cancels active agent operations.
-- **Guided Agent Hub**: Detects installed harnesses across your login-shell `PATH`, checks prerequisites (e.g., Node.js version), warns on legacy package or multi-binary conflicts, previews remote installer scripts before running, and types install commands into a Termivex terminal **without auto-pressing Enter**.
-
-<!-- AGENTS_TABLE_START -->
-| Agent Harness | License | Adapter | Recommended Install | Guide |
-| --- | --- | --- | --- | --- |
-| [Claude Code](https://code.claude.com) | Proprietary | `mcp` | Native Installer (Recommended) | [docs/agents/claude-code.md](docs/agents/claude-code.md) |
-| [OpenAI Codex CLI](https://github.com/openai/codex) | Apache-2.0 | `mcp` | Standalone Installer (Recommended) | [docs/agents/codex.md](docs/agents/codex.md) |
-| [OpenCode](https://opencode.ai) | MIT | `mcp` | Install Script V2 (Recommended) | [docs/agents/opencode.md](docs/agents/opencode.md) |
-| [Pi Coding Agent](https://pi.dev) | MIT | `cli` | Official Installer (Recommended) | [docs/agents/pi.md](docs/agents/pi.md) |
-| [omp (Oh My Pi)](https://omp.sh) | MIT | `mcp` / `acp` | Install Script (SHA-256 verified, Recommended) | [docs/agents/omp.md](docs/agents/omp.md) |
-| [Antigravity CLI](https://antigravity.google/product/antigravity-cli) | Proprietary | `mcp` / `acp` | Official Installer (Recommended) | [docs/agents/antigravity-cli.md](docs/agents/antigravity-cli.md) |
-<!-- AGENTS_TABLE_END -->
-
 ---
 
 ## Keyboard Shortcuts
@@ -95,6 +98,8 @@ There is no Electron, no WebView2/WebKitGTK, and no Node.js runtime — just a s
 | Shortcut | Action |
 | --- | --- |
 | `Ctrl+K` / `Cmd+K` | Open / close fuzzy Command Palette |
+| `Ctrl+Shift+A` / `Cmd+Shift+A` | Toggle Right AI Agent Sidebar |
+| `Ctrl+Shift+K` / `Cmd+Shift+K` | Global AI Agent Kill Switch (stop all active agents & revoke tokens) |
 | `Ctrl+Shift+T` / `Cmd+T` | Open a new local terminal tab |
 | `Ctrl+Shift+W` / `Cmd+W` | Close focused pane (or tab if single pane) |
 | `Ctrl+Shift+E` / `Cmd+D` | Split focused pane right (horizontal) |
@@ -111,7 +116,7 @@ There is no Electron, no WebView2/WebKitGTK, and no Node.js runtime — just a s
 
 ---
 
-### CLI & `ssh://` URL Usage
+### CLI, `tvx` Agent Broker & `ssh://` URL Usage
 
 ```bash
 # Connect to a saved Vault host or ~/.ssh/config alias (reuses running Termivex window)
@@ -125,20 +130,28 @@ termivex ssh://deploy@10.0.0.10:2222
 
 # Register Termivex as your OS ssh:// URL handler (Linux / Windows / macOS)
 termivex register-ssh-handler
+
+# Zero-Trust Agent Broker CLI (inside a Termivex agent session)
+tvx hosts
+tvx status prod-api
+tvx run prod-api -- "uptime && df -h /"
+tvx mcp   # Pure-Rust MCP JSON-RPC 2.0 stdio server (auto-injected per chat session)
 ```
 
 ---
 
 ## Architecture
 
-Termivex is organized as a clean 4-crate Cargo workspace separating core infrastructure logic from the GPUI desktop layer:
+Termivex is organized as a clean 6-crate Cargo workspace separating core infrastructure, terminal emulation, updater, broker CLI, and GPUI desktop UI:
 
 ```text
 crates/
-├── termivex-core/      # UI-agnostic engine (SQLite VaultDb, Crypto/Keyring, SSH/TOFU, PTY, SFTP, Tunnels, Files)
+├── termivex-core/      # UI-agnostic engine (SQLite VaultDb, Crypto/Keyring, SSH/TOFU, PTY, SFTP, Tunnels, Agent Broker & Chat)
 ├── termivex-terminal/  # VT100/xterm emulator (alacritty_terminal), warm-dark ANSI palette, OSC 9;9 & 7, key encoder
-├── termivex-updater/   # GitHub Releases updater with ETag caching & SHA-256 checksum verification
-└── termivex-app/       # Native GPU-accelerated desktop application built with GPUI Kit
+├── termivex-updater/   # GitHub Releases updater with ETag caching, SHA-256 verification & 1-click Polkit/NSIS/macOS install
+├── termivex-cli/       # `tvx` Agent Broker CLI, `tvx mcp` stdio server & Direct-SSH Guard shims
+├── termivex-app/       # Native GPU-accelerated desktop application built with GPUI Kit
+└── xtask/              # Workspace automation (`cargo xtask gen-agent-docs`)
 ```
 
 ---
@@ -146,9 +159,9 @@ crates/
 ## Installation
 
 ### Prebuilt Binaries
-Download the latest release for **Windows (NSIS installer)**, **macOS (Apple Silicon & Intel `.dmg`)**, **Linux (`.tar.gz`)**, or **Arch Linux (`.pkg.tar.zst`)** from the [GitHub Releases](https://github.com/chestserva/termivex/releases) page.
+Download the latest release for **Windows (NSIS installer)**, **macOS (Apple Silicon & Intel `.dmg`)**, **Linux (`.tar.gz`)**, or **Arch Linux / Omarchy (`.pkg.tar.zst`)** from the [GitHub Releases](https://github.com/chestserva/termivex/releases) page. Every package bundles both **`termivex`** and **`tvx`**.
 
-### Arch Linux / CachyOS
+### Arch Linux / Omarchy / CachyOS
 Install directly from the release package:
 ```bash
 sudo pacman -U termivex-*-x86_64.pkg.tar.zst
@@ -169,7 +182,8 @@ makepkg -si
 ```bash
 git clone https://github.com/chestserva/termivex.git
 cd termivex
-cargo run --release --bin termivex
+cargo build --release --bin termivex --bin tvx
+./target/release/termivex
 ```
 
 ---

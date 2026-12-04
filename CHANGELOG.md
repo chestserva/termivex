@@ -2,27 +2,39 @@
 
 All notable changes to **Termivex** will be documented in this file.
 
-## [Unreleased]
+## [0.3.3] - 2026-12-04
+
+Major feature release introducing **Bring-Your-Own AI Agent Harnesses**, a **Zero-Trust Local Agent Broker (`tvx` & `tvx mcp`)**, a native GPU-accelerated **AI Chat UI & Full-Screen Agents Mode**, a **Universal Slash Command & Live `/mcp` System**, and a **True 1-Click Arch Linux / Omarchy Polkit Updater**.
 
 ### Added
-- **Universal Slash Command Menu for All AI Agent Harnesses**:
-  - Data-driven `[harnesses.commands]` profiles in `agents/harnesses.toml` supporting pluggable per-transport command catalog discovery with zero API cost: Claude Code (`control_request: initialize` + live `system/init` & `commands_changed` + `.claude/commands/**/*.md` fallback), generic ACP (`available_commands_update` verified on `omp`, `opencode`, and `antigravity-cli`), Pi (`pi --mode rpc` `get_commands`), and Codex (`codex app-server` `skills/list` + `$name` skills + `/goal`).
-  - Defensive `SKILL.md` folder scanner (no symlinks, depth ≤ 24, ≤ 1,000 files, ≤ 256 KB per file) with root-mtime cache invalidation and bounded/orphan-free process-group probes (max 2 concurrent, 10s timeout).
+- **Zero-Trust AI Agent Broker, Guided Agent Hub & `tvx` CLI**:
+  - Local user-only Agent Broker (`termivex-core::agent`) connecting external AI coding harnesses to your Vault SSH hosts without ever exposing SSH credentials, passwords, or private keys to any model or subprocess.
+  - Per-host **Host Permissions Matrix** (`None` default, `ReadOnly`, `Propose`, `Ask`, `Auto`, with `production`/`prod`-tagged hosts capped at `Ask`), bulk-by-tag access updates, **Risk Guard** destructive-command detection (`rm -rf`, `systemctl stop/restart`, `docker rm`, `reboot`, `chmod -R`, etc.), automatic **secret redaction** on tool outputs, an encrypted **Audit Log Viewer**, and a **Global Kill Switch (`Ctrl+Shift+K` / `Cmd+Shift+K`)** that immediately cancels active operations and revokes broker session tokens.
+  - Standalone `tvx` CLI (`crates/termivex-cli`) exposing brokered SSH operations (`tvx hosts`, `tvx check`, `tvx status`, `tvx run`, `tvx run-many`, `tvx read`, `tvx propose-edit`, `tvx docker`).
+  - Guided **Agents** hub backed by `agents/harnesses.toml` supporting 6 built-in harnesses (**Claude Code**, **OpenAI Codex CLI**, **OpenCode**, **Pi**, **Oh My Pi / `omp`**, **Antigravity CLI**) with official full-color brand icons, custom CLI agent registration (`custom_agents` DB), login-shell `PATH` & prerequisite inspection, conflict warnings, safe installer script preview (typed into a Termivex terminal without auto-pressing Enter), browse-only official **ACP Registry** (`cdn.agentclientprotocol.com`) discovery showing install commands, `cargo xtask gen-agent-docs`, and weekly manifest CI validation.
+- **Native AI Chat UI, Full-Screen Agents Mode & Resizable Right Agent Sidebar**:
+  - Dynamically resizable right Agent Sidebar (`Ctrl+Shift+A` / `Cmd+Shift+A`, `340px–960px`, persisted in SQLite `app_settings`) and dedicated full-screen **Agents Mode** with persistent SQLite chat threads (`agent_chat_threads`), Default Harness & Default Permission persistence, live zero-hardcoded model discovery directly from all 6 CLIs, reasoning effort & permission popovers, `Enter` send / `Shift+Enter` newline, and `Ctrl+V` screenshot/file paste with attachment thumbnails.
+  - Native GPUI Markdown rendering with elevated Code Cards & copy checkmark feedback, live `Working for Ns` clock & collapsible grouped activity timelines, circular GPU-rendered Context progress ring, visible vertical scrollbar, automatic scroll-to-latest on open & Jump-to-Latest (`↓`) button, and a compact single-line harness header.
+- **Built-in `tvx mcp` Stdio Server & Hybrid Structured Transports**:
+  - Added `tvx mcp` pure-Rust MCP JSON-RPC 2.0 stdio server exposing all 8 Termivex Broker tools natively (`termivex_hosts`, `termivex_check`, `termivex_status`, `termivex_run`, `termivex_run_many`, `termivex_read`, `termivex_propose_edit`, `termivex_docker`), automatically injected per session for Claude Code (`--mcp-config`), Codex (`config.mcp_servers` + `env_vars` so broker tokens never appear in argv), and ACP sessions (`mcpServers`) without modifying global user configs.
+  - Upgraded chat turn execution to hybrid structured transports: Claude `stream-json`, Codex `app-server` JSON-RPC (`thread/start|resume` → `turn/start`, `turn/interrupt` cancel), Pi `--mode rpc` (with `--session-id` resume), and generic ACP JSON-RPC stdio (`omp`, `opencode`, `antigravity-cli`).
+- **Universal Slash Command Menu (`/` & `$`), Live `/mcp` Panel & `@` Mentions**:
+  - Data-driven `[harnesses.commands]` profiles in `agents/harnesses.toml` supporting zero-cost per-transport command catalog discovery: Claude Code (`control_request: initialize` + live `system/init` & `commands_changed` + `.claude/commands/**/*.md` fallback), generic ACP (`available_commands_update` verified on `omp`, `opencode`, and `antigravity-cli`), Pi (`pi --mode rpc` `get_commands`), and Codex (`codex app-server` `skills/list` + `$name` skills + `/goal`).
+  - Defensive `SKILL.md` folder scanner (no symlinks, depth ≤ 24, ≤ 1,000 files, ≤ 256 KB per file) with root-mtime cache invalidation, automatic rescan on window focus, and bounded/orphan-free process-group probes (max 2 concurrent, 10s timeout).
   - Shared GPUI Slash Command Picker anchored above the chat composer (`COMMANDS` header + harness badge, `Termivex` / `Agent` / `Skills` sections, prefix + fuzzy filtering, `↑`/`↓`/`Tab`/`Enter`/`Esc` + mouse selection) with direct routing for Termivex host commands (`/hosts`, `/access`, `/audit`, `/kill`, `/new`, `/clear`, `/model`, `/effort`, `/plan`, `/stop`). Terminal-mode PTY tabs remain unaffected.
-- **Resizable Right Agent Sidebar**:
-  - Added a draggable left-edge resize handle (`340px–960px`, persisted in SQLite `app_settings`) with dynamic chat & table content width scaling.
-- **Built-in `tvx mcp` Stdio Server, Hybrid Transports & ACP Registry**:
-  - Added `tvx mcp` pure-Rust MCP JSON-RPC 2.0 stdio server exposing all 8 Termivex Broker tools natively (`termivex_hosts`, `termivex_check`, `termivex_status`, `termivex_run`, `termivex_run_many`, `termivex_read`, `termivex_propose_edit`, `termivex_docker`), automatically injected per session for Claude Code (`--mcp-config`) and ACP sessions (`mcpServers`) without modifying global user configs.
-  - Upgraded chat turn execution to hybrid structured transports: Claude `stream-json`, Codex `app-server` JSON-RPC (`thread/start|resume` → `turn/start`, `turn/interrupt` cancel, Termivex MCP injected via `config.mcp_servers` + `env_vars` so the broker token never appears in argv), Pi `--mode rpc` (with `--session-id` resume), and generic ACP JSON-RPC stdio (`omp`, `opencode`, `antigravity-cli`), plus browse-only official **ACP Registry** discovery (`cdn.agentclientprotocol.com`) in Agents Hub showing each agent's install command.
-  - Added Orca-style **`/mcp`** live streaming server drawer, **`@` File & Vault Host Mention Picker**, circular GPU-rendered Context progress ring, and automatic skill re-scanning when the Termivex window regains focus.
+  - Added Orca-style live streaming **`/mcp`** server drawer with per-server toggle switches and **`@` File & Vault Host Mention Picker**.
 - **Hard Read-Only Hosts & Direct-SSH Guard**:
   - `read-only` hosts now refuse anything outside the curated safe read-only commands outright (no approval path), as well as `propose_edit` and Docker `start`/`stop`/`restart`. Raise a host to `ask` to allow changes with approval.
   - Agent sessions get `ssh`/`scp`/`sftp` guard shims (the `tvx` binary) first on `PATH`. Destinations are resolved through `ssh -G` (config aliases, ProxyJump) and DNS; any Vault host — including hosts hidden from agents — is refused with a pointer to `tvx run`, and the attempt is written to the agent audit log. Other destinations (e.g. `git@github.com`) pass through untouched. Defense in depth: calling `/usr/bin/ssh` by absolute path is not intercepted.
-- **Real Approval Prompts for ACP & Codex Chat**:
-  - ACP `session/request_permission` and Codex `app-server` approval requests (commands, file changes, extra sandbox permissions, message-only MCP confirmations) now pause the turn and show an inline approval card above the composer with the harness's own choices (Allow once / Allow for session / Deny). Previously every request was auto-approved.
+- **Real Interactive Approval Prompts for ACP & Codex Chat**:
+  - ACP `session/request_permission` and Codex `app-server` approval requests (commands, file changes, extra sandbox permissions, message-only MCP confirmations) now pause the turn and show an inline approval card above the composer with the harness's own choices (Allow once / Allow for session / Deny).
   - Permission modes: **Ask** prompts for everything (Codex `approvalPolicy: untrusted`); **Accept Edits** auto-allows file edits and read-only tools but still asks for commands (Codex `on-request`); **Full Access** auto-allows (Codex `never` + `danger-full-access`). Stop/cancel answers pending prompts as cancelled.
 - **True 1-Click Arch Linux / Omarchy Polkit Updater & Auto-Relaunch**:
   - Replaced manual `sudo pacman -U` copy-command fallback on Arch Linux / Omarchy and read-only Linux installs with native `pkexec` privilege elevation (`pkexec pacman -U --noconfirm <pkg>` / `pkexec install -m 0755`), triggering the desktop Polkit password dialog and automatically relaunching the updated Termivex binary cleanly detached.
+
+### Changed & Fixed
+- **Release Packaging Bundles `tvx` Everywhere**: Linux `.tar.gz`, Arch `.pkg.tar.zst`, AUR `PKGBUILD`s, macOS `.app`/`.dmg`, and the Windows NSIS installer now build and ship both `termivex` and `tvx`.
+- **ACP History Replay & Subprocess Environment Isolation**: Prevented ACP `session/load` history replay from rendering as the active turn's assistant reply, and stripped inherited host-app environment variables so spawned harnesses never misreport to a parent editor.
 
 ## [0.3.2] - 2026-12-04
 

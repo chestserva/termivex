@@ -6,7 +6,7 @@
 - **License:** MIT (Open Source)
 - **Account / Billing:** API key(s) for your preferred model provider (Anthropic, OpenAI, Google, local Ollama, etc.)
 - **Binaries:** `opencode`
-- **Preferred Broker Adapter:** `mcp`
+- **Preferred Broker Adapter:** `mcp` (also supports ACP)
 - **Homepage:** <https://opencode.ai>
 - **Official Docs:** <https://opencode.ai/docs>
 - **Verified Against Official Docs:** `2026-12-04` (manifest updated `2026-12-04`)

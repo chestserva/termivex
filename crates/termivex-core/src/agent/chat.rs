@@ -166,7 +166,11 @@ fn discover_claude_models(binary_path: &Path) -> Vec<HarnessModelOption> {
 
 /// Query Codex CLI's live model catalog via `codex app-server` JSON-RPC `model/list`.
 fn discover_codex_models(binary_path: &Path) -> Vec<HarnessModelOption> {
-    let init = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"termivex\",\"version\":\"0.3.2\"}}}\n";
+    let init = concat!(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"termivex\",\"version\":\"",
+        env!("CARGO_PKG_VERSION"),
+        "\"}}}\n"
+    );
     let req = "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"model/list\",\"params\":{\"limit\":60}}\n";
     let stdout = run_interactive_probe(
         binary_path,
