@@ -5,6 +5,7 @@ pub mod keychain;
 pub mod modals;
 pub mod port_forward;
 pub mod projects;
+pub mod recordings;
 pub mod sftp;
 pub mod snippets;
 pub mod sync_modal;

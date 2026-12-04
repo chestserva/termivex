@@ -270,6 +270,12 @@ impl TermivexApp {
                 PaletteAction::Navigate(NavSection::Snippets),
             ),
             (
+                "Go to Recordings",
+                "Browse, replay, or delete saved .cast session recordings",
+                IconName::Video,
+                PaletteAction::Navigate(NavSection::Recordings),
+            ),
+            (
                 "Register ssh:// URL Handler",
                 "Handle ssh://user@host:port links in OS",
                 IconName::Link,

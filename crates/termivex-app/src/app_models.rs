@@ -22,6 +22,7 @@ pub enum NavSection {
     Keychain,
     PortForward,
     Snippets,
+    Recordings,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,6 +31,7 @@ pub enum TabKind {
     Ssh { host_id: String },
     SshConfig { alias: String },
     ContainerExec { container_name: String },
+    Replay { filename: String },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

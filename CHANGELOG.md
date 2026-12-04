@@ -14,9 +14,10 @@ All notable changes to **Termivex** will be documented in this file.
   - Added interactive **Run Snippet** modal with variable inputs, live rendered preview, segmented `Active Terminal | Multi-Host Exec` switcher, multi-host Vault + `~/.ssh/config` selector, concurrent SSH execution (`SshManager::run_oneshot_exec`), and per-host exit status / stdout / stderr result cards with copy support.
 - **Command Palette (`Ctrl+K` / `Cmd+K`)**:
   - Zero-dependency fuzzy matcher and keyboard-driven palette (`↑`/`↓`, `Enter`, `Esc`) searching open terminal tabs, saved Vault hosts, `~/.ssh/config` hosts, snippets, local projects, and workspace/app actions.
-- **Opt-In Session Recording (asciinema v2 `.cast`)**:
+- **Opt-In Session Recording (asciinema v2 `.cast`) & Recordings Library**:
   - Records any local or SSH terminal pane to standard asciinema v2 `.cast` files with owner-only file permissions (`0600` / Windows owner-only ACL).
   - Explicit pre-recording security notice modal (warning that echoed secrets/tokens are captured), editable output path, live `REC · MM:SS` timer in the workspace action bar and multi-pane headers, and automatic file finalization on stop or pane/tab close.
+  - Added dedicated **Recordings** sidebar tab listing all saved `.cast` files with metadata (duration, dimensions, size, timestamp), **built-in in-app Replay** (no external CLI required), external `asciinema play` launch, explicit warning banner + OS install command when `asciinema` is missing from `PATH`, Open Folder, Copy Path, and Delete.
 - **SSH Agent, Agent Forwarding & FIDO2 Hardware Keys**:
   - Cross-platform local SSH Agent authentication (`SSH_AUTH_SOCK` + 1Password & Bitwarden socket auto-discovery on Linux/macOS; OpenSSH Agent named pipe & PuTTY Pageant on Windows) via new **SSH Agent** Auth Method in HostForm and automatic agent support for `~/.ssh/config` hosts.
   - Per-host **SSH Agent Forwarding** (`forward_agent`, strictly **off by default** with an explicit security warning in HostForm; unsolicited server forwarding channels are explicitly rejected when disabled).

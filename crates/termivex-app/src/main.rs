@@ -42,7 +42,10 @@ use termivex_core::pane_tree::{
 };
 use termivex_core::pty_manager::{SshConfigHost, parse_user_ssh_config};
 use termivex_core::reconnect::{BackoffSchedule, WakeDetector};
-use termivex_core::recording::{SessionRecorder, format_recording_timer};
+use termivex_core::recording::{
+    RecordingMeta, SessionRecorder, detect_asciinema_cli, format_recording_timer, list_recordings,
+    parse_cast_events,
+};
 use termivex_core::server_status::{
     DEFAULT_STATUS_POLL_SECS, LINUX_STATUS_PROBE_CMD, StatusProbeResult, clamp_poll_secs,
     format_bytes_compact, format_uptime_compact, parse_linux_status_output,
@@ -76,6 +79,8 @@ pub struct TermivexApp {
     pub forward_statuses: Vec<PortForwardStatus>,
     pub snippets: Vec<SnippetRecord>,
     pub projects: Vec<ProjectRecord>,
+    pub recordings: Vec<RecordingMeta>,
+    pub asciinema_version: Option<String>,
 
     // View states
     pub selected_group_id: Option<String>,
@@ -290,6 +295,8 @@ impl TermivexApp {
             forward_statuses: Vec::new(),
             snippets: Vec::new(),
             projects: Vec::new(),
+            recordings: Vec::new(),
+            asciinema_version: None,
             selected_group_id: None,
             host_search_input,
             sftp_ui: SftpUiState {
@@ -320,6 +327,7 @@ impl TermivexApp {
 
         cleanup_stale_update_files();
         app.refresh_vault(cx);
+        app.refresh_recordings(cx);
         app.refresh_sync_status();
         app.refresh_agent_status(cx);
         app.start_event_loop(cx);
@@ -526,6 +534,170 @@ impl TermivexApp {
         cx.notify();
     }
 
+    pub fn refresh_recordings(&mut self, cx: &mut Context<Self>) {
+        let rt = self.rt.clone();
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn_blocking(|| (list_recordings(), detect_asciinema_cli()))
+                .await;
+            if let Ok((recs, asc_ver)) = res {
+                let _ = this.update(cx, |this, cx| {
+                    this.recordings = recs;
+                    this.asciinema_version = asc_ver;
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn play_recording_native(
+        &mut self,
+        meta: RecordingMeta,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let path = meta.path.clone();
+        let events = match parse_cast_events(&path) {
+            Ok(ev) => ev,
+            Err(e) => {
+                self.banner_error = Some(format!("Failed to read recording: {e}"));
+                cx.notify();
+                return;
+            }
+        };
+
+        let tab_id = Uuid::new_v4().to_string();
+        let pane_id = Uuid::new_v4().to_string();
+        let terminal =
+            cx.new(|cx| TerminalView::new(self.core.clone(), self.rt.clone(), window, cx));
+        let files_panel = cx.new(|cx| {
+            FilesPanelView::new(
+                self.core.clone(),
+                self.rt.clone(),
+                String::new(),
+                None,
+                window,
+                cx,
+            )
+        });
+        let title = format!(
+            "Replay: {}",
+            meta.title.clone().unwrap_or_else(|| meta.filename.clone())
+        );
+        let subtitle = format!(
+            "{} · {}",
+            meta.filename,
+            format_recording_timer(meta.duration_secs.round() as u64)
+        );
+        let (docker_panel, docker_sub) =
+            self.make_docker_panel(String::new(), title.clone(), window, cx);
+
+        terminal.update(cx, |t, cx| {
+            t.feed_status_line(
+                &format!(
+                    "\x1b[38;5;209m▶ Replaying {} ({} events, max gap 1.5s)...\x1b[0m\r\n\r\n",
+                    meta.filename,
+                    events.len()
+                ),
+                cx,
+            );
+            t.focus(window, cx);
+        });
+
+        let pane = TerminalPane {
+            id: pane_id.clone(),
+            session_id: None,
+            title: title.clone(),
+            subtitle: subtitle.clone(),
+            kind: TabKind::Replay {
+                filename: meta.filename.clone(),
+            },
+            status: TabStatus::Connected,
+            cwd: None,
+            is_production: false,
+            mux_notice_shown: false,
+            server_status: PaneServerStatus::disabled(),
+            reconnect_tx: None,
+            recorder: None,
+            terminal: terminal.clone(),
+        };
+
+        self.tabs.push(WorkspaceTab {
+            id: tab_id.clone(),
+            title,
+            subtitle,
+            layout: PaneNode::leaf(pane_id.clone()),
+            panes: vec![pane],
+            focused_pane_id: pane_id,
+            broadcast: BroadcastState::default(),
+            files_open: false,
+            files_panel,
+            docker_open: false,
+            docker_panel,
+            _docker_sub: docker_sub,
+        });
+        self.active_tab_id = Some(tab_id.clone());
+        cx.notify();
+
+        let term_weak = terminal.downgrade();
+        cx.spawn(async move |_this, cx| {
+            let mut prev_ts = 0.0f64;
+            for (ts, bytes) in events {
+                let delta = (ts - prev_ts).clamp(0.0, 1.5);
+                prev_ts = ts;
+                if delta >= 0.005 {
+                    cx.background_executor()
+                        .timer(Duration::from_secs_f64(delta))
+                        .await;
+                }
+                let ok = term_weak
+                    .update(cx, |tv, cx| {
+                        let _ = tv.feed_bytes(&bytes, cx);
+                    })
+                    .is_ok();
+                if !ok {
+                    return;
+                }
+            }
+            let _ = term_weak.update(cx, |tv, cx| {
+                tv.feed_status_line(
+                    "\r\n\x1b[38;5;108m■ Replay finished. Close this tab when done.\x1b[0m\r\n",
+                    cx,
+                );
+            });
+        })
+        .detach();
+    }
+
+    pub fn play_recording_with_asciinema(
+        &mut self,
+        path: PathBuf,
+        title: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.asciinema_version.is_none() {
+            self.banner_error = Some(
+                "`asciinema` command is not installed on PATH. Use built-in Replay or install asciinema first.".into(),
+            );
+            cx.notify();
+            return;
+        }
+        self.open_local_shell_tab(None, None, Some(format!("asciinema: {title}")), window, cx);
+        let escaped = path.to_string_lossy().replace('\'', "'\\''");
+        let cmd = if cfg!(windows) {
+            format!("asciinema play \"{}\"\r\n", path.display())
+        } else {
+            format!("asciinema play '{escaped}'\n")
+        };
+        if let Some(tab) = self.tabs.last()
+            && let Some(pane) = tab.focused_pane()
+        {
+            pane.terminal.read(cx).send_bytes(cmd.into_bytes());
+        }
+    }
+
     pub fn toggle_focused_pane_recording(
         &mut self,
         tab_id: &str,
@@ -542,10 +714,11 @@ impl TermivexApp {
             match rec.stop() {
                 Ok(summary) => {
                     self.banner_info = Some(format!(
-                        "Saved session recording to {} ({} events)",
+                        "Saved session recording to {} ({} events) — view in Recordings tab.",
                         summary.path.display(),
                         summary.event_count
                     ));
+                    self.refresh_recordings(cx);
                 }
                 Err(e) => {
                     self.banner_error = Some(format!("Failed to finalize recording: {e}"));
@@ -1079,7 +1252,9 @@ impl TermivexApp {
                                 }
                             }
                             TabKind::SshConfig { .. } => true,
-                            TabKind::Local { .. } | TabKind::ContainerExec { .. } => false,
+                            TabKind::Local { .. }
+                            | TabKind::ContainerExec { .. }
+                            | TabKind::Replay { .. } => false,
                         };
 
                     if should_reconnect {
@@ -1167,7 +1342,9 @@ impl TermivexApp {
                 let hid = match &pane.kind {
                     TabKind::Ssh { host_id } => Some(host_id.clone()),
                     TabKind::SshConfig { alias } => Some(format!("sshcfg:{alias}")),
-                    TabKind::Local { .. } | TabKind::ContainerExec { .. } => None,
+                    TabKind::Local { .. }
+                    | TabKind::ContainerExec { .. }
+                    | TabKind::Replay { .. } => None,
                 };
                 let title_for_docker = pane.title.clone();
                 term.update(cx, |tv, cx| tv.focus(window, cx));
@@ -1271,7 +1448,7 @@ impl TermivexApp {
                     cx,
                 );
             }
-            TabKind::ContainerExec { .. } => {
+            TabKind::ContainerExec { .. } | TabKind::Replay { .. } => {
                 self.split_pane_with_local(tab_id, axis, None, None, None, window, cx);
             }
         }
@@ -1458,7 +1635,9 @@ impl TermivexApp {
                                 let hid = match &pane.kind {
                                     TabKind::Ssh { host_id } => Some(host_id.clone()),
                                     TabKind::SshConfig { alias } => Some(format!("sshcfg:{alias}")),
-                                    TabKind::Local { .. } | TabKind::ContainerExec { .. } => None,
+                                    TabKind::Local { .. }
+                                    | TabKind::ContainerExec { .. }
+                                    | TabKind::Replay { .. } => None,
                                 };
                                 pane.terminal
                                     .update(cx, |t, cx| t.set_session_id(sid.clone(), cx));
@@ -1516,14 +1695,16 @@ impl TermivexApp {
         }
 
         let mut next_focus_term: Option<Entity<TerminalView>> = None;
+        let mut saved_recording = false;
         if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
             if let Some(pos) = tab.panes.iter().position(|p| p.id == pane_id) {
                 let removed = tab.panes.remove(pos);
                 if let Some(rec) = removed.recorder
                     && let Ok(summary) = rec.stop()
                 {
+                    saved_recording = true;
                     self.banner_info = Some(format!(
-                        "Saved session recording to {} ({} events)",
+                        "Saved session recording to {} ({} events) — view in Recordings tab.",
                         summary.path.display(),
                         summary.event_count
                     ));
@@ -1555,13 +1736,19 @@ impl TermivexApp {
                         let hid = match &p.kind {
                             TabKind::Ssh { host_id } => Some(host_id.clone()),
                             TabKind::SshConfig { alias } => Some(format!("sshcfg:{alias}")),
-                            TabKind::Local { .. } | TabKind::ContainerExec { .. } => None,
+                            TabKind::Local { .. }
+                            | TabKind::ContainerExec { .. }
+                            | TabKind::Replay { .. } => None,
                         };
                         tab.files_panel.update(cx, |fp, _| fp.set_session(sid, hid));
                     }
                 }
             }
             tab.sync_broadcast_sinks(cx);
+        }
+
+        if saved_recording {
+            self.refresh_recordings(cx);
         }
 
         if let (Some(win), Some(term)) = (window, next_focus_term) {
@@ -2139,7 +2326,9 @@ impl TermivexApp {
         let host_id = match &pane.kind {
             TabKind::Ssh { host_id } => host_id.clone(),
             TabKind::SshConfig { alias } => format!("sshcfg:{alias}"),
-            TabKind::Local { .. } | TabKind::ContainerExec { .. } => return,
+            TabKind::Local { .. } | TabKind::ContainerExec { .. } | TabKind::Replay { .. } => {
+                return;
+            }
         };
 
         if let Some(prev_tx) = pane.reconnect_tx.take() {
@@ -2250,7 +2439,9 @@ impl TermivexApp {
                                         TabKind::SshConfig { alias } => {
                                             Some(format!("sshcfg:{alias}"))
                                         }
-                                        TabKind::Local { .. } | TabKind::ContainerExec { .. } => {
+                                        TabKind::Local { .. }
+                                        | TabKind::ContainerExec { .. }
+                                        | TabKind::Replay { .. } => {
                                             None
                                         }
                                     };
@@ -2382,12 +2573,14 @@ impl TermivexApp {
     pub fn force_close_tab(&mut self, tab_id: String, cx: &mut Context<Self>) {
         if let Some(pos) = self.tabs.iter().position(|t| t.id == tab_id) {
             let removed = self.tabs.remove(pos);
+            let mut saved_any_recording = false;
             for pane in removed.panes {
                 if let Some(rec) = pane.recorder
                     && let Ok(summary) = rec.stop()
                 {
+                    saved_any_recording = true;
                     self.banner_info = Some(format!(
-                        "Saved session recording to {} ({} events)",
+                        "Saved session recording to {} ({} events) — view in Recordings tab.",
                         summary.path.display(),
                         summary.event_count
                     ));
@@ -2401,6 +2594,9 @@ impl TermivexApp {
                         let _ = core.close_terminal(&sid).await;
                     });
                 }
+            }
+            if saved_any_recording {
+                self.refresh_recordings(cx);
             }
             if self.active_tab_id.as_deref() == Some(&tab_id) {
                 self.active_tab_id = self
@@ -2443,7 +2639,7 @@ impl TermivexApp {
     }
 
     fn render_sidebar(&self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let nav_items: [(NavSection, &str, IconName, Option<usize>); 6] = [
+        let nav_items: [(NavSection, &str, IconName, Option<usize>); 7] = [
             (
                 NavSection::Hosts,
                 "Hosts",
@@ -2474,6 +2670,12 @@ impl TermivexApp {
                 "Snippets",
                 IconName::Code,
                 Some(self.snippets.len()),
+            ),
+            (
+                NavSection::Recordings,
+                "Recordings",
+                IconName::Video,
+                Some(self.recordings.len()),
             ),
         ];
 
@@ -2618,6 +2820,9 @@ impl TermivexApp {
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.active_section = sec;
                                 this.active_tab_id = None;
+                                if sec == NavSection::Recordings {
+                                    this.refresh_recordings(cx);
+                                }
                                 cx.notify();
                             }))
                             .child(
@@ -4157,6 +4362,7 @@ impl Render for TermivexApp {
                             TabKind::Local { .. } => IconName::Terminal,
                             TabKind::Ssh { .. } | TabKind::SshConfig { .. } => IconName::Server,
                             TabKind::ContainerExec { .. } => IconName::Box,
+                            TabKind::Replay { .. } => IconName::Video,
                         };
                         let pane_count = tab.panes.len();
                         let bcast_on = tab.broadcast.enabled;
@@ -4264,6 +4470,9 @@ impl Render for TermivexApp {
                     self.render_port_forward_view(window, cx).into_any_element()
                 }
                 NavSection::Snippets => self.render_snippets_view(window, cx).into_any_element(),
+                NavSection::Recordings => {
+                    self.render_recordings_view(window, cx).into_any_element()
+                }
             };
             div()
                 .flex_1()
