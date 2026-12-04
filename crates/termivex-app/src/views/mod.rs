@@ -1,3 +1,4 @@
+pub mod agent_drawer;
 pub mod agents;
 pub mod command_palette;
 pub mod hosts;

@@ -5,7 +5,8 @@
 
 use crate::TermivexApp;
 use crate::app_models::{
-    ActiveModal, AgentInstallGuideModal, AgentsSubTab, CustomAgentFormModal, InstallGuideMode,
+    ActiveModal, AgentDrawerMode, AgentInstallGuideModal, AgentsSubTab, CustomAgentFormModal,
+    InstallGuideMode,
 };
 use crate::theme::{
     self, ACCENT, ACCENT_SOFT, CANVAS, CHROME, DANGER, DANGER_SOFT, FAINT, FG, HdButtonExt as _,
@@ -42,6 +43,14 @@ impl TermivexApp {
                 let _ = this.update(cx, |this, cx| {
                     this.agent_hub_report = rep;
                     this.agent_hub_scanning = false;
+                    let avail = this.available_agent_harnesses();
+                    if !avail
+                        .iter()
+                        .any(|(id, _, _)| id == &this.agent_drawer.active_harness_id)
+                        && let Some((first_id, _, _)) = avail.first()
+                    {
+                        this.agent_drawer.active_harness_id = first_id.clone();
+                    }
                     cx.notify();
                 });
             }
@@ -136,6 +145,12 @@ impl TermivexApp {
 
     pub fn trigger_agent_kill_switch(&mut self, cx: &mut Context<Self>) {
         let revoked = self.core.broker.kill_switch();
+        self.cancel_active_agent_chat_turn(cx);
+        self.agent_drawer.broker_session_id = None;
+        self.agent_drawer.broker_token = None;
+        if let Some(tui) = self.agent_drawer.tui.take() {
+            let _ = self.core.pty.close(&tui.pty_session_id);
+        }
         if matches!(self.modal, Some(ActiveModal::AgentApproval(_))) {
             self.modal = None;
         }
@@ -524,16 +539,20 @@ impl TermivexApp {
                                         )))
                                         .primary()
                                         .hd_compact()
-                                        .icon(Icon::new(IconName::Play))
-                                        .label("Launch")
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.open_agent_harness_shell_tab(
-                                                name_launch.clone(),
-                                                bin_launch.clone(),
-                                                window,
-                                                cx,
-                                            );
-                                        })),
+                                        .icon(Icon::new(IconName::Bot))
+                                        .label("Open Chat")
+                                        .on_click({
+                                            let cid = format!("custom:{}", ca.id);
+                                            cx.listener(move |this, _, window, cx| {
+                                                let _ = (&name_launch, &bin_launch);
+                                                this.open_agent_in_drawer(
+                                                    cid.clone(),
+                                                    AgentDrawerMode::Chat,
+                                                    window,
+                                                    cx,
+                                                );
+                                            })
+                                        }),
                                     )
                                     .child(
                                         Button::new(SharedString::from(format!(
@@ -582,18 +601,8 @@ impl TermivexApp {
         let id_guide = h.spec.id.clone();
         let id_update = h.spec.id.clone();
         let id_uninst = h.spec.id.clone();
-        let launch_name = h.spec.name.clone();
-        let launch_bin = h
-            .binary_path
-            .as_ref()
-            .map(|p| p.to_string_lossy().to_string())
-            .unwrap_or_else(|| {
-                h.spec
-                    .binaries
-                    .first()
-                    .cloned()
-                    .unwrap_or_else(|| h.spec.id.clone())
-            });
+        let id_chat = h.spec.id.clone();
+        let id_tui = h.spec.id.clone();
 
         div()
             .w_full()
@@ -616,7 +625,7 @@ impl TermivexApp {
                     .flex()
                     .flex_col()
                     .gap_2()
-                    // Title row + Status pill
+                    // Title row + Vector Brand Logo + Status pill
                     .child(
                         div()
                             .flex()
@@ -629,42 +638,51 @@ impl TermivexApp {
                                     .flex()
                                     .flex_row()
                                     .items_center()
-                                    .gap_2()
+                                    .gap_2p5()
                                     .min_w_0()
+                                    .child(theme::harness_logo_badge(&h.spec.id, 34.0))
                                     .child(
                                         div()
-                                            .text_sm()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(theme::c(FG))
-                                            .truncate()
-                                            .child(h.spec.name.clone()),
-                                    )
-                                    .when(h.spec.open_source, |d| {
-                                        d.child(
-                                            div()
-                                                .px_1p5()
-                                                .py_0p5()
-                                                .rounded_sm()
-                                                .bg(theme::hsla(OK).opacity(0.14))
-                                                .text_xs()
-                                                .text_color(theme::c(OK_SOFT))
-                                                .flex_shrink_0()
-                                                .child(h.spec.license.clone()),
-                                        )
-                                    })
-                                    .when(!h.spec.open_source, |d| {
-                                        d.child(
-                                            div()
-                                                .px_1p5()
-                                                .py_0p5()
-                                                .rounded_sm()
-                                                .bg(theme::c(CHROME))
-                                                .text_xs()
-                                                .text_color(theme::c(MUTED))
-                                                .flex_shrink_0()
-                                                .child(h.spec.license.clone()),
-                                        )
-                                    }),
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .min_w_0()
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(theme::c(FG))
+                                                    .truncate()
+                                                    .child(h.spec.name.clone()),
+                                            )
+                                            .when(h.spec.open_source, |d| {
+                                                d.child(
+                                                    div()
+                                                        .px_1p5()
+                                                        .py_0p5()
+                                                        .rounded_sm()
+                                                        .bg(theme::hsla(OK).opacity(0.14))
+                                                        .text_xs()
+                                                        .text_color(theme::c(OK_SOFT))
+                                                        .flex_shrink_0()
+                                                        .child(h.spec.license.clone()),
+                                                )
+                                            })
+                                            .when(!h.spec.open_source, |d| {
+                                                d.child(
+                                                    div()
+                                                        .px_1p5()
+                                                        .py_0p5()
+                                                        .rounded_sm()
+                                                        .bg(theme::c(CHROME))
+                                                        .text_xs()
+                                                        .text_color(theme::c(MUTED))
+                                                        .flex_shrink_0()
+                                                        .child(h.spec.license.clone()),
+                                                )
+                                            }),
+                                    ),
                             )
                             .child(
                                 div()
@@ -761,12 +779,27 @@ impl TermivexApp {
                             Button::new(SharedString::from(format!("h-launch-{}", h.spec.id)))
                                 .primary()
                                 .hd_compact()
-                                .icon(Icon::new(IconName::Play))
-                                .label("Launch Tab")
+                                .icon(Icon::new(IconName::Bot))
+                                .label("Open Chat")
                                 .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.open_agent_harness_shell_tab(
-                                        launch_name.clone(),
-                                        launch_bin.clone(),
+                                    this.open_agent_in_drawer(
+                                        id_chat.clone(),
+                                        AgentDrawerMode::Chat,
+                                        window,
+                                        cx,
+                                    );
+                                })),
+                        )
+                        .child(
+                            Button::new(SharedString::from(format!("h-tui-{}", h.spec.id)))
+                                .hd_surface()
+                                .hd_compact()
+                                .icon(Icon::new(IconName::Terminal))
+                                .label("TUI")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.open_agent_in_drawer(
+                                        id_tui.clone(),
+                                        AgentDrawerMode::Tui,
                                         window,
                                         cx,
                                     );
@@ -774,7 +807,7 @@ impl TermivexApp {
                         )
                         .child(
                             Button::new(SharedString::from(format!("h-upd-{}", h.spec.id)))
-                                .hd_surface()
+                                .hd_outline()
                                 .hd_compact()
                                 .label("Update")
                                 .on_click(cx.listener(move |this, _, _, cx| {

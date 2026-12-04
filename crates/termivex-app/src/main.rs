@@ -9,17 +9,17 @@ mod theme;
 mod views;
 
 use app_models::{
-    ActiveModal, AgentsSubTab, AuthPromptModal, ConfirmBroadcastModal, ConfirmRecordingModal,
-    HostFormModal, NavSection, PaneServerStatus, ReconnectSignal, SftpUiState,
-    SplitHostPickerModal, TabKind, TabStatus, TerminalPane, UnsavedCloseModal, UpdaterUiState,
-    VaultTransferMode, WorkspaceTab,
+    ActiveModal, AgentDrawerMode, AgentDrawerState, AgentsSubTab, AuthPromptModal,
+    ConfirmBroadcastModal, ConfirmRecordingModal, HostFormModal, NavSection, PaneServerStatus,
+    ReconnectSignal, SftpUiState, SplitHostPickerModal, TabKind, TabStatus, TerminalPane,
+    UnsavedCloseModal, UpdaterUiState, VaultTransferMode, WorkspaceTab,
 };
 use assets::TermivexAssets;
 use docker_panel::{DockerExecRequest, DockerPanelView};
 use files_panel::FilesPanelView;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::InputState;
+use gpui_kit::component::input::{InputState, TextareaState};
 use gpui_kit::component::resizable::{h_resizable, resizable_panel, v_resizable};
 use gpui_kit::component::{Icon, Sizable as _, TitleBar};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -108,6 +108,7 @@ pub struct TermivexApp {
     pub agent_bulk_tag_input: Entity<InputState>,
     pub agent_bulk_level: AgentAccessLevel,
     pub tab_agent_sessions: HashMap<String, String>,
+    pub agent_drawer: AgentDrawerState,
     pub updater_state: UpdaterUiState,
     pub agent_status: AgentStatus,
     pub sync_session_passphrase: Option<String>,
@@ -136,6 +137,10 @@ impl TermivexApp {
         });
         let agent_bulk_tag_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("e.g. staging, web"));
+        let agent_drawer_composer = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .placeholder("Ask your agent anything… (uses your local CLI + tvx broker)")
+        });
         let local_listing =
             sftp_manager::list_local_dir(None).unwrap_or(sftp_manager::DirListResponse {
                 current_path: sftp_manager::get_default_local_dir(),
@@ -179,6 +184,18 @@ impl TermivexApp {
             {
                 app.update(cx, |this, cx| {
                     this.trigger_agent_kill_switch(cx);
+                });
+                cx.stop_propagation();
+                return;
+            }
+
+            // Toggle Right Agent Sidebar (Ctrl+Shift+A / Cmd+Shift+A)
+            if (ctrl && shift && ks.key.eq_ignore_ascii_case("a"))
+                || (cmd && shift && ks.key.eq_ignore_ascii_case("a"))
+            {
+                app.update(cx, |this, cx| {
+                    this.agent_drawer.open = !this.agent_drawer.open;
+                    cx.notify();
                 });
                 cx.stop_propagation();
                 return;
@@ -360,6 +377,18 @@ impl TermivexApp {
             agent_bulk_tag_input,
             agent_bulk_level: AgentAccessLevel::ReadOnly,
             tab_agent_sessions: HashMap::new(),
+            agent_drawer: AgentDrawerState {
+                open: false,
+                wide: false,
+                mode: AgentDrawerMode::Chat,
+                active_harness_id: "claude-code".into(),
+                threads: HashMap::new(),
+                composer: agent_drawer_composer,
+                broker_session_id: None,
+                broker_token: None,
+                active_cancel_tx: None,
+                tui: None,
+            },
             updater_state: UpdaterUiState::Idle,
             agent_status: AgentStatus::default(),
             sync_session_passphrase: None,
@@ -1548,6 +1577,14 @@ impl TermivexApp {
     fn handle_core_event(&mut self, event: CoreEvent, cx: &mut Context<Self>) {
         match event {
             CoreEvent::TerminalOutput(payload) => {
+                if let Some(tui) = &self.agent_drawer.tui
+                    && tui.pty_session_id == payload.session_id
+                {
+                    let _ = tui
+                        .terminal
+                        .update(cx, |term, cx| term.feed_bytes(&payload.raw_bytes, cx));
+                    return;
+                }
                 for tab in &mut self.tabs {
                     let focused_id = tab.focused_pane_id.clone();
                     let files_open = tab.files_open;
@@ -1571,6 +1608,15 @@ impl TermivexApp {
                 }
             }
             CoreEvent::TerminalExit(payload) => {
+                if let Some(tui) = &self.agent_drawer.tui
+                    && tui.pty_session_id == payload.session_id
+                {
+                    if let Some(old) = self.agent_drawer.tui.take() {
+                        self.core.broker.revoke_session(&old.broker_session_id);
+                    }
+                    self.refresh_agent_broker_state(cx);
+                    return;
+                }
                 let matching = self.tabs.iter().find_map(|t| {
                     t.panes
                         .iter()
@@ -4831,22 +4877,82 @@ impl Render for TermivexApp {
                                 this.open_local_shell_tab(None, None, None, window, cx);
                             })),
                     )
-                    // Global Agent Kill Switch button whenever any agent session is active
-                    .when(self.core.broker.active_session_count() > 0, |d| {
-                        let n = self.core.broker.active_session_count();
-                        d.child(
-                            div().ml_auto().flex_shrink_0().child(
-                                Button::new("top-agent-kill-switch")
-                                    .danger()
-                                    .hd_compact()
-                                    .icon(Icon::new(IconName::OctagonX))
-                                    .label(format!("Kill Agents ({n})"))
+                    // Right-aligned titlebar controls: Kill Agents (when active) + Right Agent Sidebar toggle
+                    .child(
+                        div()
+                            .ml_auto()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_1p5()
+                            .flex_shrink_0()
+                            .when(self.core.broker.active_session_count() > 0, |d| {
+                                let n = self.core.broker.active_session_count();
+                                d.child(
+                                    Button::new("top-agent-kill-switch")
+                                        .danger()
+                                        .hd_compact()
+                                        .icon(Icon::new(IconName::OctagonX))
+                                        .label(format!("Kill Agents ({n})"))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.trigger_agent_kill_switch(cx);
+                                        })),
+                                )
+                            })
+                            .child({
+                                let drawer_open = self.agent_drawer.open;
+                                let any_streaming =
+                                    self.agent_drawer.threads.values().any(|t| t.streaming);
+                                let active_hid = self.agent_drawer.active_harness_id.clone();
+                                div()
+                                    .id("top-toggle-agent-drawer")
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .h(px(28.))
+                                    .px_2p5()
+                                    .rounded_lg()
+                                    .border_1()
+                                    .border_color(if drawer_open {
+                                        theme::hsla(theme::ACCENT).opacity(0.6)
+                                    } else {
+                                        theme::hsla(theme::LINE)
+                                    })
+                                    .bg(if drawer_open {
+                                        theme::hsla(theme::ACCENT).opacity(0.16)
+                                    } else {
+                                        theme::hsla(theme::SURFACE)
+                                    })
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(if drawer_open {
+                                        theme::c(theme::FG)
+                                    } else {
+                                        theme::c(theme::SOFT)
+                                    })
+                                    .hover(|d| {
+                                        d.bg(theme::c(theme::RAISED))
+                                            .text_color(theme::c(theme::FG))
+                                    })
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.trigger_agent_kill_switch(cx);
-                                    })),
-                            ),
-                        )
-                    }),
+                                        this.agent_drawer.open = !this.agent_drawer.open;
+                                        cx.notify();
+                                    }))
+                                    .child(theme::harness_logo(&active_hid, 14.0))
+                                    .child("Agent")
+                                    .when(any_streaming, |d| {
+                                        d.child(
+                                            div()
+                                                .w(px(6.))
+                                                .h(px(6.))
+                                                .rounded_full()
+                                                .bg(theme::c(theme::WARN)),
+                                        )
+                                    })
+                            }),
+                    ),
             );
 
         let main_body: AnyElement = if let Some(idx) = active_tab_index {
@@ -4947,7 +5053,28 @@ impl Render for TermivexApp {
                         ),
                 )
             })
-            .child(main_body)
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .flex()
+                    .flex_row()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .flex()
+                            .flex_col()
+                            .overflow_hidden()
+                            .child(main_body),
+                    )
+                    .when(self.agent_drawer.open, |d| {
+                        d.child(self.render_agent_drawer(window, cx))
+                    }),
+            )
             .children(self.render_active_modal(window, cx))
     }
 }

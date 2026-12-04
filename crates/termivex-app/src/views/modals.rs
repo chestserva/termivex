@@ -4591,26 +4591,39 @@ impl TermivexApp {
                                     .flex_1()
                                     .min_w_0()
                                     .flex()
-                                    .flex_col()
-                                    .gap_0p5()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_3()
+                                    .child(theme::harness_logo_badge(&h.spec.id, 34.0))
                                     .child(
                                         div()
-                                            .text_base()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(theme::c(FG))
-                                            .child(format!("{title_prefix} · {}", h.spec.name)),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(theme::c(MUTED))
-                                            .truncate()
-                                            .child(format!(
-                                                "OS: {} · Verified {} · Source: {}",
-                                                self.agent_hub_report.os,
-                                                h.spec.verified_at,
-                                                h.spec.docs
-                                            )),
+                                            .flex_1()
+                                            .min_w_0()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_0p5()
+                                            .child(
+                                                div()
+                                                    .text_base()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(theme::c(FG))
+                                                    .child(format!(
+                                                        "{title_prefix} · {}",
+                                                        h.spec.name
+                                                    )),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(theme::c(MUTED))
+                                                    .truncate()
+                                                    .child(format!(
+                                                        "OS: {} · Verified {} · Source: {}",
+                                                        self.agent_hub_report.os,
+                                                        h.spec.verified_at,
+                                                        h.spec.docs
+                                                    )),
+                                            ),
                                     ),
                             )
                             .child(

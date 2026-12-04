@@ -520,3 +520,68 @@ pub struct SftpUiState {
     pub new_dir_input: Entity<InputState>,
     pub host_search_input: Entity<InputState>,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentDrawerMode {
+    Chat,
+    Tui,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AgentChatRole {
+    User,
+    Assistant,
+    Error,
+}
+
+#[derive(Debug, Clone)]
+pub struct AgentChatToolCall {
+    pub id: String,
+    pub name: String,
+    pub summary: String,
+    pub output_preview: String,
+    pub running: bool,
+    pub is_error: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct AgentChatMessage {
+    pub id: String,
+    pub role: AgentChatRole,
+    pub harness_id: String,
+    pub model: Option<String>,
+    pub text: String,
+    pub thinking: String,
+    pub tools: Vec<AgentChatToolCall>,
+    pub streaming: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct AgentChatThread {
+    pub resume_session_id: Option<String>,
+    pub model: Option<String>,
+    pub messages: Vec<AgentChatMessage>,
+    pub streaming: bool,
+}
+
+pub struct AgentDrawerTui {
+    pub harness_id: String,
+    pub harness_name: String,
+    pub binary_path: String,
+    pub pty_session_id: String,
+    pub broker_session_id: String,
+    pub terminal: Entity<TerminalView>,
+}
+
+pub struct AgentDrawerState {
+    pub open: bool,
+    pub wide: bool,
+    pub mode: AgentDrawerMode,
+    pub active_harness_id: String,
+    pub threads: std::collections::HashMap<String, AgentChatThread>,
+    pub composer: Entity<TextareaState>,
+    pub broker_session_id: Option<String>,
+    pub broker_token: Option<String>,
+    pub active_cancel_tx: Option<tokio::sync::oneshot::Sender<()>>,
+    pub tui: Option<AgentDrawerTui>,
+}
