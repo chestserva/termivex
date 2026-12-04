@@ -597,6 +597,7 @@ impl TermivexApp {
                 active_thread_id: initial_thread_id,
                 chat_scroll_handle: ScrollHandle::new(),
                 copied_message_id: None,
+                copied_code_key: None,
                 expanded_activity_msgs: HashSet::new(),
                 composer: agent_drawer_composer,
                 broker_session_id: None,

@@ -637,6 +637,8 @@ pub struct AgentDrawerState {
     pub active_thread_id: Option<String>,
     pub chat_scroll_handle: ScrollHandle,
     pub copied_message_id: Option<String>,
+    /// `<message id>:<code hash>` of the code block whose copy button shows a check mark.
+    pub copied_code_key: Option<String>,
     pub expanded_activity_msgs: HashSet<String>,
     pub composer: Entity<TextareaState>,
     pub broker_session_id: Option<String>,

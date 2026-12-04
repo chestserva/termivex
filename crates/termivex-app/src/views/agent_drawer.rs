@@ -399,6 +399,30 @@ impl TermivexApp {
         .detach();
     }
 
+    /// Copy a Markdown code block and flip its button to a check mark for 1.8 s.
+    pub fn copy_code_block_with_feedback(
+        &mut self,
+        key: String,
+        code: String,
+        cx: &mut Context<Self>,
+    ) {
+        let _ = write_clipboard_text(code);
+        self.agent_drawer.copied_code_key = Some(key.clone());
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(1800))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.agent_drawer.copied_code_key.as_deref() == Some(key.as_str()) {
+                    this.agent_drawer.copied_code_key = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     pub fn submit_agent_drawer_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let raw = self.agent_drawer.composer.read(cx).value().to_string();
         let prompt = raw.trim().to_string();
@@ -4760,6 +4784,9 @@ impl TermivexApp {
                             .font_family(theme::mono_font())
                             .text_size(px(13.));
                         let md_style = TextViewStyle::default().code_block(code_card);
+                        let app_handle = cx.entity().downgrade();
+                        let copied_code_key = self.agent_drawer.copied_code_key.clone();
+                        let code_msg_id = msg.id.clone();
                         d.child(
                             div()
                                 .w_full()
@@ -4777,8 +4804,12 @@ impl TermivexApp {
                                     .style(md_style)
                                     .inline_code_style(inline_code)
                                     .code_block_actions(
-                                        |block, _window, _cx| {
+                                        move |block, _window, _cx| {
                                             let code = block.code().to_string();
+                                            let key = code_block_copy_key(&code_msg_id, &code);
+                                            let is_copied =
+                                                copied_code_key.as_deref() == Some(key.as_str());
+                                            let app_handle = app_handle.clone();
                                             let lang = block
                                                 .lang()
                                                 .map(|l| l.to_string())
@@ -4817,14 +4848,26 @@ impl TermivexApp {
                                                         .justify_center()
                                                         .cursor_pointer()
                                                         .hover(|h| h.bg(theme::c(RAISED)))
-                                                        .on_click(move |_, _, _| {
-                                                            let _ =
-                                                                write_clipboard_text(code.clone());
+                                                        .on_click(move |_, _, cx| {
+                                                            let _ = app_handle.update(
+                                                                cx,
+                                                                |this, cx| {
+                                                                    this.copy_code_block_with_feedback(
+                                                                        key.clone(),
+                                                                        code.clone(),
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            );
                                                         })
                                                         .child(theme::icon(
-                                                            IconName::Copy,
+                                                            if is_copied {
+                                                                IconName::Check
+                                                            } else {
+                                                                IconName::Copy
+                                                            },
                                                             12.0,
-                                                            SOFT,
+                                                            if is_copied { OK_SOFT } else { SOFT },
                                                         )),
                                                 )
                                         },
@@ -5071,6 +5114,14 @@ fn summarize_tool_activity(
 }
 
 /// GPU-rendered Orca-style circular progress ring for the composer Context Window button.
+/// Stable per-message key for a code block's copy feedback.
+fn code_block_copy_key(msg_id: &str, code: &str) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    code.hash(&mut h);
+    format!("{msg_id}:{:x}", h.finish())
+}
+
 fn render_context_ring(ctx_pct: u64, has_usage: bool) -> AnyElement {
     let track_color = theme::hsla(MUTED).opacity(0.34);
     let fill_color = if ctx_pct >= 80 {
