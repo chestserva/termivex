@@ -5370,6 +5370,13 @@ impl Render for TermivexApp {
 }
 
 fn main() {
+    // Drop another agent host's session identity (e.g. Orca hook ports/tokens inherited when
+    // Termivex is launched from an Orca terminal) so harnesses, probes and PTY shells that
+    // Termivex spawns don't report to that host. Must run before any thread is spawned.
+    for key in termivex_core::agent::host_env::foreign_agent_host_vars() {
+        // SAFETY: first statement of `main`, still single-threaded.
+        unsafe { std::env::remove_var(&key) };
+    }
     let cli_args: Vec<String> = std::env::args().skip(1).collect();
     let startup_action = match parse_cli_args(&cli_args) {
         Ok(CliCommand::Help) => {

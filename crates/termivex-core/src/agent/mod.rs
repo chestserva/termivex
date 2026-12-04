@@ -8,6 +8,7 @@ pub mod acp_registry;
 pub mod broker;
 pub mod chat;
 pub mod commands;
+pub mod host_env;
 pub mod hub;
 pub mod manifest;
 pub mod mcp_server;
