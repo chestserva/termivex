@@ -453,6 +453,7 @@ pub fn execute_import(
             multiplexer_session: None,
             status_bar_enabled: true,
             status_poll_secs: None,
+            forward_agent: false,
         };
 
         match db.save_host(input) {

@@ -5,12 +5,16 @@ use crate::events::{
     SessionNoticePayload, TerminalExitPayload, TerminalOutputPayload,
 };
 use crate::reconnect::{DEFAULT_KEEPALIVE_SECS, KEEPALIVE_MAX_MISSED, MultiplexerKind};
+use crate::ssh_agent::{
+    FIDO2_AGENT_GUIDANCE, authenticate_with_agent, looks_like_fido2_key_file,
+    spawn_agent_forward_bridge,
+};
 use crate::utf8_stream::Utf8Stream;
 use russh::client::{self, AuthResult, Config, Handle, KeyboardInteractiveAuthResponse};
 use russh::keys::{
     PrivateKeyWithHashAlg, PublicKeyOrCertificate, decode_secret_key, ssh_key::HashAlg,
 };
-use russh::{ChannelMsg, ChannelWriteHalf, Disconnect, MethodKind};
+use russh::{ChannelMsg, ChannelOpenFailure, ChannelWriteHalf, Disconnect, MethodKind};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -23,6 +27,7 @@ pub struct ClientHandler {
     port: u16,
     db: Arc<VaultDb>,
     verifier: Arc<dyn HostKeyVerifier>,
+    allow_agent_forwarding: bool,
 }
 
 impl ClientHandler {
@@ -37,7 +42,13 @@ impl ClientHandler {
             port,
             db,
             verifier,
+            allow_agent_forwarding: false,
         }
+    }
+
+    pub fn with_agent_forwarding(mut self, allow: bool) -> Self {
+        self.allow_agent_forwarding = allow;
+        self
     }
 }
 
@@ -109,6 +120,23 @@ impl client::Handler for ClientHandler {
                 }
             }
         }
+    }
+
+    async fn server_channel_open_agent_forward(
+        &mut self,
+        channel: russh::Channel<client::Msg>,
+        reply: client::ChannelOpenHandle,
+        _session: &mut client::Session,
+    ) -> Result<(), Self::Error> {
+        if self.allow_agent_forwarding {
+            reply.accept().await;
+            spawn_agent_forward_bridge(channel);
+        } else {
+            reply
+                .reject(ChannelOpenFailure::AdministrativelyProhibited)
+                .await;
+        }
+        Ok(())
     }
 }
 
@@ -209,6 +237,7 @@ impl SshManager {
             Some(host_id.to_string()),
             mux,
             Some(host.label.clone()),
+            host.forward_agent,
         )
         .await
     }
@@ -272,6 +301,7 @@ impl SshManager {
             Some(format!("sshcfg:{host_alias}")),
             None,
             Some(host_alias.to_string()),
+            false,
         )
         .await
     }
@@ -329,6 +359,7 @@ impl SshManager {
         host_id: Option<String>,
         multiplexer: Option<(MultiplexerKind, Option<String>)>,
         host_display: Option<String>,
+        forward_agent: bool,
     ) -> AppResult<String> {
         let mut attach_exec_cmd: Option<String> = None;
         let mut missing_mux_notice: Option<String> = None;
@@ -364,6 +395,10 @@ impl SshManager {
             )
             .await
             .map_err(|e| AppError::Ssh(format!("Failed to request PTY: {e}")))?;
+
+        if forward_agent {
+            let _ = channel.agent_forward(true).await;
+        }
 
         if let Some(exec_cmd) = attach_exec_cmd {
             channel
@@ -884,7 +919,8 @@ pub async fn connect_and_authenticate_with_prompter(
         first_hop.port,
         db.clone(),
         verifier.clone(),
-    );
+    )
+    .with_agent_forwarding(chain.len() == 1 && first_hop.forward_agent);
     let mut current_handle = if let Some(ref proxy_cmd) = first_hop.proxy_command
         && !proxy_cmd.trim().is_empty()
     {
@@ -923,7 +959,9 @@ pub async fn connect_and_authenticate_with_prompter(
 
     authenticate_single_hop(&mut current_handle, &db, first_hop, prompter.as_ref()).await?;
 
-    for next_hop in chain.iter().skip(1) {
+    let total_hops = chain.len();
+    for (idx, next_hop) in chain.iter().enumerate().skip(1) {
+        let is_final_hop = idx + 1 == total_hops;
         let jump_channel = current_handle
             .channel_open_direct_tcpip(&next_hop.address, next_hop.port as u32, "127.0.0.1", 22)
             .await
@@ -940,7 +978,8 @@ pub async fn connect_and_authenticate_with_prompter(
             next_hop.port,
             db.clone(),
             verifier.clone(),
-        );
+        )
+        .with_agent_forwarding(is_final_hop && next_hop.forward_agent);
         let mut next_handle = client::connect_stream(ssh_config.clone(), stream, next_handler)
             .await
             .map_err(|e| {
@@ -1217,6 +1256,11 @@ pub async fn connect_and_authenticate_ssh_config_with_prompter(
         }
     }
 
+    // Try local SSH Agent first (matches OpenSSH order and supports 1Password / Bitwarden / FIDO2)
+    if let Ok(true) = authenticate_with_agent(&mut handle, &username).await {
+        return Ok(handle);
+    }
+
     let best_hash = handle
         .best_supported_rsa_hash()
         .await
@@ -1238,6 +1282,10 @@ pub async fn connect_and_authenticate_ssh_config_with_prompter(
                 continue;
             }
         };
+        if looks_like_fido2_key_file(&pem) {
+            last_err = Some(FIDO2_AGENT_GUIDANCE.into());
+            continue;
+        }
         let key_pair = match decode_secret_key(pem.trim(), None) {
             Ok(kp) => kp,
             Err(_) => {
@@ -1314,6 +1362,15 @@ async fn authenticate_single_hop<H: client::Handler>(
     prompter: &dyn AuthPrompter,
 ) -> AppResult<()> {
     let auth_res = match hop.auth_method.as_str() {
+        "agent" => {
+            if authenticate_with_agent(handle, &hop.username).await? {
+                return Ok(());
+            }
+            return Err(AppError::Ssh(format!(
+                "SSH agent authentication failed for '{}': none of the loaded agent keys were accepted by {}@{}",
+                hop.label, hop.username, hop.address
+            )));
+        }
         "key" => {
             let key_pair = if let Some(key_id) = hop.ssh_key_id.as_deref() {
                 let dec_key = db.get_decrypted_ssh_key(key_id)?;
@@ -1354,6 +1411,12 @@ async fn authenticate_single_hop<H: client::Handler>(
                         resolved.display()
                     ))
                 })?;
+                if looks_like_fido2_key_file(&pem) {
+                    if let Ok(true) = authenticate_with_agent(handle, &hop.username).await {
+                        return Ok(());
+                    }
+                    return Err(AppError::Ssh(FIDO2_AGENT_GUIDANCE.into()));
+                }
                 match decode_secret_key(pem.trim(), None) {
                     Ok(kp) => kp,
                     Err(_) => {

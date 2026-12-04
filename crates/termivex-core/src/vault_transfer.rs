@@ -232,6 +232,7 @@ mod tests {
                 multiplexer_session: None,
                 status_bar_enabled: true,
                 status_poll_secs: None,
+                forward_agent: false,
             })
             .unwrap();
         let host = db
@@ -256,6 +257,7 @@ mod tests {
                 multiplexer_session: Some("dev".into()),
                 status_bar_enabled: true,
                 status_poll_secs: None,
+                forward_agent: false,
             })
             .unwrap();
         db.save_port_forward(PortForwardInput {

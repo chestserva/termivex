@@ -15,6 +15,7 @@ pub mod pty_manager;
 pub mod reconnect;
 pub mod server_status;
 pub mod sftp_manager;
+pub mod ssh_agent;
 pub mod ssh_manager;
 pub mod sync;
 pub mod utf8_stream;

@@ -280,6 +280,7 @@ mod tests {
             multiplexer_session: None,
             status_bar_enabled: true,
             status_poll_secs: None,
+            forward_agent: false,
         }
     }
 
