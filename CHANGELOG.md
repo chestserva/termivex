@@ -5,6 +5,10 @@ All notable changes to **Termivex** will be documented in this file.
 ## [Unreleased]
 
 ### Added
+- **Split Panes & Broadcast Input**:
+  - Arbitrary horizontal and vertical split panes per tab with resizable dividers, per-pane focus borders, compact pane headers (status dot, title, `PROD` badge, `BCAST` toggle, close button), independent per-pane auto-reconnect overlays, and a searchable **Split Host** picker modal (Local Shell, Vault hosts, and `~/.ssh/config`).
+  - **Broadcast Input** (`Ctrl+Shift+I` / `Cmd+Shift+I`) routing typed keystrokes, snippets, and bracketed pastes simultaneously across selected panes, paired with a high-visibility `"Broadcasting to N panes"` banner, 1-click Stop button, and a **Production Safety Guard** confirmation modal whenever any `production`/`prod`-tagged host is included.
+  - Keyboard shortcuts for splitting (`Ctrl+Shift+E`/`Cmd+D` right, `Ctrl+Shift+O`/`Cmd+Shift+D` down), cycling focus (`Ctrl+Shift+]`/`[` or `Cmd+]`/`[`), closing the focused pane (`Ctrl+Shift+W`/`Cmd+W`), and toggling broadcast (`Ctrl+Shift+I`/`Cmd+Shift+I`).
 - **Auto-Reconnect & tmux / zellij Integration**:
   - Configurable per-host SSH keepalive interval (default `15s`) and cross-platform wake-from-sleep session probing.
   - Exponential backoff auto-reconnect (`1s → 30s`) with interactive passphrase and keyboard-interactive 2FA prompting (`AuthPrompt` modal), preserving existing terminal scrollback behind a non-blocking `"Reconnecting… (attempt n)"` overlay with **Retry Now** and **Cancel** buttons.

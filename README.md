@@ -36,7 +36,8 @@ There is no Electron, no WebView2/WebKitGTK, and no Node.js runtime — just a s
 - Powered by **`alacritty_terminal`** with a dedicated fixed-cell GPU canvas renderer for pixel-accurate vertical column alignment (including Nerd Font glyphs, `eza`, `starship`, `vim`, `htop`, and modern TUIs).
 - Full 256-color and truecolor support, alternate screen buffer, scrollback with jump-to-bottom indicator, and in-terminal search.
 - Smart clipboard paste (text with bracketed-paste support, files, or screenshots saved to temp PNG), `Shift+Enter` multi-line CLI input, and resize deduplication.
-- Automatic tab close on shell/SSH exit (`exit` / `Ctrl+D`) with unsaved-file protection when the Files Panel has pending edits.
+- **Split Panes & Broadcast Input**: Arbitrarily split any terminal tab horizontally or vertically with resizable dividers (`Split →`, `Split ↓`, or `Split Host` picker for local shells, Vault hosts, and `~/.ssh/config` hosts), cycle pane focus with keyboard shortcuts, and toggle **Broadcast Input** across selected panes (keystrokes and bracketed paste) with a high-visibility `"Broadcasting to N panes"` banner, per-pane `BCAST` toggles, and an explicit confirmation guard whenever a `production`/`prod`-tagged host is in the broadcast group.
+- Automatic pane/tab close on shell/SSH exit (`exit` / `Ctrl+D`) with unsaved-file protection when the Files Panel has pending edits.
 
 ### Native SSH Client (`russh`) & `~/.ssh/config` Integration
 - **One-click connect** directly from full-width Vault Host cards or your automatically discovered **`~/.ssh/config`** hosts (with `Include`, wildcard inheritance, `ProxyJump`, and `ProxyCommand` support).
@@ -68,11 +69,16 @@ There is no Electron, no WebView2/WebKitGTK, and no Node.js runtime — just a s
 | Shortcut | Action |
 | --- | --- |
 | `Ctrl+Shift+T` / `Cmd+T` | Open a new local terminal tab |
-| `Ctrl+Shift+W` / `Cmd+W` | Close active terminal tab |
+| `Ctrl+Shift+W` / `Cmd+W` | Close focused pane (or tab if single pane) |
+| `Ctrl+Shift+E` / `Cmd+D` | Split focused pane right (horizontal) |
+| `Ctrl+Shift+O` / `Cmd+Shift+D` | Split focused pane down (vertical) |
+| `Ctrl+Shift+]` / `Cmd+]` | Focus next split pane |
+| `Ctrl+Shift+[` / `Cmd+[` | Focus previous split pane |
+| `Ctrl+Shift+I` / `Cmd+Shift+I` | Toggle broadcast input across panes |
 | `Ctrl+Shift+B` / `Cmd+B` | Toggle sidebar collapse (in Vault view) |
 | `Ctrl+Shift+F` / `Cmd+F` | Toggle in-terminal search |
-| `Ctrl+Shift+C` / `Cmd+C` | Copy visible terminal screen |
-| `Ctrl+Shift+V` / `Cmd+V` | Smart paste into terminal |
+| `Ctrl+Shift+C` / `Cmd+C` | Copy selection or visible terminal screen |
+| `Ctrl+Shift+V` / `Cmd+V` | Smart paste into focused pane (or all broadcasting panes) |
 | `Shift+PageUp` / `Shift+PageDown` | Scroll terminal history |
 | `Esc` | Close active modal or dismiss notification banner |
 
