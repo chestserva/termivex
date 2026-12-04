@@ -3,6 +3,7 @@
 pub mod clipboard_manager;
 pub mod crypto;
 pub mod db;
+pub mod docker;
 pub mod error;
 pub mod events;
 pub mod files;

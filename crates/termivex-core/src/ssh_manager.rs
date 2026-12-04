@@ -117,6 +117,7 @@ struct ActiveSshSession {
     handle: Arc<tokio::sync::Mutex<Handle<ClientHandler>>>,
     host_id: Option<String>,
     user_closed: Arc<AtomicBool>,
+    disconnect_on_close: bool,
 }
 
 /// Result of running a non-interactive exec command over a separate channel of a live SSH session.
@@ -399,6 +400,7 @@ impl SshManager {
                     handle: handle_arc,
                     host_id,
                     user_closed: user_closed.clone(),
+                    disconnect_on_close: true,
                 },
             );
         }
@@ -580,6 +582,207 @@ impl SshManager {
         Ok(exec_res)
     }
 
+    /// Open an independent streaming exec channel on an existing live SSH session
+    /// (e.g. `docker logs -f --tail 200 <id>`). Dropping or sending on the returned
+    /// `oneshot::Sender<()>` immediately terminates the channel cleanly.
+    pub async fn spawn_streaming_exec(
+        &self,
+        session_id: &str,
+        command: &str,
+    ) -> AppResult<(
+        tokio::sync::mpsc::UnboundedReceiver<String>,
+        tokio::sync::oneshot::Sender<()>,
+    )> {
+        let handle = {
+            let guard = self
+                .sessions
+                .lock()
+                .map_err(|_| AppError::Ssh("SSH session table lock poisoned".into()))?;
+            guard
+                .get(session_id)
+                .map(|s| s.handle.clone())
+                .ok_or_else(|| AppError::NotFound(format!("SSH session {session_id} not found")))?
+        };
+
+        let mut ch = tokio::time::timeout(Duration::from_secs(6), async {
+            let h = handle.lock().await;
+            h.channel_open_session().await
+        })
+        .await
+        .map_err(|_| AppError::Ssh("Timed out opening SSH log stream channel".into()))?
+        .map_err(|e| AppError::Ssh(format!("Could not open SSH log stream channel: {e}")))?;
+
+        ch.exec(true, command)
+            .await
+            .map_err(|e| AppError::Ssh(format!("SSH streaming exec failed: {e}")))?;
+
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
+
+        tokio::spawn(async move {
+            let mut decoder = Utf8Stream::new();
+            let mut err_decoder = Utf8Stream::new();
+            loop {
+                tokio::select! {
+                    _ = &mut stop_rx => {
+                        let _ = ch.eof().await;
+                        let _ = ch.close().await;
+                        break;
+                    }
+                    msg = ch.wait() => {
+                        match msg {
+                            Some(ChannelMsg::Data { ref data }) => {
+                                let text = decoder.decode(data);
+                                if tx.send(text).is_err() {
+                                    let _ = ch.close().await;
+                                    break;
+                                }
+                            }
+                            Some(ChannelMsg::ExtendedData { ref data, .. }) => {
+                                let text = err_decoder.decode(data);
+                                if tx.send(text).is_err() {
+                                    let _ = ch.close().await;
+                                    break;
+                                }
+                            }
+                            Some(ChannelMsg::Close) | None => break,
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        });
+
+        Ok((rx, stop_tx))
+    }
+
+    /// Open a new interactive PTY terminal session executing `command` directly over an
+    /// existing authenticated SSH connection (e.g. `docker exec -it <id> bash/sh`).
+    /// Closing this child session only closes its channel and never disconnects the parent SSH tab.
+    pub async fn open_pty_command_on_session(
+        &self,
+        events: EventBus,
+        source_session_id: &str,
+        command: &str,
+        cols: u16,
+        rows: u16,
+        welcome_banner: Option<String>,
+    ) -> AppResult<String> {
+        let (handle_arc, host_id) = {
+            let guard = self
+                .sessions
+                .lock()
+                .map_err(|_| AppError::Ssh("SSH session table lock poisoned".into()))?;
+            guard
+                .get(source_session_id)
+                .map(|s| (s.handle.clone(), s.host_id.clone()))
+                .ok_or_else(|| {
+                    AppError::NotFound(format!("SSH session {source_session_id} not found"))
+                })?
+        };
+
+        let channel = {
+            let h = handle_arc.lock().await;
+            h.channel_open_session()
+                .await
+                .map_err(|e| AppError::Ssh(format!("Failed to open SSH PTY channel: {e}")))?
+        };
+
+        channel
+            .request_pty(
+                true,
+                "xterm-256color",
+                cols.max(20) as u32,
+                rows.max(10) as u32,
+                0,
+                0,
+                &[],
+            )
+            .await
+            .map_err(|e| AppError::Ssh(format!("Failed to request container PTY: {e}")))?;
+
+        channel
+            .exec(true, command)
+            .await
+            .map_err(|e| AppError::Ssh(format!("Failed to exec container shell: {e}")))?;
+
+        let (mut read_half, write_half) = channel.split();
+        let session_id = format!("ssh-exec-{}", Uuid::new_v4());
+        let write_half_arc = Arc::new(tokio::sync::Mutex::new(write_half));
+        let user_closed = Arc::new(AtomicBool::new(false));
+
+        if let Ok(mut guard) = self.sessions.lock() {
+            guard.insert(
+                session_id.clone(),
+                ActiveSshSession {
+                    write_half: write_half_arc,
+                    handle: handle_arc,
+                    host_id,
+                    user_closed: user_closed.clone(),
+                    disconnect_on_close: false,
+                },
+            );
+        }
+
+        let sessions_ref = self.sessions.clone();
+        let session_id_clone = session_id.clone();
+
+        tokio::spawn(async move {
+            if let Some(banner_text) = welcome_banner {
+                events.emit(CoreEvent::TerminalOutput(TerminalOutputPayload {
+                    session_id: session_id_clone.clone(),
+                    raw_bytes: banner_text.as_bytes().to_vec(),
+                    data: banner_text,
+                }));
+            }
+
+            let mut exit_code: Option<u32> = None;
+            let mut stdout_decoder = Utf8Stream::new();
+            let mut stderr_decoder = Utf8Stream::new();
+
+            while let Some(msg) = read_half.wait().await {
+                match msg {
+                    ChannelMsg::Data { ref data } => {
+                        let raw_bytes = data.to_vec();
+                        let text = stdout_decoder.decode(&raw_bytes);
+                        events.emit(CoreEvent::TerminalOutput(TerminalOutputPayload {
+                            session_id: session_id_clone.clone(),
+                            raw_bytes,
+                            data: text,
+                        }));
+                    }
+                    ChannelMsg::ExtendedData { ref data, .. } => {
+                        let raw_bytes = data.to_vec();
+                        let text = stderr_decoder.decode(&raw_bytes);
+                        events.emit(CoreEvent::TerminalOutput(TerminalOutputPayload {
+                            session_id: session_id_clone.clone(),
+                            raw_bytes,
+                            data: text,
+                        }));
+                    }
+                    ChannelMsg::ExitStatus { exit_status } => exit_code = Some(exit_status),
+                    ChannelMsg::Close => break,
+                    _ => {}
+                }
+            }
+
+            if let Ok(mut guard) = sessions_ref.lock() {
+                guard.remove(&session_id_clone);
+            }
+            events.emit(CoreEvent::TerminalExit(TerminalExitPayload {
+                session_id: session_id_clone,
+                exit_code,
+                reason: match exit_code {
+                    Some(code) => format!("Container shell exited (status {code})"),
+                    None => "Container shell closed".to_string(),
+                },
+                unexpected_disconnect: false,
+            }));
+        });
+
+        Ok(session_id)
+    }
+
     pub async fn close_session(&self, session_id: &str) -> AppResult<()> {
         let removed = self
             .sessions
@@ -593,10 +796,12 @@ impl SshManager {
                 let _ = write_guard.eof().await;
                 let _ = write_guard.close().await;
             }
-            let handle_guard = session.handle.lock().await;
-            let _ = handle_guard
-                .disconnect(Disconnect::ByApplication, "Closed by user", "en")
-                .await;
+            if session.disconnect_on_close {
+                let handle_guard = session.handle.lock().await;
+                let _ = handle_guard
+                    .disconnect(Disconnect::ByApplication, "Closed by user", "en")
+                    .await;
+            }
         }
         Ok(())
     }
