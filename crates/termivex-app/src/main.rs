@@ -4931,175 +4931,209 @@ impl Render for TermivexApp {
                     .items_center()
                     .gap_2()
                     .w_full()
+                    .h_full()
                     .min_w_0()
                     .overflow_hidden()
-                    // Home / Vault Tab
+                    // Left interactive cluster: occluded from TitleBar's `WindowControlArea::Drag`
+                    // so Windows 11 WM_NCHITTEST treats Logo, Tabs, Close buttons, and '+' as
+                    // interactive client controls (`HTCLIENT`) instead of `HTCAPTION` drag area.
                     .child(
                         div()
-                            .id("tab-vault-home")
                             .flex()
                             .flex_row()
                             .items_center()
-                            .flex_shrink_0()
-                            .h(px(28.))
                             .gap_2()
-                            .px_3()
-                            .rounded_lg()
-                            .border_1()
-                            .border_color(if in_vault {
-                                theme::c(theme::LINE)
-                            } else {
-                                theme::c(theme::CHROME)
+                            .min_w_0()
+                            .overflow_hidden()
+                            .occlude()
+                            .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                                window.prevent_default();
+                                cx.stop_propagation();
                             })
-                            .cursor_pointer()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .bg(if in_vault {
-                                theme::c(theme::SURFACE)
-                            } else {
-                                theme::c(theme::CHROME)
-                            })
-                            .text_color(if in_vault {
-                                theme::c(theme::FG)
-                            } else {
-                                theme::c(theme::MUTED)
-                            })
-                            .hover(|d| {
-                                d.bg(theme::c(theme::SURFACE))
-                                    .text_color(theme::c(theme::FG))
-                            })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.active_tab_id = None;
-                                this.agent_drawer.full_screen = false;
-                                cx.notify();
-                            }))
-                            .child(
-                                img("termivex/logo.png")
-                                    .w(px(15.))
-                                    .h(px(15.))
-                                    .rounded(px(4.)),
-                            )
-                            .child("Termivex"),
-                    )
-                    // Open Terminal Tabs
-                    .children(self.tabs.iter().map(|tab| {
-                        let is_active = self.active_tab_id.as_deref() == Some(&tab.id);
-                        let id_sel = tab.id.clone();
-                        let id_close = tab.id.clone();
-                        let dot_color = match tab.aggregate_status() {
-                            TabStatus::Connected => theme::OK,
-                            TabStatus::Connecting | TabStatus::Reconnecting { .. } => theme::WARN,
-                            TabStatus::Disconnected => theme::MUTED,
-                            TabStatus::Error(_) => theme::DANGER,
-                        };
-                        let tab_icon = match tab.primary_kind() {
-                            TabKind::Local { .. } => IconName::Terminal,
-                            TabKind::Ssh { .. } | TabKind::SshConfig { .. } => IconName::Server,
-                            TabKind::ContainerExec { .. } => IconName::Box,
-                            TabKind::Replay { .. } => IconName::Video,
-                        };
-                        let pane_count = tab.panes.len();
-                        let bcast_on = tab.broadcast.enabled;
-                        div()
-                            .id(SharedString::from(format!("top-tab-{}", tab.id)))
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .flex_shrink_0()
-                            .h(px(28.))
-                            .max_w(px(210.))
-                            .gap_1p5()
-                            .px_2p5()
-                            .rounded_lg()
-                            .border_1()
-                            .border_color(if bcast_on {
-                                theme::c(theme::WARN)
-                            } else if is_active {
-                                theme::c(theme::LINE)
-                            } else {
-                                theme::c(theme::CHROME)
-                            })
-                            .cursor_pointer()
-                            .text_xs()
-                            .bg(if is_active {
-                                theme::c(theme::SURFACE)
-                            } else {
-                                theme::c(theme::CHROME)
-                            })
-                            .text_color(if is_active {
-                                theme::c(theme::FG)
-                            } else {
-                                theme::c(theme::MUTED)
-                            })
-                            .hover(|d| d.bg(theme::c(theme::SURFACE)))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.active_tab_id = Some(id_sel.clone());
-                                this.agent_drawer.full_screen = false;
-                                if let Some(t) = this.tabs.iter().find(|x| x.id == id_sel)
-                                    && let Some(pane) = t.focused_pane()
-                                {
-                                    let term = pane.terminal.clone();
-                                    term.update(cx, |tv, cx| tv.focus(window, cx));
-                                }
-                                cx.notify();
-                            }))
+                            // Home / Vault Tab
                             .child(
                                 div()
-                                    .w(px(6.))
-                                    .h(px(6.))
-                                    .flex_shrink_0()
-                                    .rounded_full()
-                                    .bg(theme::c(dot_color)),
-                            )
-                            .child(theme::icon(
-                                if bcast_on { IconName::Radio } else { tab_icon },
-                                12.0,
-                                if bcast_on {
-                                    theme::WARN_SOFT
-                                } else if is_active {
-                                    theme::SOFT
-                                } else {
-                                    theme::MUTED
-                                },
-                            ))
-                            .child(div().truncate().child(if pane_count > 1 {
-                                format!("{} ({pane_count})", tab.title)
-                            } else {
-                                tab.title.clone()
-                            }))
-                            .child(
-                                div()
-                                    .id(SharedString::from(format!("close-tab-{}", tab.id)))
-                                    .pl_1()
+                                    .id("tab-vault-home")
                                     .flex()
+                                    .flex_row()
                                     .items_center()
                                     .flex_shrink_0()
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.request_close_tab(id_close.clone(), cx);
-                                        cx.stop_propagation();
+                                    .h(px(28.))
+                                    .gap_2()
+                                    .px_3()
+                                    .rounded_lg()
+                                    .border_1()
+                                    .border_color(if in_vault {
+                                        theme::c(theme::LINE)
+                                    } else {
+                                        theme::c(theme::CHROME)
+                                    })
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .bg(if in_vault {
+                                        theme::c(theme::SURFACE)
+                                    } else {
+                                        theme::c(theme::CHROME)
+                                    })
+                                    .text_color(if in_vault {
+                                        theme::c(theme::FG)
+                                    } else {
+                                        theme::c(theme::MUTED)
+                                    })
+                                    .hover(|d| {
+                                        d.bg(theme::c(theme::SURFACE))
+                                            .text_color(theme::c(theme::FG))
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.active_tab_id = None;
+                                        this.agent_drawer.full_screen = false;
+                                        this.sidebar_collapsed = false;
+                                        cx.notify();
                                     }))
-                                    .child(theme::icon(IconName::X, 11.0, theme::MUTED)),
+                                    .child(
+                                        img("termivex/logo.png")
+                                            .w(px(15.))
+                                            .h(px(15.))
+                                            .rounded(px(4.)),
+                                    )
+                                    .child("Termivex"),
                             )
-                    }))
-                    // Quick New Local Terminal "+" Button
-                    .child(
-                        Button::new("top-new-local-tab")
-                            .ghost()
-                            .hd_icon()
-                            .icon(Icon::new(IconName::Plus))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_local_shell_tab(None, None, None, window, cx);
-                            })),
+                            // Open Terminal Tabs
+                            .children(self.tabs.iter().map(|tab| {
+                                let is_active = self.active_tab_id.as_deref() == Some(&tab.id);
+                                let id_sel = tab.id.clone();
+                                let id_close = tab.id.clone();
+                                let dot_color = match tab.aggregate_status() {
+                                    TabStatus::Connected => theme::OK,
+                                    TabStatus::Connecting | TabStatus::Reconnecting { .. } => {
+                                        theme::WARN
+                                    }
+                                    TabStatus::Disconnected => theme::MUTED,
+                                    TabStatus::Error(_) => theme::DANGER,
+                                };
+                                let tab_icon = match tab.primary_kind() {
+                                    TabKind::Local { .. } => IconName::Terminal,
+                                    TabKind::Ssh { .. } | TabKind::SshConfig { .. } => {
+                                        IconName::Server
+                                    }
+                                    TabKind::ContainerExec { .. } => IconName::Box,
+                                    TabKind::Replay { .. } => IconName::Video,
+                                };
+                                let pane_count = tab.panes.len();
+                                let bcast_on = tab.broadcast.enabled;
+                                div()
+                                    .id(SharedString::from(format!("top-tab-{}", tab.id)))
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .flex_shrink_0()
+                                    .h(px(28.))
+                                    .max_w(px(210.))
+                                    .gap_1p5()
+                                    .px_2p5()
+                                    .rounded_lg()
+                                    .border_1()
+                                    .border_color(if bcast_on {
+                                        theme::c(theme::WARN)
+                                    } else if is_active {
+                                        theme::c(theme::LINE)
+                                    } else {
+                                        theme::c(theme::CHROME)
+                                    })
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .bg(if is_active {
+                                        theme::c(theme::SURFACE)
+                                    } else {
+                                        theme::c(theme::CHROME)
+                                    })
+                                    .text_color(if is_active {
+                                        theme::c(theme::FG)
+                                    } else {
+                                        theme::c(theme::MUTED)
+                                    })
+                                    .hover(|d| d.bg(theme::c(theme::SURFACE)))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.active_tab_id = Some(id_sel.clone());
+                                        this.agent_drawer.full_screen = false;
+                                        if let Some(t) = this.tabs.iter().find(|x| x.id == id_sel)
+                                            && let Some(pane) = t.focused_pane()
+                                        {
+                                            let term = pane.terminal.clone();
+                                            term.update(cx, |tv, cx| tv.focus(window, cx));
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        div()
+                                            .w(px(6.))
+                                            .h(px(6.))
+                                            .flex_shrink_0()
+                                            .rounded_full()
+                                            .bg(theme::c(dot_color)),
+                                    )
+                                    .child(theme::icon(
+                                        if bcast_on { IconName::Radio } else { tab_icon },
+                                        12.0,
+                                        if bcast_on {
+                                            theme::WARN_SOFT
+                                        } else if is_active {
+                                            theme::SOFT
+                                        } else {
+                                            theme::MUTED
+                                        },
+                                    ))
+                                    .child(div().truncate().child(if pane_count > 1 {
+                                        format!("{} ({pane_count})", tab.title)
+                                    } else {
+                                        tab.title.clone()
+                                    }))
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!("close-tab-{}", tab.id)))
+                                            .w(px(18.))
+                                            .h(px(18.))
+                                            .rounded_sm()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .flex_shrink_0()
+                                            .cursor_pointer()
+                                            .hover(|d| d.bg(theme::c(theme::RAISED)))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.request_close_tab(id_close.clone(), cx);
+                                                cx.stop_propagation();
+                                            }))
+                                            .child(theme::icon(IconName::X, 11.0, theme::MUTED)),
+                                    )
+                            }))
+                            // Quick New Local Terminal "+" Button
+                            .child(
+                                Button::new("top-new-local-tab")
+                                    .ghost()
+                                    .hd_icon()
+                                    .icon(Icon::new(IconName::Plus))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_local_shell_tab(None, None, None, window, cx);
+                                    })),
+                            ),
                     )
+                    // Non-occluded spacer so empty titlebar area stays draggable & double-click maximizable
+                    .child(div().flex_1().min_w(px(24.)).h_full())
                     // Right-aligned titlebar controls: Emergency Stop (only when an agent is actively running/open) + Agents Mode + Right Sidebar icon
                     .child(
                         div()
-                            .ml_auto()
                             .flex()
                             .flex_row()
                             .items_center()
                             .gap_1p5()
                             .flex_shrink_0()
+                            .occlude()
+                            .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                                window.prevent_default();
+                                cx.stop_propagation();
+                            })
                             .when(
                                 self.agent_drawer.threads.iter().any(|t| t.streaming)
                                     || !self.tab_agent_sessions.is_empty(),

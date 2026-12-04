@@ -33,6 +33,7 @@ Major feature release introducing **Bring-Your-Own AI Agent Harnesses**, a **Zer
   - Replaced manual `sudo pacman -U` copy-command fallback on Arch Linux / Omarchy and read-only Linux installs with native `pkexec` privilege elevation (`pkexec pacman -U --noconfirm <pkg>` / `pkexec install -m 0755`), triggering the desktop Polkit password dialog and automatically relaunching the updated Termivex binary cleanly detached.
 
 ### Changed & Fixed
+- **Windows 11 Titlebar Click Fix**: Occluded interactive titlebar control clusters (Termivex home/vault button, open tabs, tab close buttons, `+`, Agents Mode, and right sidebar toggle) from `WindowControlArea::Drag` so Windows `WM_NCHITTEST` routes clicks as normal client controls instead of entering the `HTCAPTION` window-drag loop, while keeping the empty titlebar spacer draggable and double-click maximizable. Clicking the Termivex home button also ensures the left sidebar is expanded.
 - **Release Packaging Bundles `tvx` Everywhere**: Linux `.tar.gz`, Arch `.pkg.tar.zst`, AUR `PKGBUILD`s, macOS `.app`/`.dmg`, and the Windows NSIS installer now build and ship both `termivex` and `tvx`.
 - **ACP History Replay & Subprocess Environment Isolation**: Prevented ACP `session/load` history replay from rendering as the active turn's assistant reply, and stripped inherited host-app environment variables so spawned harnesses never misreport to a parent editor.
 

@@ -614,12 +614,11 @@ pub async fn fetch_install_script_preview(url: &str) -> AppResult<String> {
     Ok(text.chars().take(32_000).collect())
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use uuid::Uuid;
 
-    #[cfg(unix)]
     fn make_fake_bin(dir: &Path, name: &str, version_output: &str) -> PathBuf {
         use std::os::unix::fs::PermissionsExt;
         std::fs::create_dir_all(dir).unwrap();
@@ -631,7 +630,6 @@ mod tests {
         p
     }
 
-    #[cfg(unix)]
     #[test]
     fn detects_installed_missing_conflict_and_prereq_states_from_fixtures() {
         let root = std::env::temp_dir().join(format!("termivex-hub-{}", Uuid::new_v4()));
@@ -690,7 +688,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
-    #[cfg(unix)]
     #[test]
     fn mise_shims_installs_and_alias_binaries_do_not_trigger_false_conflict() {
         let root = std::env::temp_dir().join(format!("termivex-mise-{}", Uuid::new_v4()));

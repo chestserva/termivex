@@ -103,7 +103,9 @@ pub fn start_broker_rpc_server(
             port,
             transport_secret: secret.clone(),
         };
-        std::fs::write(&ep, serde_json::to_string(&info)?)?;
+        let encoded = serde_json::to_string(&info)
+            .map_err(|e| AppError::InvalidInput(format!("Failed encoding broker info: {e}")))?;
+        std::fs::write(&ep, encoded)?;
         restrict_to_current_user(&ep, false)?;
 
         let _guard = rt.enter();
