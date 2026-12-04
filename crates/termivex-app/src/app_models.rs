@@ -632,8 +632,6 @@ pub struct AgentDrawerState {
     pub active_thread_id: Option<String>,
     pub chat_scroll_handle: ScrollHandle,
     pub copied_message_id: Option<String>,
-    pub hovered_rail_msg_id: Option<String>,
-    pub active_rail_msg_id: Option<String>,
     pub expanded_activity_msgs: HashSet<String>,
     pub composer: Entity<TextareaState>,
     pub broker_session_id: Option<String>,

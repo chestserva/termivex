@@ -120,13 +120,18 @@ pub fn parse_claude_mcp_status_line(
     Some(out)
 }
 
-fn run_claude_mcp_control(
+fn run_claude_mcp_control<F>(
     binary_path: &Path,
     cwd: Option<&Path>,
-    requests: &[Value],
-    target_req_id: &str,
+    initial_requests: &[Value],
+    status_req_id_prefix: &str,
+    wait_for_settle: bool,
     timeout: Duration,
-) -> Option<Vec<McpServerInfo>> {
+    mut on_snapshot: F,
+) -> Option<Vec<McpServerInfo>>
+where
+    F: FnMut(&[McpServerInfo]),
+{
     let mut cmd = Command::new(binary_path);
     cmd.args([
         "-p",
@@ -160,7 +165,7 @@ fn run_claude_mcp_control(
     let mut child = cmd.spawn().ok()?;
     let mut stdin_opt = child.stdin.take();
     if let Some(ref mut stdin) = stdin_opt {
-        for req in requests {
+        for req in initial_requests {
             let _ = writeln!(stdin, "{req}");
         }
         let _ = stdin.flush();
@@ -185,30 +190,71 @@ fn run_claude_mcp_control(
     });
 
     let deadline = Instant::now() + timeout;
-    let mut result: Option<Vec<McpServerInfo>> = None;
+    let mut latest: Option<Vec<McpServerInfo>> = None;
+    let mut initialized = false;
+    let mut poll_seq: u64 = 0;
+    let mut active_status_id: Option<String> = None;
+    let mut next_poll_at: Option<Instant> = None;
+
+    let send_status_poll = |stdin_opt: &mut Option<std::process::ChildStdin>,
+                            poll_seq: &mut u64,
+                            active_status_id: &mut Option<String>| {
+        if let Some(ref mut stdin) = *stdin_opt {
+            *poll_seq += 1;
+            let req_id = format!("{status_req_id_prefix}-{}", *poll_seq);
+            let req = serde_json::json!({
+                "type": "control_request",
+                "request_id": req_id,
+                "request": { "subtype": "mcp_status" }
+            });
+            let _ = writeln!(stdin, "{req}");
+            let _ = stdin.flush();
+            *active_status_id = Some(req_id);
+        }
+    };
 
     loop {
         let now = Instant::now();
         if now >= deadline {
             break;
         }
+
+        if let Some(at) = next_poll_at
+            && now >= at
+            && active_status_id.is_none()
+        {
+            next_poll_at = None;
+            send_status_poll(&mut stdin_opt, &mut poll_seq, &mut active_status_id);
+        }
+
         let rem = (deadline - now).min(Duration::from_millis(120));
         match rx.recv_timeout(rem) {
             Ok(line) => {
-                if let Some(servers) = parse_claude_mcp_status_line(&line, Some(target_req_id)) {
-                    result = Some(servers);
-                    break;
+                // Wait for `initialize` control_response before issuing the first `mcp_status`
+                if !initialized && line.contains("\"tvx-mcp-init\"") {
+                    initialized = true;
+                    // Give fast MCP servers a tiny beat to finish handshaking, then poll
+                    next_poll_at = Some(Instant::now() + Duration::from_millis(350));
+                }
+                if let Some(ref expected_id) = active_status_id
+                    && let Some(mut servers) =
+                        parse_claude_mcp_status_line(&line, Some(expected_id.as_str()))
+                {
+                    sort_mcp_servers(&mut servers);
+                    active_status_id = None;
+                    let still_pending =
+                        servers.iter().any(|s| s.status == McpServerStatus::Pending);
+                    on_snapshot(&servers);
+                    latest = Some(servers);
+                    if !wait_for_settle || !still_pending {
+                        break;
+                    }
+                    // Poll again in 700ms until all pending servers finish connecting/failing
+                    next_poll_at = Some(Instant::now() + Duration::from_millis(700));
                 }
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                 if child.try_wait().ok().flatten().is_some() {
-                    while let Ok(line) = rx.try_recv() {
-                        if let Some(servers) =
-                            parse_claude_mcp_status_line(&line, Some(target_req_id))
-                        {
-                            result = Some(servers);
-                        }
-                    }
                     break;
                 }
             }
@@ -218,37 +264,78 @@ fn run_claude_mcp_control(
 
     drop(stdin_opt);
     kill_process_tree(&mut child);
-    result
+    latest
 }
 
-/// Discover live MCP servers for the active harness (with zero-cost config fallback).
+fn sort_mcp_servers(servers: &mut [McpServerInfo]) {
+    let scope_rank = |s: &str| match s.to_ascii_lowercase().as_str() {
+        "user" => 0,
+        "project" => 1,
+        "local" => 2,
+        _ => 3,
+    };
+    let status_rank = |st: McpServerStatus| match st {
+        McpServerStatus::Connected => 0,
+        McpServerStatus::NeedsAuth => 1,
+        McpServerStatus::Pending => 2,
+        McpServerStatus::Configured => 3,
+        McpServerStatus::Failed => 4,
+        McpServerStatus::Disabled => 5,
+    };
+    servers.sort_by(|a, b| {
+        scope_rank(&a.scope)
+            .cmp(&scope_rank(&b.scope))
+            .then_with(|| status_rank(a.status).cmp(&status_rank(b.status)))
+            .then_with(|| {
+                a.name
+                    .to_ascii_lowercase()
+                    .cmp(&b.name.to_ascii_lowercase())
+            })
+    });
+}
+
+/// Discover live MCP servers for the active harness, invoking `on_snapshot` progressively as
+/// pending servers finish connecting (with zero-cost config fallback for non-Claude harnesses).
+pub fn discover_mcp_servers_streaming<F>(
+    harness_id: &str,
+    binary_path: Option<&Path>,
+    cwd: Option<&Path>,
+    timeout: Duration,
+    mut on_snapshot: F,
+) -> Vec<McpServerInfo>
+where
+    F: FnMut(Vec<McpServerInfo>),
+{
+    if harness_id == "claude-code"
+        && let Some(bin) = binary_path
+    {
+        let reqs = [serde_json::json!({
+            "type": "control_request",
+            "request_id": "tvx-mcp-init",
+            "request": { "subtype": "initialize" }
+        })];
+        if let Some(servers) =
+            run_claude_mcp_control(bin, cwd, &reqs, "tvx-mcp-status", true, timeout, |snap| {
+                on_snapshot(snap.to_vec())
+            })
+        {
+            return servers;
+        }
+    }
+
+    let fallback = read_config_mcp_servers(harness_id, default_home_dir().as_deref(), cwd);
+    on_snapshot(fallback.clone());
+    fallback
+}
+
+/// Discover live MCP servers for the active harness (blocking convenience wrapper).
 pub fn discover_mcp_servers(
     harness_id: &str,
     binary_path: Option<&Path>,
     cwd: Option<&Path>,
     timeout: Duration,
 ) -> Vec<McpServerInfo> {
-    if harness_id == "claude-code"
-        && let Some(bin) = binary_path
-    {
-        let reqs = [
-            serde_json::json!({
-                "type": "control_request",
-                "request_id": "tvx-mcp-init",
-                "request": { "subtype": "initialize" }
-            }),
-            serde_json::json!({
-                "type": "control_request",
-                "request_id": "tvx-mcp-status",
-                "request": { "subtype": "mcp_status" }
-            }),
-        ];
-        if let Some(servers) = run_claude_mcp_control(bin, cwd, &reqs, "tvx-mcp-status", timeout) {
-            return servers;
-        }
-    }
-
-    read_config_mcp_servers(harness_id, default_home_dir().as_deref(), cwd)
+    discover_mcp_servers_streaming(harness_id, binary_path, cwd, timeout, |_| {})
 }
 
 /// Toggle an MCP server on/off for Claude Code (via live `mcp_toggle` control request +
@@ -279,13 +366,8 @@ pub fn toggle_mcp_server(
                     "enabled": enabled
                 }
             }),
-            serde_json::json!({
-                "type": "control_request",
-                "request_id": "tvx-mcp-status",
-                "request": { "subtype": "mcp_status" }
-            }),
         ];
-        return run_claude_mcp_control(bin, cwd, &reqs, "tvx-mcp-status", timeout);
+        return run_claude_mcp_control(bin, cwd, &reqs, "tvx-mcp-status", true, timeout, |_| {});
     }
     None
 }

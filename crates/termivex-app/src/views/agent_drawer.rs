@@ -39,7 +39,7 @@ use termivex_core::agent::chat::{
     HarnessModelOption, default_model_entry, discover_harness_models, spawn_chat_turn,
 };
 use termivex_core::agent::commands::mcp::{
-    McpServerStatus, discover_mcp_servers, toggle_mcp_server,
+    McpServerStatus, discover_mcp_servers_streaming, toggle_mcp_server,
 };
 use termivex_core::agent::commands::probe::{
     CatalogCacheKey, DEFAULT_PROBE_TIMEOUT, ProbeRequest, discover_command_catalog,
@@ -296,8 +296,6 @@ impl TermivexApp {
         self.cancel_active_agent_chat_turn(cx);
         self.agent_drawer.open_popover = None;
         self.agent_drawer.attachments.clear();
-        self.agent_drawer.hovered_rail_msg_id = None;
-        self.agent_drawer.active_rail_msg_id = None;
         let hid = self.resolve_active_drawer_harness_id();
         let new_id = Uuid::new_v4().to_string();
         self.agent_drawer
@@ -313,8 +311,6 @@ impl TermivexApp {
             self.agent_drawer.active_thread_id = Some(thread_id);
             self.agent_drawer.active_harness_id = hid.clone();
             self.agent_drawer.open_popover = None;
-            self.agent_drawer.hovered_rail_msg_id = None;
-            self.agent_drawer.active_rail_msg_id = None;
             self.ensure_harness_models_loaded(&hid, cx);
             self.ensure_harness_commands_loaded(&hid, cx);
             self.agent_drawer.chat_scroll_handle.scroll_to_bottom();
@@ -802,24 +798,35 @@ impl TermivexApp {
             .map(|(_, _, b)| PathBuf::from(b));
         let cwd = self.active_local_cwd().map(PathBuf::from);
         let rt = self.rt.clone();
+        let (snap_tx, mut snap_rx) = tokio::sync::mpsc::unbounded_channel::<
+            Vec<termivex_core::agent::commands::mcp::McpServerInfo>,
+        >();
         cx.notify();
 
+        rt.spawn_blocking(move || {
+            discover_mcp_servers_streaming(
+                &hid,
+                bin_path.as_deref(),
+                cwd.as_deref(),
+                Duration::from_secs(12),
+                |servers| {
+                    let _ = snap_tx.send(servers);
+                },
+            );
+        });
+
         cx.spawn(async move |this, cx| {
-            let res = rt
-                .spawn_blocking(move || {
-                    discover_mcp_servers(
-                        &hid,
-                        bin_path.as_deref(),
-                        cwd.as_deref(),
-                        DEFAULT_PROBE_TIMEOUT,
-                    )
-                })
-                .await;
+            while let Some(servers) = snap_rx.recv().await {
+                let res = this.update(cx, |this, cx| {
+                    this.agent_drawer.mcp_servers = servers;
+                    cx.notify();
+                });
+                if res.is_err() {
+                    break;
+                }
+            }
             let _ = this.update(cx, |this, cx| {
                 this.agent_drawer.mcp_loading = false;
-                if let Ok(servers) = res {
-                    this.agent_drawer.mcp_servers = servers;
-                }
                 cx.notify();
             });
         })
@@ -1018,9 +1025,8 @@ impl TermivexApp {
 
         let now_hhmm = chrono::Local::now().format("%H:%M").to_string();
         let now_ms = chrono::Utc::now().timestamp_millis();
-        let user_msg_id = Uuid::new_v4().to_string();
         thread.messages.push(AgentChatMessage {
-            id: user_msg_id.clone(),
+            id: Uuid::new_v4().to_string(),
             role: AgentChatRole::User,
             harness_id: hid.clone(),
             model: None,
@@ -1050,7 +1056,6 @@ impl TermivexApp {
             streaming: true,
         });
         thread.streaming = true;
-        self.agent_drawer.active_rail_msg_id = Some(user_msg_id);
         self.persist_agent_thread(&thread_id);
         self.agent_drawer.chat_scroll_handle.scroll_to_bottom();
 
@@ -2162,8 +2167,7 @@ impl TermivexApp {
             .flex()
             .flex_col()
             .gap_3p5()
-            .pl_4()
-            .pr_9()
+            .px_4()
             .py_4()
             .when(messages.is_empty(), |d| {
                 let quick_prompts = [
@@ -2280,9 +2284,6 @@ impl TermivexApp {
         let cur_scroll_y = self.agent_drawer.chat_scroll_handle.offset().y;
         let show_jump_to_latest = max_scroll_y > px(40.) && (cur_scroll_y + max_scroll_y) > px(64.);
 
-        // Orca-style right-edge Message Rail (horizontal tick bars + hover preview + click-to-jump)
-        let message_rail_els = self.render_chat_message_rail(&messages, cx);
-
         let timeline = div()
             .relative()
             .flex_1()
@@ -2294,7 +2295,6 @@ impl TermivexApp {
                 Scrollbar::vertical(&self.agent_drawer.chat_scroll_handle)
                     .mode(ScrollbarMode::Always),
             )
-            .children(message_rail_els)
             .when(show_jump_to_latest, |d| {
                 d.child(
                     div()
@@ -4394,208 +4394,6 @@ impl TermivexApp {
                     })
             }
         }
-    }
-
-    /// Orca-style right-edge Message Rail (`NativeChatMessageRail`): vertical stack of
-    /// horizontal tick bars indexing every user prompt in the conversation. Hovering a tick
-    /// opens a sleek preview card; clicking jumps straight to that message in the transcript.
-    fn render_chat_message_rail(
-        &self,
-        messages: &[AgentChatMessage],
-        cx: &mut Context<Self>,
-    ) -> Vec<AnyElement> {
-        struct RailTurn {
-            msg_index: usize,
-            turn_num: usize,
-            id: String,
-            prompt: String,
-            timestamp: String,
-            reply_preview: String,
-        }
-
-        let mut turns: Vec<RailTurn> = Vec::new();
-        for (idx, msg) in messages.iter().enumerate() {
-            if msg.role == AgentChatRole::User {
-                let reply_preview = messages
-                    .get(idx + 1)
-                    .filter(|next| next.role == AgentChatRole::Assistant)
-                    .map(|next| next.text.trim().replace('\n', " "))
-                    .unwrap_or_default();
-                turns.push(RailTurn {
-                    msg_index: idx,
-                    turn_num: turns.len() + 1,
-                    id: msg.id.clone(),
-                    prompt: msg.text.trim().replace('\n', " "),
-                    timestamp: msg.created_at.clone(),
-                    reply_preview,
-                });
-            }
-        }
-
-        if turns.is_empty() {
-            return Vec::new();
-        }
-
-        // Detect which turn is currently in view via GPUI `ScrollHandle` bounds
-        let vp = self.agent_drawer.chat_scroll_handle.bounds();
-        let vp_top = vp.origin.y;
-        let mut visible_active_id: Option<String> = None;
-        for turn in &turns {
-            if let Some(item_bounds) = self
-                .agent_drawer
-                .chat_scroll_handle
-                .bounds_for_item(turn.msg_index)
-                && item_bounds.origin.y <= vp_top + px(140.)
-            {
-                visible_active_id = Some(turn.id.clone());
-            }
-        }
-        let active_id = visible_active_id
-            .or_else(|| self.agent_drawer.active_rail_msg_id.clone())
-            .or_else(|| turns.last().map(|t| t.id.clone()));
-
-        let hovered_id = self.agent_drawer.hovered_rail_msg_id.as_deref();
-        let hovered_turn = hovered_id.and_then(|hid| turns.iter().find(|t| t.id == hid));
-        let total_turns = turns.len();
-
-        let preview_card: Option<AnyElement> = hovered_turn.map(|t| {
-            let prompt_snip: String = t.prompt.chars().take(120).collect();
-            let prompt_label = if t.prompt.chars().count() > 120 {
-                format!("{prompt_snip}…")
-            } else {
-                prompt_snip
-            };
-            let reply_snip: String = t.reply_preview.chars().take(150).collect();
-            let reply_label = if t.reply_preview.chars().count() > 150 {
-                format!("{reply_snip}…")
-            } else {
-                reply_snip
-            };
-            div()
-                .absolute()
-                .right(px(36.))
-                .top_0()
-                .bottom_0()
-                .flex()
-                .items_center()
-                .child(
-                    div()
-                        .w(px(268.))
-                        .p_3()
-                        .rounded_xl()
-                        .bg(theme::c(SURFACE))
-                        .border_1()
-                        .border_color(theme::c(LINE_STRONG))
-                        .shadow_lg()
-                        .flex()
-                        .flex_col()
-                        .gap_1p5()
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .justify_between()
-                                .text_xs()
-                                .text_color(theme::c(MUTED))
-                                .child(format!("Message {} of {}", t.turn_num, total_turns))
-                                .when(!t.timestamp.is_empty(), |d| d.child(t.timestamp.clone())),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(theme::c(FG))
-                                .whitespace_normal()
-                                .child(prompt_label),
-                        )
-                        .when(!reply_label.is_empty(), |d| {
-                            d.child(
-                                div()
-                                    .text_xs()
-                                    .text_color(theme::c(MUTED))
-                                    .whitespace_normal()
-                                    .child(reply_label),
-                            )
-                        }),
-                )
-                .into_any_element()
-        });
-
-        let rail_ticks = div()
-            .id("agent-chat-message-rail")
-            .group("chat-rail")
-            .absolute()
-            .right(px(14.))
-            .top_0()
-            .bottom_0()
-            .flex()
-            .flex_col()
-            .justify_center()
-            .items_end()
-            .py_4()
-            .children(turns.iter().map(|t| {
-                let is_active = active_id.as_deref() == Some(t.id.as_str());
-                let is_hovered = hovered_id == Some(t.id.as_str());
-                let lit = is_active || is_hovered;
-                let msg_idx = t.msg_index;
-                let tid_click = t.id.clone();
-                let tid_hover = t.id.clone();
-
-                div()
-                    .id(SharedString::from(format!("rail-tick-{}", t.id)))
-                    .py(px(4.))
-                    .px(px(4.))
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .justify_end()
-                    .on_hover(cx.listener(move |this, hovering: &bool, _, cx| {
-                        if *hovering {
-                            this.agent_drawer.hovered_rail_msg_id = Some(tid_hover.clone());
-                        } else if this.agent_drawer.hovered_rail_msg_id.as_deref()
-                            == Some(tid_hover.as_str())
-                        {
-                            this.agent_drawer.hovered_rail_msg_id = None;
-                        }
-                        cx.notify();
-                    }))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.agent_drawer.active_rail_msg_id = Some(tid_click.clone());
-                        this.agent_drawer.hovered_rail_msg_id = None;
-                        this.agent_drawer
-                            .chat_scroll_handle
-                            .scroll_to_top_of_item(msg_idx);
-                        cx.notify();
-                    }))
-                    .child(
-                        div()
-                            .h(px(2.5))
-                            .w(if lit { px(18.) } else { px(11.) })
-                            .rounded_full()
-                            .bg(if is_hovered {
-                                theme::hsla(FG)
-                            } else if is_active {
-                                theme::hsla(FG).opacity(0.72)
-                            } else {
-                                theme::hsla(MUTED).opacity(0.45)
-                            })
-                            .group_hover("chat-rail", |s| {
-                                s.w(if lit { px(20.) } else { px(14.) }).bg(if lit {
-                                    theme::hsla(FG)
-                                } else {
-                                    theme::hsla(SOFT).opacity(0.7)
-                                })
-                            }),
-                    )
-            }));
-
-        let mut out: Vec<AnyElement> = Vec::with_capacity(2);
-        if let Some(card) = preview_card {
-            out.push(card);
-        }
-        out.push(rail_ticks.into_any_element());
-        out
     }
 }
 
