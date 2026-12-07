@@ -8307,7 +8307,7 @@ dependencies = [
 
 [[package]]
 name = "termivex"
-version = "0.3.5"
+version = "0.3.6"
 dependencies = [
  "anyhow",
  "chrono",
@@ -8324,7 +8324,7 @@ dependencies = [
 
 [[package]]
 name = "termivex-cli"
-version = "0.3.5"
+version = "0.3.6"
 dependencies = [
  "serde_json",
  "termivex-core",
@@ -8334,7 +8334,7 @@ dependencies = [
 
 [[package]]
 name = "termivex-core"
-version = "0.3.5"
+version = "0.3.6"
 dependencies = [
  "anyhow",
  "arboard",
@@ -8368,7 +8368,7 @@ dependencies = [
 
 [[package]]
 name = "termivex-terminal"
-version = "0.3.5"
+version = "0.3.6"
 dependencies = [
  "alacritty_terminal",
  "serde",
@@ -8376,7 +8376,7 @@ dependencies = [
 
 [[package]]
 name = "termivex-updater"
-version = "0.3.5"
+version = "0.3.6"
 dependencies = [
  "flate2",
  "futures",
@@ -10458,7 +10458,7 @@ checksum = "ec7a2a501ed189703dba8b08142f057e887dfc4b2cc4db2d343ac6376ba3e0b9"
 
 [[package]]
 name = "xtask"
-version = "0.3.5"
+version = "0.3.6"
 dependencies = [
  "anyhow",
  "termivex-core",

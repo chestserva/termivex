@@ -8,7 +8,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command as StdCommand, Stdio};
 use std::time::{Duration, Instant};
@@ -700,6 +700,295 @@ pub enum PermissionRoute {
     Reply(Value),
     /// Show `prompt` and keep the request pending until a [`PermissionDecision`] arrives.
     Ask(PermissionPrompt, PendingPermission),
+}
+
+/// A Claude Code `control_request` (`can_use_tool`) held open until the user decides.
+#[derive(Debug, Clone)]
+pub struct ClaudePendingPermission {
+    pub control_request_id: String,
+    pub tool_name: String,
+    replies: HashMap<String, Value>,
+    fallback: Value,
+}
+
+impl ClaudePendingPermission {
+    /// Full Claude `control_response` JSON for `choice_id` (unknown ids fall back to deny).
+    pub fn reply_for(&self, choice_id: &str) -> Value {
+        self.replies
+            .get(choice_id)
+            .cloned()
+            .unwrap_or_else(|| self.fallback.clone())
+    }
+}
+
+/// How the Claude Code bidirectional `stream-json` transport handles an incoming `control_request`.
+#[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)]
+pub enum ClaudePermissionRoute {
+    /// Answer immediately without showing an approval card.
+    Reply(Value),
+    /// Show `prompt` in the chat UI and wait for a [`PermissionDecision`].
+    Ask(PermissionPrompt, ClaudePendingPermission),
+}
+
+fn claude_control_success(request_id: &str, response: Value) -> Value {
+    serde_json::json!({
+        "type": "control_response",
+        "response": {
+            "subtype": "success",
+            "request_id": request_id,
+            "response": response,
+        }
+    })
+}
+
+fn claude_control_error(request_id: &str, error: &str) -> Value {
+    serde_json::json!({
+        "type": "control_response",
+        "response": {
+            "subtype": "error",
+            "request_id": request_id,
+            "error": error,
+        }
+    })
+}
+
+/// Map a Claude Code `control_request` JSON frame to either an immediate `control_response`
+/// or an interactive [`PermissionPrompt`] shown in Termivex's chat UI.
+pub fn claude_permission_route(
+    msg: &Value,
+    permission_mode: AgentPermissionMode,
+    session_allowed_tools: &HashSet<String>,
+) -> ClaudePermissionRoute {
+    use PermissionChoiceKind::*;
+
+    let req_id = msg.get("request_id").and_then(Value::as_str).unwrap_or("");
+    let req = msg.get("request").unwrap_or(&Value::Null);
+    let subtype = req.get("subtype").and_then(Value::as_str).unwrap_or("");
+
+    if subtype != "can_use_tool" {
+        return ClaudePermissionRoute::Reply(claude_control_error(
+            req_id,
+            "Unsupported control_request subtype in Termivex chat",
+        ));
+    }
+
+    let tool_name = req
+        .get("tool_name")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("tool");
+    let tool_input = req
+        .get("input")
+        .cloned()
+        .unwrap_or_else(|| serde_json::json!({}));
+    let allow_once = claude_control_success(
+        req_id,
+        serde_json::json!({
+            "behavior": "allow",
+            "updatedInput": tool_input,
+        }),
+    );
+
+    if permission_mode == AgentPermissionMode::FullAccess
+        || session_allowed_tools.contains(tool_name)
+    {
+        return ClaudePermissionRoute::Reply(allow_once);
+    }
+
+    let raw_suggestions = req
+        .get("permission_suggestions")
+        .and_then(Value::as_array)
+        .filter(|arr| !arr.is_empty());
+    let server_policy_ask_only = req
+        .get("server_policy_ask_only")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    let session_suggestions: Vec<Value> = match raw_suggestions {
+        Some(list) => list
+            .iter()
+            .map(|entry| {
+                let mut cloned = entry.clone();
+                if let Some(obj) = cloned.as_object_mut() {
+                    obj.insert("destination".into(), Value::String("session".into()));
+                }
+                cloned
+            })
+            .collect(),
+        None => vec![serde_json::json!({
+            "type": "addRules",
+            "rules": [{ "toolName": tool_name }],
+            "behavior": "allow",
+            "destination": "session",
+        })],
+    };
+
+    let allow_session = claude_control_success(
+        req_id,
+        serde_json::json!({
+            "behavior": "allow",
+            "updatedInput": tool_input,
+            "updatedPermissions": session_suggestions,
+        }),
+    );
+    let deny = claude_control_success(
+        req_id,
+        serde_json::json!({
+            "behavior": "deny",
+            "message": "User denied permission for this tool.",
+        }),
+    );
+
+    let display_name = req
+        .get("display_name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let mcp_server = req
+        .pointer("/mcp_server/name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let compact_input = || -> String {
+        if tool_input.as_object().is_some_and(|m| m.is_empty()) || tool_input.is_null() {
+            String::new()
+        } else {
+            serde_json::to_string(&tool_input).unwrap_or_default()
+        }
+    };
+
+    let (category, title, detail, fallback_reason) = match tool_name {
+        "Bash" | "PowerShell" => {
+            let cmd = tool_input
+                .get("command")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let desc = tool_input
+                .get("description")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+            (
+                PermissionCategory::Command,
+                "Run shell command".to_string(),
+                cmd,
+                desc,
+            )
+        }
+        "Edit" | "Write" | "MultiEdit" | "NotebookEdit" => {
+            let path = tool_input
+                .get("file_path")
+                .or_else(|| tool_input.get("notebook_path"))
+                .and_then(Value::as_str)
+                .map(String::from)
+                .unwrap_or_else(compact_input);
+            let title = if tool_name == "Write" {
+                "Write file"
+            } else {
+                "Edit file"
+            };
+            (PermissionCategory::Edit, title.to_string(), path, None)
+        }
+        "WebFetch" | "WebSearch" => {
+            let target = tool_input
+                .get("url")
+                .or_else(|| tool_input.get("query"))
+                .and_then(Value::as_str)
+                .map(String::from)
+                .unwrap_or_else(compact_input);
+            let title = if tool_name == "WebFetch" {
+                "Fetch web page"
+            } else {
+                "Search the web"
+            };
+            (PermissionCategory::Network, title.to_string(), target, None)
+        }
+        _ => {
+            let title = match (mcp_server, display_name) {
+                (Some(srv), Some(disp)) => format!("Allow {srv}: {disp}"),
+                (None, Some(disp)) => format!("Allow {disp}"),
+                (Some(srv), None) => format!("Allow {srv}: {tool_name}"),
+                (None, None) => format!("Allow {tool_name}"),
+            };
+            let input_str = compact_input();
+            let detail = if input_str.is_empty() {
+                tool_name.to_string()
+            } else {
+                format!("{tool_name}\n{input_str}")
+            };
+            (PermissionCategory::Other, title, detail, None)
+        }
+    };
+
+    let reason = req
+        .get("decision_reason")
+        .or_else(|| req.get("description"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .or(fallback_reason);
+
+    let mut choices = vec![
+        PermissionChoice {
+            id: "allow_once".into(),
+            label: "Allow once".into(),
+            kind: AllowOnce,
+        },
+        PermissionChoice {
+            id: "allow_session".into(),
+            label: "Allow for session".into(),
+            kind: AllowAlways,
+        },
+    ];
+    let mut replies = HashMap::new();
+    replies.insert("allow_once".into(), allow_once);
+    replies.insert("allow_session".into(), allow_session);
+
+    if !server_policy_ask_only && let Some(sugs) = raw_suggestions {
+        let allow_always = claude_control_success(
+            req_id,
+            serde_json::json!({
+                "behavior": "allow",
+                "updatedInput": tool_input,
+                "updatedPermissions": sugs,
+            }),
+        );
+        choices.push(PermissionChoice {
+            id: "allow_always".into(),
+            label: "Always allow".into(),
+            kind: AllowAlways,
+        });
+        replies.insert("allow_always".into(), allow_always);
+    }
+
+    choices.push(PermissionChoice {
+        id: "deny".into(),
+        label: "Deny".into(),
+        kind: RejectOnce,
+    });
+    replies.insert("deny".into(), deny.clone());
+
+    ClaudePermissionRoute::Ask(
+        PermissionPrompt {
+            request_id: format!("claude:{req_id}"),
+            category,
+            title,
+            detail: truncate_chars(&detail, 2000),
+            reason,
+            choices,
+        },
+        ClaudePendingPermission {
+            control_request_id: req_id.to_string(),
+            tool_name: tool_name.to_string(),
+            replies,
+            fallback: deny,
+        },
+    )
 }
 
 fn jsonrpc_id_key(prefix: &str, id: &Value) -> String {
@@ -1417,17 +1706,14 @@ pub fn spawn_chat_turn(req: AgentChatTurnRequest) -> RunningChatTurn {
             return;
         }
 
-        // 4. Claude Code (`stream-json` + per-session `--mcp-config` for `tvx mcp`) / Custom
-        let mut spec = build_turn_command(&req);
-        let mut temp_mcp_cfg: Option<PathBuf> = None;
-        if req.harness_id == "claude-code"
-            && let Some(tvx_bin) = find_sibling_tvx_binary()
-            && let Some(cfg_path) =
-                crate::agent::mcp_server::write_session_mcp_config_file(&tvx_bin, &req.extra_env)
-        {
-            inject_claude_session_mcp_args(&mut spec.args, &cfg_path, req.permission_mode);
-            temp_mcp_cfg = Some(cfg_path);
+        // 4. Claude Code bidirectional SDK `stream-json` transport (live `can_use_tool` approvals)
+        if req.harness_id == "claude-code" {
+            run_claude_stream_json_chat_turn(req, ev_tx, cancel_rx, permission_rx).await;
+            return;
         }
+
+        // 5. Custom / generic NDJSON CLI harnesses
+        let spec = build_turn_command(&req);
 
         let mut cmd = tokio::process::Command::new(&spec.program);
         cmd.args(&spec.args)
@@ -1440,9 +1726,6 @@ pub fn spawn_chat_turn(req: AgentChatTurnRequest) -> RunningChatTurn {
         let mut child = match cmd.spawn() {
             Ok(c) => c,
             Err(e) => {
-                if let Some(p) = temp_mcp_cfg.take() {
-                    let _ = std::fs::remove_file(p);
-                }
                 let _ = ev_tx.send(AgentChatEvent::Error(format!(
                     "Failed to launch `{}`: {e}",
                     spec.program.display()
@@ -1510,9 +1793,6 @@ pub fn spawn_chat_turn(req: AgentChatTurnRequest) -> RunningChatTurn {
             }
         };
 
-        if let Some(p) = temp_mcp_cfg.take() {
-            let _ = std::fs::remove_file(p);
-        }
         if cancelled {
             let _ = ev_tx.send(AgentChatEvent::Error("Cancelled by user.".into()));
             let _ = ev_tx.send(AgentChatEvent::Done { exit_code: 130 });
@@ -1524,6 +1804,312 @@ pub fn spawn_chat_turn(req: AgentChatTurnRequest) -> RunningChatTurn {
         cancel_tx: Some(cancel_tx),
         permission_tx,
     }
+}
+
+/// Build the argv + stdin user prompt for Claude Code's bidirectional SDK `stream-json` mode.
+/// Keeping the prompt on stdin avoids variadic-flag collisions (`--allowedTools`, `--mcp-config`),
+/// avoids Windows command-line length limits, and enables interactive `can_use_tool` approvals.
+fn build_claude_stream_json_invocation(
+    req: &AgentChatTurnRequest,
+    mcp_cfg_path: Option<&Path>,
+) -> (Vec<String>, String) {
+    let mut spec = build_turn_command(req);
+    if let Some(cfg_path) = mcp_cfg_path {
+        inject_claude_session_mcp_args(&mut spec.args, cfg_path, req.permission_mode);
+    }
+    let prompt = spec.args.pop().unwrap_or_default();
+    if spec.args.last().is_some_and(|a| a == "--") {
+        spec.args.pop();
+    }
+    spec.args.push("--input-format".into());
+    spec.args.push("stream-json".into());
+    spec.args.push("--permission-prompt-tool".into());
+    spec.args.push("stdio".into());
+    (spec.args, prompt)
+}
+
+/// Claude Code bidirectional SDK `stream-json` chat transport.
+/// Routes `control_request` (`can_use_tool`) prompts to Termivex's inline chat approval cards
+/// and returns the user's decision via `control_response` over stdio.
+async fn run_claude_stream_json_chat_turn(
+    req: AgentChatTurnRequest,
+    ev_tx: mpsc::UnboundedSender<AgentChatEvent>,
+    mut cancel_rx: oneshot::Receiver<()>,
+    mut permission_rx: mpsc::UnboundedReceiver<PermissionDecision>,
+) {
+    use tokio::io::AsyncWriteExt;
+
+    let mut temp_mcp_cfg: Option<PathBuf> = None;
+    if let Some(tvx_bin) = find_sibling_tvx_binary()
+        && let Some(cfg_path) =
+            crate::agent::mcp_server::write_session_mcp_config_file(&tvx_bin, &req.extra_env)
+    {
+        temp_mcp_cfg = Some(cfg_path);
+    }
+
+    let (args, prompt_text) = build_claude_stream_json_invocation(&req, temp_mcp_cfg.as_deref());
+
+    let mut cmd = tokio::process::Command::new(&req.binary_path);
+    cmd.args(&args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    configure_structured_child_env(&mut cmd, &req);
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            if let Some(p) = temp_mcp_cfg.take() {
+                let _ = std::fs::remove_file(p);
+            }
+            let _ = ev_tx.send(AgentChatEvent::Error(format!(
+                "Failed to launch `{}`: {e}",
+                req.binary_path.display()
+            )));
+            let _ = ev_tx.send(AgentChatEvent::Done { exit_code: -1 });
+            return;
+        }
+    };
+
+    let Some(mut stdin) = child.stdin.take() else {
+        if let Some(p) = temp_mcp_cfg.take() {
+            let _ = std::fs::remove_file(p);
+        }
+        let _ = ev_tx.send(AgentChatEvent::Error(
+            "Claude Code stdin unavailable".into(),
+        ));
+        let _ = ev_tx.send(AgentChatEvent::Done { exit_code: -1 });
+        return;
+    };
+    let Some(stdout) = child.stdout.take() else {
+        if let Some(p) = temp_mcp_cfg.take() {
+            let _ = std::fs::remove_file(p);
+        }
+        let _ = ev_tx.send(AgentChatEvent::Error(
+            "Claude Code stdout unavailable".into(),
+        ));
+        let _ = ev_tx.send(AgentChatEvent::Done { exit_code: -1 });
+        return;
+    };
+    let stderr = child.stderr.take();
+
+    let stderr_task = tokio::spawn(async move {
+        let mut collected = String::new();
+        if let Some(err_stream) = stderr {
+            let mut reader = BufReader::new(err_stream).lines();
+            while let Ok(Some(line)) = reader.next_line().await {
+                let trimmed = line.trim();
+                if !trimmed.is_empty() {
+                    if !collected.is_empty() {
+                        collected.push('\n');
+                    }
+                    if collected.len() < 4000 {
+                        collected.push_str(trimmed);
+                    }
+                }
+            }
+        }
+        collected
+    });
+
+    let serialize_line = |v: Value| -> String {
+        let mut s = serde_json::to_string(&v).unwrap_or_default();
+        s.push('\n');
+        s
+    };
+
+    let init_req = serde_json::json!({
+        "type": "control_request",
+        "request_id": "tvx-init",
+        "request": { "subtype": "initialize" }
+    });
+    if stdin
+        .write_all(serialize_line(init_req).as_bytes())
+        .await
+        .is_err()
+        || stdin.flush().await.is_err()
+    {
+        let _ = child.start_kill();
+        let _ = child.wait().await;
+        if let Some(p) = temp_mcp_cfg.take() {
+            let _ = std::fs::remove_file(p);
+        }
+        let stderr_text = stderr_task.await.unwrap_or_default();
+        let _ = ev_tx.send(AgentChatEvent::Error(if stderr_text.is_empty() {
+            "Failed to initialize Claude Code stream-json session.".into()
+        } else {
+            stderr_text
+        }));
+        let _ = ev_tx.send(AgentChatEvent::Done { exit_code: -1 });
+        return;
+    }
+
+    let user_msg = serde_json::json!({
+        "type": "user",
+        "message": {
+            "role": "user",
+            "content": prompt_text,
+        }
+    });
+    let user_msg_line = serialize_line(user_msg);
+
+    let mut lines = BufReader::new(stdout).lines();
+    let mut parser_state = ParserState::default();
+    let mut pending_permissions: HashMap<String, ClaudePendingPermission> = HashMap::new();
+    let mut session_allowed_tools: HashSet<String> = HashSet::new();
+    let mut user_sent = false;
+    let mut cancelled = false;
+    let mut got_result = false;
+    let init_deadline = tokio::time::sleep(Duration::from_secs(5));
+    tokio::pin!(init_deadline);
+
+    loop {
+        tokio::select! {
+            _ = &mut init_deadline, if !user_sent => {
+                user_sent = true;
+                let _ = stdin.write_all(user_msg_line.as_bytes()).await;
+                let _ = stdin.flush().await;
+            }
+            Some(decision) = permission_rx.recv() => {
+                if let Some(pending) = pending_permissions.remove(&decision.request_id) {
+                    if decision.choice_id == "allow_session" || decision.choice_id == "allow_always" {
+                        session_allowed_tools.insert(pending.tool_name.clone());
+                    }
+                    let reply = pending.reply_for(&decision.choice_id);
+                    let _ = stdin.write_all(serialize_line(reply).as_bytes()).await;
+                    let _ = stdin.flush().await;
+                }
+            }
+            _ = &mut cancel_rx => {
+                cancelled = true;
+                for (req_key, pending) in pending_permissions.drain() {
+                    let _ = stdin
+                        .write_all(serialize_line(pending.reply_for("deny")).as_bytes())
+                        .await;
+                    let _ = ev_tx.send(AgentChatEvent::PermissionResolved { request_id: req_key });
+                }
+                let interrupt = serde_json::json!({
+                    "type": "control_request",
+                    "request_id": "tvx-interrupt",
+                    "request": { "subtype": "interrupt" }
+                });
+                let _ = stdin.write_all(serialize_line(interrupt).as_bytes()).await;
+                let _ = stdin.flush().await;
+                let _ = tokio::time::timeout(Duration::from_millis(350), lines.next_line()).await;
+                break;
+            }
+            next = lines.next_line() => {
+                let Ok(Some(line)) = next else { break };
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+
+                if trimmed.starts_with('{')
+                    && let Ok(val) = serde_json::from_str::<Value>(trimmed)
+                {
+                    match val.get("type").and_then(Value::as_str) {
+                        Some("control_response") => {
+                            let resp_id = val
+                                .pointer("/response/request_id")
+                                .and_then(Value::as_str);
+                            if resp_id == Some("tvx-init") && !user_sent {
+                                user_sent = true;
+                                if stdin.write_all(user_msg_line.as_bytes()).await.is_err()
+                                    || stdin.flush().await.is_err()
+                                {
+                                    break;
+                                }
+                            }
+                            continue;
+                        }
+                        Some("control_request") => {
+                            match claude_permission_route(
+                                &val,
+                                req.permission_mode,
+                                &session_allowed_tools,
+                            ) {
+                                ClaudePermissionRoute::Reply(reply) => {
+                                    let _ = stdin
+                                        .write_all(serialize_line(reply).as_bytes())
+                                        .await;
+                                    let _ = stdin.flush().await;
+                                }
+                                ClaudePermissionRoute::Ask(prompt, pending) => {
+                                    pending_permissions.insert(prompt.request_id.clone(), pending);
+                                    let _ = ev_tx.send(AgentChatEvent::PermissionRequest(prompt));
+                                }
+                            }
+                            continue;
+                        }
+                        Some("control_cancel_request") => {
+                            if let Some(cid) = val.get("request_id").and_then(Value::as_str) {
+                                let key = format!("claude:{cid}");
+                                if pending_permissions.remove(&key).is_some() {
+                                    let _ = ev_tx.send(AgentChatEvent::PermissionResolved {
+                                        request_id: key,
+                                    });
+                                }
+                            }
+                            continue;
+                        }
+                        Some("result") => {
+                            got_result = true;
+                        }
+                        _ => {}
+                    }
+                }
+
+                for ev in parse_harness_line("claude-code", &line, &mut parser_state) {
+                    if ev_tx.send(ev).is_err() {
+                        drop(stdin);
+                        let _ = child.start_kill();
+                        let _ = child.wait().await;
+                        if let Some(p) = temp_mcp_cfg.take() {
+                            let _ = std::fs::remove_file(p);
+                        }
+                        return;
+                    }
+                }
+
+                if got_result {
+                    break;
+                }
+            }
+        }
+    }
+
+    // Close stdin so Claude exits cleanly after finishing the turn and flushes session state.
+    drop(stdin);
+    let exit_code = if cancelled {
+        let _ = child.start_kill();
+        let _ = child.wait().await;
+        130
+    } else {
+        match tokio::time::timeout(Duration::from_secs(3), child.wait()).await {
+            Ok(Ok(status)) => status.code().unwrap_or(0),
+            _ => {
+                let _ = child.start_kill();
+                let _ = child.wait().await;
+                if got_result { 0 } else { -1 }
+            }
+        }
+    };
+
+    if let Some(p) = temp_mcp_cfg.take() {
+        let _ = std::fs::remove_file(p);
+    }
+
+    if cancelled {
+        let _ = ev_tx.send(AgentChatEvent::Error("Cancelled by user.".into()));
+    } else {
+        let stderr_text = stderr_task.await.unwrap_or_default();
+        if (exit_code != 0 || !parser_state.emitted_any_text) && !stderr_text.is_empty() {
+            let _ = ev_tx.send(AgentChatEvent::Error(stderr_text));
+        }
+    }
+    let _ = ev_tx.send(AgentChatEvent::Done { exit_code });
 }
 
 fn configure_structured_child_env(cmd: &mut tokio::process::Command, req: &AgentChatTurnRequest) {
@@ -3774,5 +4360,127 @@ mod tests {
             acp_turn_events(&old_answer, true).as_slice(),
             [AgentChatEvent::TextDelta(t)] if t.contains("10 host")
         ));
+    }
+
+    #[test]
+    fn claude_permission_route_handles_mcp_bash_session_and_deny() {
+        let req: Value = serde_json::from_str(
+            r#"{"type":"control_request","request_id":"req-42","request":{"subtype":"can_use_tool","tool_name":"mcp__cua-driver__list_windows","mcp_server":{"name":"cua-driver","source":"user"},"display_name":"List Windows","input":{"on_screen_only":true},"permission_suggestions":[{"type":"addRules","rules":[{"toolName":"mcp__cua-driver__list_windows"}],"behavior":"allow","destination":"localSettings"}],"server_policy_ask_only":false,"tool_use_id":"toolu_1"}}"#,
+        )
+        .unwrap();
+
+        let empty = HashSet::new();
+        let ClaudePermissionRoute::Ask(prompt, pending) =
+            claude_permission_route(&req, AgentPermissionMode::Ask, &empty)
+        else {
+            panic!("Ask mode must show interactive approval card");
+        };
+        assert_eq!(prompt.request_id, "claude:req-42");
+        assert_eq!(prompt.category, PermissionCategory::Other);
+        assert_eq!(prompt.title, "Allow cua-driver: List Windows");
+        assert!(prompt.detail.contains("mcp__cua-driver__list_windows"));
+        assert!(prompt.detail.contains("on_screen_only"));
+        let choice_ids: Vec<&str> = prompt.choices.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(
+            choice_ids,
+            vec!["allow_once", "allow_session", "allow_always", "deny"]
+        );
+
+        let once = pending.reply_for("allow_once");
+        assert_eq!(once["type"], "control_response");
+        assert_eq!(once["response"]["request_id"], "req-42");
+        assert_eq!(once["response"]["response"]["behavior"], "allow");
+        assert_eq!(
+            once["response"]["response"]["updatedInput"]["on_screen_only"],
+            true
+        );
+
+        let session = pending.reply_for("allow_session");
+        assert_eq!(
+            session["response"]["response"]["updatedPermissions"][0]["destination"],
+            "session"
+        );
+
+        let always = pending.reply_for("allow_always");
+        assert_eq!(
+            always["response"]["response"]["updatedPermissions"][0]["destination"],
+            "localSettings"
+        );
+
+        let deny = pending.reply_for("deny");
+        assert_eq!(deny["response"]["response"]["behavior"], "deny");
+
+        // Once allowed for the session, subsequent calls auto-approve.
+        let mut allowed = HashSet::new();
+        allowed.insert("mcp__cua-driver__list_windows".to_string());
+        let ClaudePermissionRoute::Reply(auto) =
+            claude_permission_route(&req, AgentPermissionMode::Ask, &allowed)
+        else {
+            panic!("Session-allowed tool must auto-approve");
+        };
+        assert_eq!(auto["response"]["response"]["behavior"], "allow");
+
+        // FullAccess also auto-approves.
+        assert!(matches!(
+            claude_permission_route(&req, AgentPermissionMode::FullAccess, &empty),
+            ClaudePermissionRoute::Reply(_)
+        ));
+
+        // Bash prompt maps cleanly to Command category.
+        let bash_req: Value = serde_json::from_str(
+            r#"{"type":"control_request","request_id":"req-99","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"systemctl status nginx","description":"Check nginx service status"}}}"#,
+        )
+        .unwrap();
+        let ClaudePermissionRoute::Ask(bp, _) =
+            claude_permission_route(&bash_req, AgentPermissionMode::Ask, &empty)
+        else {
+            panic!("Bash must ask in Ask mode");
+        };
+        assert_eq!(bp.category, PermissionCategory::Command);
+        assert_eq!(bp.title, "Run shell command");
+        assert_eq!(bp.detail, "systemctl status nginx");
+        assert_eq!(bp.reason.as_deref(), Some("Check nginx service status"));
+    }
+
+    #[test]
+    fn claude_stream_json_invocation_uses_stdin_protocol_and_permission_prompt_tool() {
+        let req = AgentChatTurnRequest {
+            harness_id: "claude-code".into(),
+            binary_path: PathBuf::from("claude"),
+            prompt: "cek layar aku".into(),
+            resume_session_id: None,
+            model: Some("opus".into()),
+            effort: AgentEffortLevel::High,
+            permission_mode: AgentPermissionMode::Ask,
+            attachments: vec![],
+            cwd: None,
+            extra_env: vec![],
+            system_context: None,
+        };
+        let (args, prompt) =
+            build_claude_stream_json_invocation(&req, Some(Path::new("/tmp/tvx-mcp.json")));
+        assert_eq!(prompt, "cek layar aku");
+        assert!(!args.contains(&"cek layar aku".to_string()));
+        assert!(!args.contains(&"--".to_string()));
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["--input-format", "stream-json"])
+        );
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["--output-format", "stream-json"])
+        );
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["--permission-prompt-tool", "stdio"])
+        );
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["--allowedTools", "Bash(tvx:*),mcp__termivex__*"])
+        );
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["--mcp-config", "/tmp/tvx-mcp.json"])
+        );
     }
 }

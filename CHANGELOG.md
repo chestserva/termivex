@@ -2,6 +2,16 @@
 
 All notable changes to **Termivex** will be documented in this file.
 
+## [0.3.6] - 2026-12-07
+
+Interactive Claude Code permission approvals in native chat (`Ask` & `Accept Edits` modes).
+
+### Added & Fixed
+- **Interactive Claude Code Tool Approval Cards (`termivex-core`)**:
+  - Upgraded the Claude Code chat transport to bidirectional SDK `stream-json` (`--input-format stream-json --output-format stream-json --permission-prompt-tool stdio`) with `control_request` / `control_response` handling.
+  - Whenever Claude Code requests permission for any tool in `Ask` / `Accept Edits` mode (MCP tools such as `cua-driver`, `Bash`, `Edit`/`Write`, `WebFetch`/`WebSearch`, etc.), Termivex now displays its native inline Approval Card (**Allow once**, **Allow for session**, **Always allow**, **Deny**) instead of Claude Code auto-denying the tool call.
+  - Supports graceful `control_request: interrupt` cancellation and `control_cancel_request` cleanup, while sending the prompt over stdin (eliminating argv length and variadic-flag limits).
+
 ## [0.3.5] - 2026-12-07
 
 Hotfix release restoring compatibility with recent **Claude Code CLI** releases (`--allowedTools` / `--mcp-config` variadic option parsing).

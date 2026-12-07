@@ -1,6 +1,6 @@
 # Maintainer: chestserva <https://github.com/chestserva/termivex>
 pkgname=termivex
-pkgver=0.3.5
+pkgver=0.3.6
 pkgrel=1
 pkgdesc="Native GPU-accelerated SSH/SFTP client, terminal & zero-trust AI agent broker in pure Rust"
 arch=('x86_64')
