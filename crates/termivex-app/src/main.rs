@@ -4967,7 +4967,6 @@ impl Render for TermivexApp {
 
         let title_bar = TitleBar::new()
             .h(px(44.))
-            .px_3()
             .on_close_window(cx.listener(|this, _, window, cx| {
                 let dirty = this.all_dirty_files(cx);
                 if dirty.is_empty() {
@@ -4986,6 +4985,7 @@ impl Render for TermivexApp {
                     .flex_row()
                     .items_center()
                     .gap_2()
+                    .pr_2()
                     .w_full()
                     .h_full()
                     .min_w_0()
@@ -5518,6 +5518,15 @@ fn main() {
             let bounds = Bounds::centered(None, size(px(1360.), px(840.)), cx);
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar: Some(TitlebarOptions {
+                    title: Some("Termivex".into()),
+                    ..TitleBar::title_bar_options()
+                }),
+                // Match `termivex.desktop` so Wayland compositors (KDE Plasma / GNOME) show the
+                // Termivex icon instead of the generic Wayland "W" placeholder, and request
+                // client-side decorations so Termivex renders its own single unified titlebar.
+                app_id: Some("termivex".into()),
+                window_decorations: Some(WindowDecorations::Client),
                 window_min_size: if cfg!(target_os = "linux") {
                     // Tiling WMs (Hyprland) may size windows narrower than 960px
                     None

@@ -1,2 +1,8 @@
 [alias]
 xtask = "run --package xtask --"
+
+[env]
+# Always build vendored, symbol-prefixed aws-lc instead of auto-detecting a system
+# `/usr/lib/aws-lc/libcrypto.so` install, which collides with `/usr/lib/libcrypto.so`
+# (OpenSSL) during linking on distros like CachyOS / Arch.
+AWS_LC_SYS_USE_SYSTEM = "0"

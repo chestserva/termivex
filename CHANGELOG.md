@@ -2,6 +2,17 @@
 
 All notable changes to **Termivex** will be documented in this file.
 
+## [0.3.7] - 2026-12-07
+
+Linux Wayland / KDE Plasma desktop integration & build reliability release.
+
+### Fixed
+- **Unified Client-Side Titlebar & Native Wayland App Icon (`termivex-app`)**:
+  - Requested client-side window decorations (`WindowDecorations::Client`) and set `app_id = "termivex"` + window title `"Termivex"` in `WindowOptions`, eliminating the duplicate KDE Plasma / KWin server-side titlebar and generic Wayland `W` placeholder icon while showing Termivex's real icon in the taskbar, panel, and Alt+Tab switcher.
+  - Adjusted `TitleBar` right padding so native `Minimize / Maximize / Close` window controls sit flush with the top-right corner across Linux and Windows (and preserve macOS traffic-light clearance).
+- **CachyOS / Arch Build Fix (`.cargo/config.toml`)**:
+  - Set `AWS_LC_SYS_USE_SYSTEM = "0"` so `aws-lc-sys` always builds its vendored, symbol-prefixed static library instead of colliding with `/usr/lib/libcrypto.so` (OpenSSL) on distros that ship a system `aws-lc` package.
+
 ## [0.3.6] - 2026-12-07
 
 Interactive Claude Code permission approvals in native chat (`Ask` & `Accept Edits` modes).
