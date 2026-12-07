@@ -2,6 +2,15 @@
 
 All notable changes to **Termivex** will be documented in this file.
 
+## [0.3.5] - 2026-12-07
+
+Hotfix release restoring compatibility with recent **Claude Code CLI** releases (`--allowedTools` / `--mcp-config` variadic option parsing).
+
+### Fixed
+- **Claude Code Native Chat CLI Arguments (`termivex-core`)**:
+  - Terminated Claude Code option parsing with `--` before the user prompt so variadic flags (`--allowedTools <tools...>`, `--mcp-config <configs...>`) never swallow the prompt (fixing `"<prompt>" was read as a value of --allowedTools, not as a prompt`), and prompts starting with `-` are passed safely.
+  - Merged session-scoped `mcp__termivex__*` permissions into a single comma-separated `--allowedTools` value (`Bash(tvx:*),mcp__termivex__*`) when injecting `tvx mcp` via `--mcp-config`.
+
 ## [0.3.4] - 2026-12-04
 
 Quality-of-life & reliability release polishing the 1-click updater, Windows fresh-install experience, and desktop notifications.

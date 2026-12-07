@@ -1210,6 +1210,9 @@ pub fn build_turn_command(req: &AgentChatTurnRequest) -> AgentChatCommandSpec {
                 args.push("--append-system-prompt".into());
                 args.push(ctx.into());
             }
+            // Terminate option parsing so variadic flags (`--allowedTools`, `--mcp-config`)
+            // never consume the user prompt as a flag value (and prompts starting with `-` work).
+            args.push("--".into());
             args.push(prompt_with_files);
         }
         "codex" => {
@@ -1343,6 +1346,44 @@ fn find_sibling_tvx_binary() -> Option<PathBuf> {
     if cand.is_file() { Some(cand) } else { None }
 }
 
+/// Inject session-scoped `--mcp-config` and `mcp__termivex__*` tool permission into a
+/// Claude Code command while keeping a single comma-separated `--allowedTools` value and
+/// preserving the `-- <prompt>` delimiter so variadic flags never swallow the prompt.
+fn inject_claude_session_mcp_args(
+    args: &mut Vec<String>,
+    cfg_path: &Path,
+    permission_mode: AgentPermissionMode,
+) {
+    let prompt_arg = args.pop();
+    if args.last().is_some_and(|a| a == "--") {
+        args.pop();
+    }
+
+    args.push("--mcp-config".into());
+    args.push(cfg_path.to_string_lossy().to_string());
+
+    if permission_mode != AgentPermissionMode::FullAccess {
+        if let Some(idx) = args.iter().position(|a| a == "--allowedTools")
+            && let Some(existing) = args.get_mut(idx + 1)
+        {
+            if !existing.split(',').any(|t| t.trim() == "mcp__termivex__*") {
+                if !existing.is_empty() {
+                    existing.push(',');
+                }
+                existing.push_str("mcp__termivex__*");
+            }
+        } else {
+            args.push("--allowedTools".into());
+            args.push("mcp__termivex__*".into());
+        }
+    }
+
+    if let Some(p) = prompt_arg {
+        args.push("--".into());
+        args.push(p);
+    }
+}
+
 /// Spawn a streaming headless chat turn on the Tokio runtime using Termivex's hybrid transport:
 /// - `claude-code`: `claude -p --output-format stream-json` + per-session `--mcp-config` (`tvx mcp`)
 /// - `pi`: `pi --mode rpc` (structured JSON-RPC with `abort` cancellation)
@@ -1384,16 +1425,7 @@ pub fn spawn_chat_turn(req: AgentChatTurnRequest) -> RunningChatTurn {
             && let Some(cfg_path) =
                 crate::agent::mcp_server::write_session_mcp_config_file(&tvx_bin, &req.extra_env)
         {
-            let prompt_arg = spec.args.pop();
-            spec.args.push("--mcp-config".into());
-            spec.args.push(cfg_path.to_string_lossy().to_string());
-            if req.permission_mode != AgentPermissionMode::FullAccess {
-                spec.args.push("--allowedTools".into());
-                spec.args.push("mcp__termivex__*".into());
-            }
-            if let Some(p) = prompt_arg {
-                spec.args.push(p);
-            }
+            inject_claude_session_mcp_args(&mut spec.args, &cfg_path, req.permission_mode);
             temp_mcp_cfg = Some(cfg_path);
         }
 
@@ -3320,6 +3352,13 @@ mod tests {
         assert!(claude_ask.args.contains(&"Bash(tvx:*)".to_string()));
         assert!(claude_ask.args.contains(&"--effort".to_string()));
         assert!(claude_ask.args.contains(&"high".to_string()));
+        assert_eq!(
+            claude_ask
+                .args
+                .get(claude_ask.args.len() - 2)
+                .map(String::as_str),
+            Some("--")
+        );
 
         let claude_full = build_turn_command(&mk(
             "claude-code",
@@ -3331,6 +3370,58 @@ mod tests {
             claude_full
                 .args
                 .contains(&"--dangerously-skip-permissions".to_string())
+        );
+        assert_eq!(
+            claude_full
+                .args
+                .get(claude_full.args.len() - 2)
+                .map(String::as_str),
+            Some("--")
+        );
+
+        // Session MCP injection must merge `--allowedTools` into one comma-separated value
+        // and keep `-- <prompt>` at the end so variadic flags never swallow the prompt.
+        let mut ask_with_mcp = claude_ask.args.clone();
+        inject_claude_session_mcp_args(
+            &mut ask_with_mcp,
+            Path::new("/tmp/tvx-mcp.json"),
+            AgentPermissionMode::Ask,
+        );
+        assert_eq!(
+            ask_with_mcp
+                .iter()
+                .filter(|a| a.as_str() == "--allowedTools")
+                .count(),
+            1
+        );
+        let allowed_idx = ask_with_mcp
+            .iter()
+            .position(|a| a == "--allowedTools")
+            .unwrap();
+        assert_eq!(
+            ask_with_mcp[allowed_idx + 1],
+            "Bash(tvx:*),mcp__termivex__*"
+        );
+        assert!(ask_with_mcp.contains(&"--mcp-config".to_string()));
+        assert_eq!(
+            ask_with_mcp.get(ask_with_mcp.len() - 2).map(String::as_str),
+            Some("--")
+        );
+        assert!(ask_with_mcp.last().unwrap().starts_with("check uptime"));
+
+        let mut full_with_mcp = claude_full.args.clone();
+        inject_claude_session_mcp_args(
+            &mut full_with_mcp,
+            Path::new("/tmp/tvx-mcp.json"),
+            AgentPermissionMode::FullAccess,
+        );
+        assert!(!full_with_mcp.contains(&"--allowedTools".to_string()));
+        assert!(full_with_mcp.contains(&"--mcp-config".to_string()));
+        assert_eq!(
+            full_with_mcp
+                .get(full_with_mcp.len() - 2)
+                .map(String::as_str),
+            Some("--")
         );
 
         let codex =
