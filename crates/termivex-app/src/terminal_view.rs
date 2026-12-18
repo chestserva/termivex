@@ -1,7 +1,7 @@
 //! Native GPU-accelerated Terminal Emulator view powered by `termivex-terminal` (`alacritty_terminal`).
 
 use crate::theme::{
-    self, ACCENT, ACCENT_SOFT, CANVAS, CHROME, FG, HdButtonExt as _, LINE, MUTED, RAISED, SURFACE,
+    self, ACCENT, ACCENT_SOFT, CHROME, FG, HdButtonExt as _, LINE, MUTED, RAISED, SURFACE,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::Sizable as _;
@@ -861,7 +861,6 @@ impl Render for TerminalView {
             .flex()
             .flex_col()
             .size_full()
-            .bg(theme::c(CANVAS))
             .cursor_text()
             .overflow_hidden()
             .key_context("Terminal")

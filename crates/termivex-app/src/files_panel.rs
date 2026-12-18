@@ -392,7 +392,7 @@ impl FilesPanelView {
 }
 
 impl Render for FilesPanelView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let unavailable_reason = self.context.as_ref().and_then(|c| c.reason.clone());
 
         let mut flat_tree = Vec::new();
@@ -405,11 +405,14 @@ impl Render for FilesPanelView {
             .as_ref()
             .and_then(|p| self.open_docs.iter().position(|d| &d.path == p));
 
+        let radii = gpui_kit::component::window_corner_radii(window, cx);
+
         div()
             .flex()
             .flex_col()
             .size_full()
             .bg(theme::c(CHROME))
+            .rounded_br(radii.bottom_right)
             .border_l_1()
             .border_color(theme::c(LINE))
             // Header

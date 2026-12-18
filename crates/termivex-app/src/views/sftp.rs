@@ -727,7 +727,6 @@ impl TermivexApp {
             .flex()
             .flex_col()
             .size_full()
-            .bg(theme::c(CANVAS))
             .overflow_hidden()
             // Top bar with clean searchable Host Selector trigger
             .child(

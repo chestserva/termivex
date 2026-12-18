@@ -229,7 +229,6 @@ impl TermivexApp {
             .flex()
             .flex_col()
             .size_full()
-            .bg(theme::c(CANVAS))
             .overflow_hidden()
             // Page Header
             .child(

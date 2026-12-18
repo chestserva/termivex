@@ -1,8 +1,6 @@
 use crate::TermivexApp;
 use crate::app_models::{ActiveModal, ProjectFormModal};
-use crate::theme::{
-    self, ACCENT, CANVAS, CHROME, FG, HdButtonExt as _, LINE, MUTED, SOFT, SURFACE,
-};
+use crate::theme::{self, ACCENT, CHROME, FG, HdButtonExt as _, LINE, MUTED, SOFT, SURFACE};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::InputState;
@@ -55,7 +53,6 @@ impl TermivexApp {
             .flex()
             .flex_col()
             .size_full()
-            .bg(theme::c(CANVAS))
             .overflow_hidden()
             .child(
                 div()

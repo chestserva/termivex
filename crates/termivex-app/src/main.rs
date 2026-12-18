@@ -21,7 +21,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{InputState, TextareaState};
 use gpui_kit::component::resizable::{h_resizable, resizable_panel, v_resizable};
-use gpui_kit::component::{Icon, Sizable as _, TitleBar};
+use gpui_kit::component::{Icon, Sizable as _, TitleBar, window_corner_radii};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -3295,7 +3295,8 @@ impl TermivexApp {
             .collect()
     }
 
-    fn render_sidebar(&self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_sidebar(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let radii = window_corner_radii(window, cx);
         let active_agent_sessions = self.core.broker.active_session_count();
         let nav_items: [(NavSection, &str, IconName, Option<usize>); 8] = [
             (
@@ -3393,6 +3394,7 @@ impl TermivexApp {
             .flex_shrink_0()
             .h_full()
             .bg(theme::c(theme::CHROME))
+            .rounded_bl(radii.bottom_left)
             .border_r_1()
             .border_color(theme::c(theme::LINE_SUBTLE))
             .flex()
@@ -4270,8 +4272,10 @@ impl TermivexApp {
     fn render_terminal_workspace(
         &self,
         tab_idx: usize,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let radii = window_corner_radii(window, cx);
         let tab = &self.tabs[tab_idx];
         let tab_id = tab.id.clone();
         let tab_id_files = tab.id.clone();
@@ -4352,6 +4356,10 @@ impl TermivexApp {
             .flex_col()
             .size_full()
             .bg(theme::c(theme::CANVAS))
+            .rounded_bl(radii.bottom_left)
+            .when(!self.agent_drawer.open, |d| {
+                d.rounded_br(radii.bottom_right)
+            })
             .overflow_hidden()
             // Terminal Workspace Action Bar
             .child(
@@ -4752,6 +4760,10 @@ impl TermivexApp {
                         .flex_shrink_0()
                         .px_3()
                         .bg(theme::c(theme::CHROME))
+                        .rounded_bl(radii.bottom_left)
+                        .when(!self.agent_drawer.open, |d| {
+                            d.rounded_br(radii.bottom_right)
+                        })
                         .border_t_1()
                         .border_color(theme::c(theme::LINE_SUBTLE))
                         .flex()
@@ -5309,8 +5321,11 @@ impl Render for TermivexApp {
                     ),
             );
 
+        let radii = window_corner_radii(window, cx);
+
         let main_body: AnyElement = if let Some(idx) = active_tab_index {
-            self.render_terminal_workspace(idx, cx).into_any_element()
+            self.render_terminal_workspace(idx, window, cx)
+                .into_any_element()
         } else {
             let content: AnyElement = match self.active_section {
                 NavSection::Hosts => self.render_hosts_view(window, cx).into_any_element(),
@@ -5339,6 +5354,10 @@ impl Render for TermivexApp {
                         .flex_1()
                         .min_w_0()
                         .h_full()
+                        .bg(theme::c(theme::CANVAS))
+                        .when(!self.agent_drawer.open, |d| {
+                            d.rounded_br(radii.bottom_right)
+                        })
                         .overflow_hidden()
                         .child(content),
                 )
@@ -5352,6 +5371,11 @@ impl Render for TermivexApp {
             .size_full()
             .font_family(theme::ui_font())
             .bg(theme::c(theme::CHROME))
+            .rounded_tl(radii.top_left)
+            .rounded_tr(radii.top_right)
+            .rounded_bl(radii.bottom_left)
+            .rounded_br(radii.bottom_right)
+            .overflow_hidden()
             .text_color(theme::c(theme::FG))
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, window, cx| {
                 if this.agent_drawer.resizing_drawer {

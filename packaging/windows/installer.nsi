@@ -6,7 +6,7 @@ Unicode True
 !include "LogicLib.nsh"
 
 !ifndef APP_VERSION
-  !define APP_VERSION "0.3.8"
+  !define APP_VERSION "0.3.9"
 !endif
 !ifndef BIN_PATH
   !define BIN_PATH "..\..\target\release\termivex.exe"

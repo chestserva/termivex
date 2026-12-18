@@ -1,7 +1,6 @@
 use crate::TermivexApp;
 use crate::theme::{
-    self, ACCENT, ACCENT_SOFT, CANVAS, FAINT, FG, HdButtonExt as _, LINE, MUTED, OK, OK_SOFT, SOFT,
-    SURFACE,
+    self, ACCENT, ACCENT_SOFT, FAINT, FG, HdButtonExt as _, LINE, MUTED, OK, OK_SOFT, SOFT, SURFACE,
 };
 use chrono::{DateTime, Local};
 use gpui_kit::assets::IconName;
@@ -45,7 +44,6 @@ impl TermivexApp {
             .flex()
             .flex_col()
             .size_full()
-            .bg(theme::c(CANVAS))
             .overflow_hidden()
             // Header
             .child(

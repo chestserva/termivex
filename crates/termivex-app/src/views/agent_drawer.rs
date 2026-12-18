@@ -1702,6 +1702,7 @@ impl TermivexApp {
             .drawer_width
             .clamp(MIN_AGENT_DRAWER_WIDTH, MAX_AGENT_DRAWER_WIDTH);
         let resizing = self.agent_drawer.resizing_drawer;
+        let radii = gpui_kit::component::window_corner_radii(window, cx);
 
         div()
             .relative()
@@ -1711,6 +1712,7 @@ impl TermivexApp {
             .flex()
             .flex_row()
             .bg(theme::c(CHROME))
+            .rounded_br(radii.bottom_right)
             .border_l_1()
             .border_color(if resizing {
                 theme::hsla(ACCENT)
@@ -1761,6 +1763,7 @@ impl TermivexApp {
         let default_hid = self.resolve_default_harness_id();
         let default_name = self.harness_display_name(&default_hid);
         let active_tid = self.agent_drawer.active_thread_id.clone();
+        let radii = gpui_kit::component::window_corner_radii(window, cx);
 
         let left_rail = div()
             .w(px(268.))
@@ -1769,6 +1772,7 @@ impl TermivexApp {
             .flex()
             .flex_col()
             .bg(theme::c(CHROME))
+            .rounded_bl(radii.bottom_left)
             .border_r_1()
             .border_color(theme::c(LINE))
             .overflow_hidden()
@@ -1951,6 +1955,8 @@ impl TermivexApp {
             .flex()
             .flex_row()
             .bg(theme::c(CANVAS))
+            .rounded_bl(radii.bottom_left)
+            .rounded_br(radii.bottom_right)
             .overflow_hidden()
             .child(left_rail)
             .child(

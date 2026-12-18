@@ -2,6 +2,15 @@
 
 All notable changes to **Termivex** will be documented in this file.
 
+## [0.3.9] - 2026-12-18
+
+Native rounded client-side window polish matching OS desktop aesthetics.
+
+### Changed & Fixed
+- **Rounded Client-Side Window Corners & Subtle Frame Rim (`termivex-app`)**:
+  - Set `theme.window_radius = 10px` and `theme.window_border` so floating Linux Wayland/X11 windows render smooth OS-style rounded corners with transparent corner masks, soft drop shadows, concentric top-right Close-button rounding, and automatic square edges when maximized or tiled.
+  - Propagated `window_corner_radii(window, cx)` across all corner-touching surfaces (root frame, Vault sidebar & views, Terminal Workspace & Server Status Bar, Files/Docker side panels, right Agent Drawer, and full-screen Agents Mode) so no square backgrounds bleed through the bottom corners.
+
 ## [0.3.8] - 2026-12-18
 
 Terminal keyboard input hotfix restoring shell `Tab` autocompletion and `Shift+Tab` / `Ctrl+C` reliability.

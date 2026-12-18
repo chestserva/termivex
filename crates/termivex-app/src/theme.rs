@@ -419,6 +419,7 @@ pub fn apply_termivex_theme(window: Option<&mut Window>, cx: &mut App) {
         theme.mono_font_size = px(13.5);
         theme.radius = px(6.0);
         theme.radius_lg = px(10.0);
+        theme.window_radius = px(10.0);
         theme.shadow = false;
 
         theme.background = hsla(CANVAS);
@@ -426,6 +427,7 @@ pub fn apply_termivex_theme(window: Option<&mut Window>, cx: &mut App) {
         theme.muted = hsla(SURFACE);
         theme.muted_foreground = hsla(MUTED);
         theme.border = hsla(LINE);
+        theme.window_border = hsla(LINE_STRONG);
         theme.input = hsla(LINE);
         theme.ring = hsla(ACCENT);
 

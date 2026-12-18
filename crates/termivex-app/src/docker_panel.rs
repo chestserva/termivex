@@ -415,7 +415,7 @@ impl DockerPanelView {
 }
 
 impl Render for DockerPanelView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let query = self.search_input.read(cx).value().trim().to_lowercase();
         let running_count = self.containers.iter().filter(|c| c.is_running()).count();
         let total_count = self.containers.len();
@@ -445,12 +445,14 @@ impl Render for DockerPanelView {
             .collect();
 
         let active_log_cid = self.live_logs.as_ref().map(|l| l.container_id.clone());
+        let radii = gpui_kit::component::window_corner_radii(window, cx);
 
         div()
             .flex()
             .flex_col()
             .size_full()
             .bg(theme::c(CHROME))
+            .rounded_br(radii.bottom_right)
             .border_l_1()
             .border_color(theme::c(LINE_SUBTLE))
             .overflow_hidden()
