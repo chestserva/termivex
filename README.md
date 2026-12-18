@@ -17,7 +17,7 @@
   </p>
 
   <br />
-  <img src="assets/demo.gif" alt="Termivex — Native GPU-accelerated SSH Client, Terminal & Zero-Trust AI Agent Workspace" width="600" />
+  <img src="assets/demo.gif" alt="Termivex — Native GPU-accelerated SSH Client, Terminal & Zero-Trust AI Agent Workspace" width="860" />
 </div>
 
 ---
