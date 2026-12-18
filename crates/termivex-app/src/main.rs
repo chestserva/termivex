@@ -5513,6 +5513,7 @@ fn main() {
         .with_assets(TermivexAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
+            terminal_view::init_keybindings(cx);
             theme::apply_termivex_theme(None, cx);
 
             let bounds = Bounds::centered(None, size(px(1360.), px(840.)), cx);

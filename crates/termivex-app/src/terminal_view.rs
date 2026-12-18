@@ -23,6 +23,20 @@ const CELL_HEIGHT_PX: f32 = 20.5;
 const GRID_PAD_X: f32 = 12.0;
 const GRID_PAD_Y: f32 = 10.0;
 
+actions!(terminal, [SendTab, SendBackTab, SendCtrlC]);
+
+/// Bind terminal-owned keys in the `"Terminal"` key context so `gpui-base`'s `Root`
+/// focus-traversal (`tab` / `shift-tab`) and `Copy` (`ctrl-c`) actions never steal
+/// autocomplete or SIGINT while a terminal pane has keyboard focus.
+pub fn init_keybindings(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("tab", SendTab, Some("Terminal")),
+        KeyBinding::new("shift-tab", SendBackTab, Some("Terminal")),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-c", SendCtrlC, Some("Terminal")),
+    ]);
+}
+
 #[derive(Clone)]
 pub struct BroadcastSink {
     pub session_id: String,
@@ -418,6 +432,46 @@ impl TerminalView {
         }
     }
 
+    fn send_terminal_input_bytes(&mut self, bytes: Vec<u8>, cx: &mut Context<Self>) {
+        if self.selection.is_some() {
+            self.selection = None;
+            cx.notify();
+        }
+        if let Ok(mut emu) = self.emulator.lock() {
+            emu.scroll_to_bottom();
+        }
+        self.send_bytes(bytes);
+    }
+
+    fn handle_send_tab(&mut self, _: &SendTab, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.focus_handle.is_focused(window) {
+            cx.propagate();
+            return;
+        }
+        self.send_terminal_input_bytes(b"\t".to_vec(), cx);
+    }
+
+    fn handle_send_back_tab(
+        &mut self,
+        _: &SendBackTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.focus_handle.is_focused(window) {
+            cx.propagate();
+            return;
+        }
+        self.send_terminal_input_bytes(b"\x1b[Z".to_vec(), cx);
+    }
+
+    fn handle_send_ctrl_c(&mut self, _: &SendCtrlC, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.focus_handle.is_focused(window) {
+            cx.propagate();
+            return;
+        }
+        self.send_terminal_input_bytes(b"\x03".to_vec(), cx);
+    }
+
     fn handle_key_down(
         &mut self,
         event: &KeyDownEvent,
@@ -810,7 +864,11 @@ impl Render for TerminalView {
             .bg(theme::c(CANVAS))
             .cursor_text()
             .overflow_hidden()
+            .key_context("Terminal")
             .track_focus(&self.focus_handle)
+            .on_action(cx.listener(Self::handle_send_tab))
+            .on_action(cx.listener(Self::handle_send_back_tab))
+            .on_action(cx.listener(Self::handle_send_ctrl_c))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, ev: &MouseDownEvent, window, cx| {

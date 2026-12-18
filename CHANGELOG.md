@@ -2,6 +2,15 @@
 
 All notable changes to **Termivex** will be documented in this file.
 
+## [0.3.8] - 2026-12-18
+
+Terminal keyboard input hotfix restoring shell `Tab` autocompletion and `Shift+Tab` / `Ctrl+C` reliability.
+
+### Fixed
+- **Terminal `Tab` / `Shift+Tab` / `Ctrl+C` Key Capture (`termivex-app`)**:
+  - Added a dedicated `"Terminal"` key context on `TerminalView` with explicit `SendTab`, `SendBackTab`, and `SendCtrlC` actions bound above `gpui-base`'s `Root` focus-traversal (`Tab` / `TabPrev`) and `Copy` (`Ctrl+C`) bindings.
+  - Pressing `Tab` inside a focused local or SSH terminal now sends `\t` directly to the shell for autocomplete (instead of moving focus to the titlebar `+` button), while `Shift+Tab` sends `\x1b[Z` and `Ctrl+C` reliably sends SIGINT (`\x03`). Focus traversal and copy continue to work normally in dialogs, forms, and the inline terminal search bar.
+
 ## [0.3.7] - 2026-12-07
 
 Linux Wayland / KDE Plasma desktop integration & build reliability release.
