@@ -13,6 +13,7 @@
 use crate::TermivexApp;
 use crate::app_models::{
     AgentChatMessage, AgentChatRole, AgentChatThread, AgentChatToolCall, AgentDrawerPopover,
+    NavSection, TabKind,
 };
 use crate::theme::{
     self, ACCENT, ACCENT_SOFT, CANVAS, CHROME, DANGER, DANGER_SOFT, FG, HdButtonExt, LINE,
@@ -1220,13 +1221,22 @@ impl TermivexApp {
             })
             .collect();
 
+        let effort = self.agent_drawer.effort;
         let selected_model = self
             .agent_drawer
             .selected_models
             .get(&hid)
             .cloned()
-            .filter(|m| !m.trim().is_empty());
-        let effort = self.agent_drawer.effort;
+            .filter(|m| !m.trim().is_empty())
+            .map(|m| {
+                if hid == "antigravity-cli"
+                    && let Some(cat) = self.agent_drawer.model_catalogs.get(&hid)
+                {
+                    termivex_core::agent::chat::resolve_antigravity_model_id(&m, effort, cat)
+                } else {
+                    m
+                }
+            });
         let permission_mode = self.agent_drawer.permission_mode;
 
         // Ensure an active thread matching this harness exists
@@ -1325,6 +1335,7 @@ impl TermivexApp {
             cwd,
             extra_env,
             system_context: Some(system_context),
+            live_context: self.build_live_workspace_context(cx),
         };
 
         let _guard = self.rt.enter();
@@ -1629,6 +1640,133 @@ impl TermivexApp {
             ));
         }
         out
+    }
+
+    /// Build a compact, redacted live snapshot of what the user is currently viewing inside
+    /// Termivex (active terminal tab & visible screen, open tabs, active Vault page, server
+    /// metrics) so every agent turn has up-to-date awareness without needing OS screenshots.
+    pub fn build_live_workspace_context(&self, cx: &App) -> Option<String> {
+        use std::fmt::Write as _;
+
+        let mut out = String::new();
+        let tab_list: Vec<String> = self
+            .tabs
+            .iter()
+            .map(|t| {
+                let is_active = self.active_tab_id.as_deref() == Some(t.id.as_str());
+                if is_active {
+                    format!("{} [active]", t.title)
+                } else {
+                    t.title.clone()
+                }
+            })
+            .collect();
+
+        if let Some(tab_id) = &self.active_tab_id
+            && let Some(tab) = self.tabs.iter().find(|t| &t.id == tab_id)
+        {
+            let _ = writeln!(out, "Current view: Terminal tab \"{}\"", tab.title);
+            if let Some(pane) = tab.focused_pane() {
+                let (kind, vault_host_id) = match &pane.kind {
+                    TabKind::Ssh { host_id } => ("SSH", Some(host_id.as_str())),
+                    TabKind::SshConfig { .. } => ("SSH (~/.ssh/config)", None),
+                    TabKind::ContainerExec { .. } => ("Container shell", None),
+                    TabKind::Replay { .. } => ("Recording replay", None),
+                    TabKind::Local { .. } => ("Local shell", None),
+                };
+                let _ = writeln!(
+                    out,
+                    "Focused pane ({kind}): {} ({})",
+                    pane.title, pane.subtitle
+                );
+                if let Some(cwd) = pane.cwd.as_deref().filter(|s| !s.is_empty()) {
+                    let _ = writeln!(out, "Working directory: {cwd}");
+                }
+                if tab.panes.len() > 1 {
+                    let _ = writeln!(out, "Split panes in tab: {}", tab.panes.len());
+                }
+                let mut open_panels = Vec::new();
+                if tab.files_open {
+                    open_panels.push("Files");
+                }
+                if tab.docker_open {
+                    open_panels.push("Docker");
+                }
+                if !open_panels.is_empty() {
+                    let _ = writeln!(out, "Open side panels: {}", open_panels.join(", "));
+                }
+                if let Some(snap) = &pane.server_status.snapshot {
+                    let cpu = snap
+                        .cpu_pct
+                        .map(|c| format!("{c:.0}%"))
+                        .unwrap_or_else(|| "n/a".into());
+                    let _ = writeln!(
+                        out,
+                        "Live server metrics: CPU {cpu}, RAM {:.0}%, Disk {:.0}%, Load {:.2}/{:.2}/{:.2}",
+                        snap.mem_pct, snap.disk_pct, snap.load_1m, snap.load_5m, snap.load_15m
+                    );
+                }
+
+                // Respect Zero-Trust host policy and the user's Screen toggle.
+                let host_locked = vault_host_id.is_some_and(|hid| {
+                    self.hosts
+                        .iter()
+                        .find(|h| h.id == hid)
+                        .is_some_and(|h| h.agent_access.eq_ignore_ascii_case("none"))
+                });
+                if host_locked {
+                    let _ = writeln!(
+                        out,
+                        "Terminal screen: (hidden by Zero-Trust policy — host agent access is set to None)"
+                    );
+                } else if !self.agent_drawer.share_screen_context {
+                    let _ = writeln!(out, "Terminal screen: (sharing paused by user)");
+                } else if let Some(raw_screen) = pane.terminal.read(cx).visible_text() {
+                    let lines: Vec<&str> = raw_screen
+                        .lines()
+                        .map(str::trim_end)
+                        .filter(|l| !l.is_empty())
+                        .collect();
+                    if !lines.is_empty() {
+                        let start = lines.len().saturating_sub(60);
+                        let tail = lines[start..].join("\n");
+                        let (redacted, _) = termivex_core::agent::redaction::redact_secrets(&tail);
+                        let clipped = if redacted.len() > 6000 {
+                            let mut idx = redacted.len() - 6000;
+                            while !redacted.is_char_boundary(idx) {
+                                idx += 1;
+                            }
+                            format!("…\n{}", &redacted[idx..])
+                        } else {
+                            redacted
+                        };
+                        let _ = writeln!(out, "Visible terminal screen:\n```\n{clipped}\n```");
+                    }
+                }
+            }
+        } else {
+            let section_name = match self.active_section {
+                NavSection::Hosts => "Hosts",
+                NavSection::Projects => "Projects",
+                NavSection::Sftp => "SFTP",
+                NavSection::Keychain => "Keychain",
+                NavSection::PortForward => "Tunnels",
+                NavSection::Snippets => "Snippets",
+                NavSection::Recordings => "Recordings",
+                NavSection::Agents => "Agents Hub",
+            };
+            let _ = writeln!(out, "Current view: Vault -> {section_name}");
+        }
+
+        if !tab_list.is_empty() {
+            let _ = writeln!(out, "Open terminal tabs: {}", tab_list.join(", "));
+        }
+        let trimmed = out.trim().to_string();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed)
+        }
     }
 
     /// Short human-readable context label + system prompt preamble for the active SSH/Vault tab.
@@ -2583,6 +2721,19 @@ impl TermivexApp {
                 .unwrap_or_else(|| selected_model_id.clone())
         };
         let effort = self.agent_drawer.effort;
+        let supported_efforts =
+            supported_efforts_for_selection(harness_id, &selected_model_id, &catalog);
+        let effective_effort_label = if supported_efforts.is_empty() {
+            None
+        } else if supported_efforts.contains(&effort) {
+            Some(effort.short_label())
+        } else {
+            supported_efforts
+                .iter()
+                .find(|&&l| l == AgentEffortLevel::High)
+                .or_else(|| supported_efforts.first())
+                .map(|l| l.short_label())
+        };
         let perm = self.agent_drawer.permission_mode;
         let ctx_pct = if context_window > 0 {
             ((input_tokens as f64 / context_window as f64) * 100.0).min(100.0) as u64
@@ -2803,12 +2954,14 @@ impl TermivexApp {
                                             .truncate()
                                             .child(model_display),
                                     )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(theme::c(MUTED))
-                                            .child(effort.short_label()),
-                                    )
+                                    .when_some(effective_effort_label, |d, label| {
+                                        d.child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme::c(MUTED))
+                                                .child(label),
+                                        )
+                                    })
                                     .child(theme::icon(IconName::ChevronDown, 12.0, MUTED)),
                             )
                             // Orca-style Circular Progress Ring Context Indicator (no text percentage!)
@@ -2902,12 +3055,16 @@ impl TermivexApp {
         } else {
             format!("{allowed_count} hosts")
         };
-        let active_target_label: Option<String> = self
+        let active_pane = self
             .active_tab_id
             .as_ref()
             .and_then(|tid| self.tabs.iter().find(|t| &t.id == tid))
-            .and_then(|tab| tab.focused_pane())
-            .map(|pane| pane.title.clone());
+            .and_then(|tab| tab.focused_pane());
+        let active_target_label: Option<String> = active_pane.map(|pane| pane.title.clone());
+        let screen_locked = active_pane.is_some_and(|pane| {
+            matches!(&pane.kind, TabKind::Ssh { host_id } if self.hosts.iter().find(|h| h.id == *host_id).is_some_and(|h| h.agent_access.eq_ignore_ascii_case("none")))
+        });
+        let screen_on = self.agent_drawer.share_screen_context;
 
         let footer_strip = div()
             .w_full()
@@ -2960,6 +3117,57 @@ impl TermivexApp {
                     }))
                     .child(theme::icon(IconName::Folder, 12.0, MUTED))
                     .child(hosts_label),
+            )
+            .child(
+                div()
+                    .id("composer-footer-screen")
+                    .ml_auto()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .px_1p5()
+                    .py_0p5()
+                    .rounded_md()
+                    .text_xs()
+                    .text_color(theme::c(if screen_locked {
+                        WARN_SOFT
+                    } else if screen_on {
+                        OK_SOFT
+                    } else {
+                        MUTED
+                    }))
+                    .when(!screen_locked, |d| {
+                        d.cursor_pointer()
+                            .hover(|h| h.bg(theme::c(RAISED)).text_color(theme::c(FG)))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.agent_drawer.share_screen_context =
+                                    !this.agent_drawer.share_screen_context;
+                                cx.notify();
+                            }))
+                    })
+                    .child(theme::icon(
+                        if screen_locked {
+                            IconName::ShieldAlert
+                        } else {
+                            IconName::SquareTerminal
+                        },
+                        12.0,
+                        if screen_locked {
+                            WARN_SOFT
+                        } else if screen_on {
+                            OK_SOFT
+                        } else {
+                            MUTED
+                        },
+                    ))
+                    .child(if screen_locked {
+                        "Screen Locked"
+                    } else if screen_on {
+                        "Screen On"
+                    } else {
+                        "Screen Off"
+                    }),
             );
         let _ = context_label;
 
@@ -4033,6 +4241,18 @@ impl TermivexApp {
         let hid_owned = harness_id.to_string();
         let hid_refresh = harness_id.to_string();
         let is_loading = self.agent_drawer.model_loading.contains(harness_id);
+        let supported_efforts =
+            supported_efforts_for_selection(harness_id, selected_model_id, catalog);
+        let effective_effort = if supported_efforts.contains(&current_effort) {
+            current_effort
+        } else {
+            supported_efforts
+                .iter()
+                .copied()
+                .find(|&l| l == AgentEffortLevel::High)
+                .or_else(|| supported_efforts.first().copied())
+                .unwrap_or(current_effort)
+        };
 
         div()
             .id("popover-model-effort")
@@ -4159,37 +4379,30 @@ impl TermivexApp {
                             })
                     })),
             )
-            // Effort row (Low | Med | High | Max)
-            .child(
-                div()
-                    .px_3()
-                    .py_2p5()
-                    .border_t_1()
-                    .border_color(theme::c(LINE))
-                    .bg(theme::c(CHROME))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme::c(MUTED))
-                            .child("Effort"),
-                    )
-                    .child(
-                        div().flex().flex_row().items_center().gap_1().children(
-                            [
-                                AgentEffortLevel::Low,
-                                AgentEffortLevel::Medium,
-                                AgentEffortLevel::High,
-                                AgentEffortLevel::Max,
-                            ]
-                            .into_iter()
-                            .map(|lvl| {
-                                let active = lvl == current_effort;
+            // Effort row (shown only when the active harness/model supports thinking tiers)
+            .when(!supported_efforts.is_empty(), |d| {
+                d.child(
+                    div()
+                        .px_3()
+                        .py_2p5()
+                        .border_t_1()
+                        .border_color(theme::c(LINE))
+                        .bg(theme::c(CHROME))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme::c(MUTED))
+                                .child("Effort"),
+                        )
+                        .child(div().flex().flex_row().items_center().gap_1().children(
+                            supported_efforts.into_iter().map(|lvl| {
+                                let active = lvl == effective_effort;
                                 div()
                                     .id(SharedString::from(format!("effort-opt-{}", lvl.as_str())))
                                     .px_2()
@@ -4225,9 +4438,9 @@ impl TermivexApp {
                                     }))
                                     .child(lvl.short_label())
                             }),
-                        ),
-                    ),
-            )
+                        )),
+                )
+            })
             .into_any_element()
     }
 
@@ -5269,4 +5482,40 @@ fn format_compact_tokens(n: u64) -> String {
     } else {
         n.to_string()
     }
+}
+
+fn supported_efforts_for_selection(
+    harness_id: &str,
+    selected_model_id: &str,
+    catalog: &[HarnessModelOption],
+) -> Vec<AgentEffortLevel> {
+    let selected = if selected_model_id.is_empty() {
+        catalog.iter().find(|m| !m.id.is_empty() && m.is_default)
+    } else {
+        catalog.iter().find(|m| m.id == selected_model_id)
+    };
+    if let Some(opt) = selected
+        && !opt.effort_levels.is_empty()
+    {
+        return opt
+            .effort_levels
+            .iter()
+            .filter_map(|s| match s.to_ascii_lowercase().as_str() {
+                "low" => Some(AgentEffortLevel::Low),
+                "medium" | "med" => Some(AgentEffortLevel::Medium),
+                "high" => Some(AgentEffortLevel::High),
+                "max" | "xhigh" => Some(AgentEffortLevel::Max),
+                _ => None,
+            })
+            .collect();
+    }
+    if harness_id == "antigravity-cli" {
+        return Vec::new();
+    }
+    vec![
+        AgentEffortLevel::Low,
+        AgentEffortLevel::Medium,
+        AgentEffortLevel::High,
+        AgentEffortLevel::Max,
+    ]
 }

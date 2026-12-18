@@ -215,6 +215,7 @@ fn discover_line_models(
         return Vec::new();
     };
     let mut parsed = Vec::new();
+    let mut agy_raw: Vec<(String, String)> = Vec::new();
     for raw_line in stdout.lines() {
         let line = raw_line.trim();
         if line.is_empty()
@@ -230,13 +231,7 @@ fn discover_line_models(
             let id = parts.next().unwrap_or("").trim();
             let label = parts.next().unwrap_or(id).trim();
             if !id.is_empty() && !id.contains(' ') {
-                parsed.push(HarnessModelOption {
-                    id: id.to_string(),
-                    label: label.to_string(),
-                    description: id.to_string(),
-                    effort_levels: Vec::new(),
-                    is_default: false,
-                });
+                agy_raw.push((id.to_string(), label.to_string()));
             }
         } else if harness_id == "opencode" {
             if !line.contains(' ') && line.contains('/') {
@@ -262,11 +257,108 @@ fn discover_line_models(
                 });
             }
         }
-        if parsed.len() >= 80 {
+        if parsed.len() >= 80 || agy_raw.len() >= 80 {
             break;
         }
     }
+    if harness_id == "antigravity-cli" {
+        return dedupe_antigravity_models(agy_raw);
+    }
     parsed
+}
+
+const AGY_TIERS: &[(&str, &str, &str)] = &[
+    ("-low", " (Low)", "low"),
+    ("-medium", " (Medium)", "medium"),
+    ("-high", " (High)", "high"),
+    ("-xhigh", " (XHigh)", "max"),
+];
+
+/// Group tiered Antigravity CLI models (e.g. `gemini-4-hydrogen-low` / `-medium` / `-high` / `-xhigh`)
+/// into a single clean model entry whose thinking tier is controlled via `effort_levels`.
+pub fn dedupe_antigravity_models(raw: Vec<(String, String)>) -> Vec<HarnessModelOption> {
+    let mut order: Vec<String> = Vec::new();
+    let mut grouped: HashMap<String, (String, Vec<String>)> = HashMap::new();
+
+    for (id, label) in raw {
+        let matched = AGY_TIERS.iter().find_map(|&(id_sfx, lbl_sfx, effort)| {
+            let base_id = id.strip_suffix(id_sfx)?;
+            let base_lbl = label.strip_suffix(lbl_sfx).unwrap_or(&label);
+            Some((
+                base_id.to_string(),
+                base_lbl.to_string(),
+                effort.to_string(),
+            ))
+        });
+
+        match matched {
+            Some((base_id, base_lbl, effort)) => {
+                let entry = grouped.entry(base_id.clone()).or_insert_with(|| {
+                    order.push(base_id.clone());
+                    (base_lbl, Vec::new())
+                });
+                if !entry.1.contains(&effort) {
+                    entry.1.push(effort);
+                }
+            }
+            None => {
+                let id_key = id.clone();
+                grouped.entry(id_key).or_insert_with(|| {
+                    order.push(id);
+                    (label, Vec::new())
+                });
+            }
+        }
+    }
+
+    let canonical = ["low", "medium", "high", "max"];
+    order
+        .into_iter()
+        .filter_map(|id| {
+            let (label, mut tiers) = grouped.remove(&id)?;
+            tiers.sort_by_key(|t| canonical.iter().position(|c| c == t).unwrap_or(usize::MAX));
+            Some(HarnessModelOption {
+                description: id.clone(),
+                id,
+                label,
+                effort_levels: tiers,
+                is_default: false,
+            })
+        })
+        .collect()
+}
+
+/// Resolve a deduplicated Antigravity base model ID + chosen effort into the exact CLI tier ID.
+pub fn resolve_antigravity_model_id(
+    selected_id: &str,
+    effort: AgentEffortLevel,
+    catalog: &[HarnessModelOption],
+) -> String {
+    let Some(opt) = catalog.iter().find(|m| m.id == selected_id) else {
+        return selected_id.to_string();
+    };
+    if opt.effort_levels.is_empty() {
+        return selected_id.to_string();
+    }
+    let chosen = if opt.effort_levels.iter().any(|l| l == effort.as_str()) {
+        effort.as_str()
+    } else if opt.effort_levels.iter().any(|l| l == "high") {
+        "high"
+    } else if opt.effort_levels.iter().any(|l| l == "medium") {
+        "medium"
+    } else {
+        opt.effort_levels
+            .first()
+            .map(String::as_str)
+            .unwrap_or("high")
+    };
+    let suffix = match chosen {
+        "low" => "-low",
+        "medium" => "-medium",
+        "max" => "-xhigh",
+        _ => "-high",
+    };
+    format!("{selected_id}{suffix}")
 }
 
 pub fn parse_claude_models_response(stdout: &str) -> Vec<HarnessModelOption> {
@@ -574,6 +666,8 @@ pub struct AgentChatTurnRequest {
     pub cwd: Option<PathBuf>,
     pub extra_env: Vec<(String, String)>,
     pub system_context: Option<String>,
+    /// Per-turn live workspace & redacted terminal screen snapshot sent on every turn.
+    pub live_context: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1426,6 +1520,15 @@ fn is_image_path(path: &Path) -> bool {
     )
 }
 
+fn prepend_live_context(live_context: Option<&str>, prompt: String) -> String {
+    match live_context.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(ctx) => {
+            format!("<termivex_live_context>\n{ctx}\n</termivex_live_context>\n\n{prompt}")
+        }
+        None => prompt,
+    }
+}
+
 /// Build the exact CLI invocation for a single native-chat turn on any supported harness.
 pub fn build_turn_command(req: &AgentChatTurnRequest) -> AgentChatCommandSpec {
     // Append attached file paths cleanly into the user prompt for harnesses without dedicated -f flags
@@ -1437,16 +1540,17 @@ pub fn build_turn_command(req: &AgentChatTurnRequest) -> AgentChatCommandSpec {
         }
         prompt_with_files.push_str(&refs);
     }
+    let prompt_with_live = prepend_live_context(req.live_context.as_deref(), prompt_with_files);
 
     let effective_prompt = match (&req.system_context, &req.resume_session_id) {
         (Some(ctx), None) if !ctx.trim().is_empty() && req.harness_id != "claude-code" => {
             format!(
                 "[Termivex Context]\n{}\n\n[User Request]\n{}",
                 ctx.trim(),
-                prompt_with_files
+                prompt_with_live
             )
         }
-        _ => prompt_with_files.clone(),
+        _ => prompt_with_live.clone(),
     };
 
     let model = req
@@ -1502,7 +1606,7 @@ pub fn build_turn_command(req: &AgentChatTurnRequest) -> AgentChatCommandSpec {
             // Terminate option parsing so variadic flags (`--allowedTools`, `--mcp-config`)
             // never consume the user prompt as a flag value (and prompts starting with `-` work).
             args.push("--".into());
-            args.push(prompt_with_files);
+            args.push(prompt_with_live);
         }
         "codex" => {
             args.push("exec".into());
@@ -2161,6 +2265,7 @@ fn build_effective_structured_prompt(req: &AgentChatTurnRequest) -> String {
             prompt.push_str(&format!("- {}\n", p.display()));
         }
     }
+    let prompt = prepend_live_context(req.live_context.as_deref(), prompt);
     if req.resume_session_id.is_none()
         && let Some(ctx) = req.system_context.as_deref()
         && !ctx.trim().is_empty()
@@ -2599,6 +2704,7 @@ async fn run_pi_rpc_chat_turn(
             prompt_text.push_str(&format!("- {}\n", p.display()));
         }
     }
+    let prompt_text = prepend_live_context(req.live_context.as_deref(), prompt_text);
     // `get_state` reports the persisted `sessionId` so the next turn can `--session` resume it.
     let state_cmd = serde_json::json!({ "id": "tvx-state", "type": "get_state" });
     let _ = stdin.write_all(format!("{state_cmd}\n").as_bytes()).await;
@@ -3037,7 +3143,7 @@ async fn run_codex_app_server_chat_turn(
     let _ = stdin.flush().await;
 
     // Prompt: images go as `localImage` inputs, other attachments are listed in the text.
-    let mut prompt_text = req.prompt.clone();
+    let mut prompt_text = prepend_live_context(req.live_context.as_deref(), req.prompt.clone());
     let mut image_inputs = Vec::new();
     let mut other_files = Vec::new();
     for p in &req.attachments {
@@ -3930,6 +4036,7 @@ mod tests {
             cwd: None,
             extra_env: vec![],
             system_context: Some("Active host: prod-1".into()),
+            live_context: None,
         };
 
         let claude_ask = build_turn_command(&mk("claude-code", None, AgentPermissionMode::Ask));
@@ -4456,6 +4563,7 @@ mod tests {
             cwd: None,
             extra_env: vec![],
             system_context: None,
+            live_context: None,
         };
         let (args, prompt) =
             build_claude_stream_json_invocation(&req, Some(Path::new("/tmp/tvx-mcp.json")));
@@ -4481,6 +4589,102 @@ mod tests {
         assert!(
             args.windows(2)
                 .any(|w| w == ["--mcp-config", "/tmp/tvx-mcp.json"])
+        );
+    }
+
+    #[test]
+    fn live_context_is_prepended_on_both_fresh_and_resumed_turns() {
+        let req = AgentChatTurnRequest {
+            harness_id: "claude-code".into(),
+            binary_path: PathBuf::from("claude"),
+            prompt: "bisa lihat aku sedang buka apa?".into(),
+            resume_session_id: Some("sess-prev".into()),
+            model: None,
+            effort: AgentEffortLevel::Medium,
+            permission_mode: AgentPermissionMode::Ask,
+            attachments: vec![],
+            cwd: None,
+            extra_env: vec![],
+            system_context: Some("Static system context".into()),
+            live_context: Some("Active tab: Akiko (akiko@187.53.137.4:22)".into()),
+        };
+        let (_args, claude_prompt) = build_claude_stream_json_invocation(&req, None);
+        assert!(claude_prompt.contains("<termivex_live_context>"));
+        assert!(claude_prompt.contains("Active tab: Akiko"));
+        assert!(claude_prompt.ends_with("bisa lihat aku sedang buka apa?"));
+
+        let acp_prompt = build_effective_structured_prompt(&req);
+        assert!(acp_prompt.contains("<termivex_live_context>"));
+        assert!(acp_prompt.contains("Active tab: Akiko"));
+        assert!(!acp_prompt.contains("Static system context"));
+    }
+
+    #[test]
+    fn dedupes_antigravity_tiered_models_and_resolves_effort_ids() {
+        let raw = vec![
+            (
+                "gemini-4-hydrogen-high".into(),
+                "Gemini 4 Hydrogen (High)".into(),
+            ),
+            (
+                "gemini-4-hydrogen-xhigh".into(),
+                "Gemini 4 Hydrogen (XHigh)".into(),
+            ),
+            (
+                "gemini-4-hydrogen-medium".into(),
+                "Gemini 4 Hydrogen (Medium)".into(),
+            ),
+            (
+                "gemini-4-hydrogen-low".into(),
+                "Gemini 4 Hydrogen (Low)".into(),
+            ),
+            (
+                "gemini-4-carbon-medium".into(),
+                "Gemini 4 Carbon (Medium)".into(),
+            ),
+            ("gemini-4-carbon-low".into(), "Gemini 4 Carbon (Low)".into()),
+            (
+                "gemini-pro-orchestrator-neon".into(),
+                "Orchestrator (Neon)".into(),
+            ),
+        ];
+        let deduped = dedupe_antigravity_models(raw);
+        assert_eq!(deduped.len(), 3);
+        assert_eq!(deduped[0].id, "gemini-4-hydrogen");
+        assert_eq!(deduped[0].label, "Gemini 4 Hydrogen");
+        assert_eq!(
+            deduped[0].effort_levels,
+            vec!["low", "medium", "high", "max"]
+        );
+
+        assert_eq!(deduped[1].id, "gemini-4-carbon");
+        assert_eq!(deduped[1].effort_levels, vec!["low", "medium"]);
+
+        assert_eq!(deduped[2].id, "gemini-pro-orchestrator-neon");
+        assert_eq!(deduped[2].label, "Orchestrator (Neon)");
+        assert!(deduped[2].effort_levels.is_empty());
+
+        assert_eq!(
+            resolve_antigravity_model_id("gemini-4-hydrogen", AgentEffortLevel::Max, &deduped),
+            "gemini-4-hydrogen-xhigh"
+        );
+        assert_eq!(
+            resolve_antigravity_model_id("gemini-4-hydrogen", AgentEffortLevel::Medium, &deduped),
+            "gemini-4-hydrogen-medium"
+        );
+        // Model without Max falls back cleanly to a supported tier.
+        assert_eq!(
+            resolve_antigravity_model_id("gemini-4-carbon", AgentEffortLevel::Max, &deduped),
+            "gemini-4-carbon-medium"
+        );
+        // Single-tier model returns unchanged.
+        assert_eq!(
+            resolve_antigravity_model_id(
+                "gemini-pro-orchestrator-neon",
+                AgentEffortLevel::Low,
+                &deduped
+            ),
+            "gemini-pro-orchestrator-neon"
         );
     }
 }

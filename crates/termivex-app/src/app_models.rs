@@ -612,6 +612,7 @@ pub struct AgentDrawerState {
     pub active_harness_id: String,
     pub permission_mode: AgentPermissionMode,
     pub effort: AgentEffortLevel,
+    pub share_screen_context: bool,
     pub selected_models: std::collections::HashMap<String, String>,
     pub model_catalogs: std::collections::HashMap<String, Vec<HarnessModelOption>>,
     pub model_loading: HashSet<String>,

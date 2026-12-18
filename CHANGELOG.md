@@ -2,6 +2,20 @@
 
 All notable changes to **Termivex** will be documented in this file.
 
+## [0.3.10] - 2026-12-18
+
+Live workspace & terminal screen awareness for AI agents, unified Agent titlebar switcher, and clean Antigravity model + effort selection.
+
+### Added & Changed
+- **Live Workspace & Redacted Terminal Screen Context (`termivex-core`, `termivex-app`)**:
+  - Added per-turn `live_context` across all AI harnesses (`claude-code`, `codex`, `opencode`, `pi`, `omp`, `antigravity-cli`), automatically sharing the active tab, open tabs, CWD, split panes, open side panels (`Files` / `Docker`), live server metrics, active Vault page, and the last 60 non-empty lines of the focused terminal screen on every turn (fresh and resumed).
+  - Screen contents pass through `redact_secrets()` before leaving Termivex and honor Zero-Trust host policies (Vault hosts with `agent_access = None` keep screen output hidden).
+  - Added a clickable **`Screen On / Screen Off / Screen Locked`** toggle pill in the chat composer footer strip.
+- **Unified `[ Agent | Columns ]` Segmented Pill (`termivex-app`)**:
+  - Combined the previously separate `Agents Mode` and right-sidebar icon buttons into a single recessed segmented control with clear tooltips and high-contrast solid terracotta active states for either Docked Sidebar (`Ctrl+Shift+A`) or Full-Screen Agents Mode.
+- **Deduplicated Antigravity CLI Models & Context-Aware `Effort` Bar (`termivex-core`, `termivex-app`)**:
+  - Grouped tiered Antigravity models (`Gemini 4 Hydrogen`, `Gemini 4 Carbon`, `Gemini 4 Neon`, `Claude Opus 5.5`, `Claude Sonnet 5.5`) into single clean model rows controlled by the `Effort` bar, resolving `(model, effort)` back to the exact CLI tier ID on send and hiding the `Effort` bar for single-tier models like `Orchestrator (Neon)`.
+
 ## [0.3.9] - 2026-12-18
 
 Native rounded client-side window polish matching OS desktop aesthetics.

@@ -576,6 +576,7 @@ impl TermivexApp {
                 active_harness_id: saved_default_harness,
                 permission_mode: saved_default_permission,
                 effort: AgentEffortLevel::High,
+                share_screen_context: true,
                 selected_models: HashMap::new(),
                 model_catalogs: HashMap::new(),
                 model_loading: HashSet::new(),
@@ -5221,96 +5222,89 @@ impl Render for TermivexApp {
                             )
                             .child({
                                 let fs_active = self.agent_drawer.full_screen;
-                                div()
-                                    .id("top-toggle-agents-fullscreen")
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap_1p5()
-                                    .h(px(28.))
-                                    .px_2p5()
-                                    .rounded_lg()
-                                    .border_1()
-                                    .border_color(if fs_active {
-                                        theme::hsla(theme::ACCENT).opacity(0.6)
-                                    } else {
-                                        theme::hsla(theme::LINE)
-                                    })
-                                    .bg(if fs_active {
-                                        theme::hsla(theme::ACCENT).opacity(0.16)
-                                    } else {
-                                        theme::hsla(theme::SURFACE)
-                                    })
-                                    .cursor_pointer()
-                                    .text_xs()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(if fs_active {
-                                        theme::c(theme::FG)
-                                    } else {
-                                        theme::c(theme::SOFT)
-                                    })
-                                    .hover(|d| {
-                                        d.bg(theme::c(theme::RAISED))
-                                            .text_color(theme::c(theme::FG))
-                                    })
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        if this.agent_drawer.full_screen {
-                                            this.agent_drawer.full_screen = false;
-                                            cx.notify();
-                                        } else {
-                                            this.open_agents_fullscreen_mode(cx);
-                                        }
-                                    }))
-                                    .child(theme::icon(
-                                        IconName::Bot,
-                                        13.0,
-                                        if fs_active {
-                                            theme::ACCENT_SOFT
-                                        } else {
-                                            theme::SOFT
-                                        },
-                                    ))
-                                    .child("Agents Mode")
-                            })
-                            .child({
-                                let drawer_open =
-                                    self.agent_drawer.open && !self.agent_drawer.full_screen;
+                                let drawer_open = self.agent_drawer.open && !fs_active;
                                 let any_streaming =
                                     self.agent_drawer.threads.iter().any(|t| t.streaming);
                                 div()
-                                    .id("top-toggle-agent-drawer")
                                     .relative()
-                                    .w(px(28.))
-                                    .h(px(28.))
-                                    .rounded_md()
                                     .flex()
+                                    .flex_row()
                                     .items_center()
-                                    .justify_center()
-                                    .cursor_pointer()
-                                    .bg(if drawer_open {
-                                        theme::hsla(theme::RAISED)
+                                    .h(px(28.))
+                                    .p(px(2.))
+                                    .gap(px(2.))
+                                    .rounded_lg()
+                                    .border_1()
+                                    .border_color(if fs_active || drawer_open {
+                                        theme::hsla(theme::ACCENT).opacity(0.45)
                                     } else {
-                                        theme::hsla(theme::CHROME).opacity(0.0)
+                                        theme::c(theme::LINE).into()
                                     })
-                                    .hover(|d| d.bg(theme::c(theme::RAISED)))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.toggle_agent_drawer(cx);
-                                    }))
-                                    .child(theme::icon(
-                                        if drawer_open {
-                                            IconName::PanelRight
-                                        } else {
-                                            IconName::PanelRightOpen
-                                        },
-                                        16.0,
-                                        if drawer_open { theme::FG } else { theme::MUTED },
-                                    ))
+                                    .bg(theme::c(theme::CHROME))
+                                    .child(
+                                        Button::new("top-toggle-agent-drawer")
+                                            .with_variant(if drawer_open {
+                                                gpui_kit::component::button::ButtonVariant::Primary
+                                            } else {
+                                                gpui_kit::component::button::ButtonVariant::Ghost
+                                            })
+                                            .hd_compact()
+                                            .h(px(22.))
+                                            .px_2()
+                                            .rounded_md()
+                                            .icon(Icon::new(IconName::Bot))
+                                            .label("Agent")
+                                            .tooltip(if fs_active {
+                                                "Dock AI Agent as Right Sidebar (Ctrl+Shift+A)"
+                                            } else if drawer_open {
+                                                "Hide AI Agent Sidebar (Ctrl+Shift+A)"
+                                            } else {
+                                                "Show AI Agent Sidebar (Ctrl+Shift+A)"
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                if this.agent_drawer.full_screen {
+                                                    this.agent_drawer.full_screen = false;
+                                                    this.agent_drawer.open = true;
+                                                    this.schedule_chat_scroll_to_bottom(cx);
+                                                    cx.notify();
+                                                } else {
+                                                    this.toggle_agent_drawer(cx);
+                                                }
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("top-toggle-agents-fullscreen")
+                                            .with_variant(if fs_active {
+                                                gpui_kit::component::button::ButtonVariant::Primary
+                                            } else {
+                                                gpui_kit::component::button::ButtonVariant::Ghost
+                                            })
+                                            .hd_compact()
+                                            .w(px(26.))
+                                            .h(px(22.))
+                                            .px_0()
+                                            .rounded_md()
+                                            .icon(Icon::new(IconName::Columns2))
+                                            .tooltip(if fs_active {
+                                                "Exit Full-Screen Agents Mode"
+                                            } else {
+                                                "Open Full-Screen Agents Mode (threads + chat)"
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                if this.agent_drawer.full_screen {
+                                                    this.agent_drawer.full_screen = false;
+                                                    cx.notify();
+                                                } else {
+                                                    this.open_agents_fullscreen_mode(cx);
+                                                }
+                                            })),
+                                    )
                                     .when(any_streaming, |d| {
                                         d.child(
                                             div()
                                                 .absolute()
-                                                .top(px(3.))
-                                                .right(px(3.))
+                                                .top(px(2.))
+                                                .left(px(2.))
                                                 .w(px(6.))
                                                 .h(px(6.))
                                                 .rounded_full()

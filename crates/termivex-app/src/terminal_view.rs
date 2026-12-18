@@ -245,6 +245,10 @@ impl TerminalView {
         self.focus_handle.focus(window, cx);
     }
 
+    pub fn visible_text(&self) -> Option<String> {
+        self.emulator.lock().ok().map(|emu| emu.visible_text())
+    }
+
     pub fn current_grid_size(&self) -> (u16, u16) {
         let (cols, rows) = self.last_bounds_cells;
         ((cols as u16).max(20), (rows as u16).max(10))
