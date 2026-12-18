@@ -1,13 +1,13 @@
 use crate::TermivexApp;
 use crate::app_models::{ActiveModal, GroupFormModal, HostFormModal, NavSection};
 use crate::theme::{
-    self, ACCENT, ACCENT_SOFT, CHROME, FAINT, FG, HdButtonExt as _, INFO_SOFT, LINE, MUTED, RAISED,
-    SURFACE,
+    self, ACCENT, ACCENT_SOFT, CHROME, FAINT, FG, HdButtonExt as _, INFO_SOFT, LINE, LINE_STRONG,
+    MUTED, RAISED, SURFACE,
 };
 use gpui_kit::assets::IconName;
+use gpui_kit::component::Icon;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::InputState;
-use gpui_kit::component::{Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use termivex_core::db::HostSummary;
@@ -305,8 +305,8 @@ impl TermivexApp {
                             .gap_2()
                             .child(
                                 Button::new("quick-local-shell-btn")
-                                    .secondary()
-                                    .small()
+                                    .hd()
+                                    .hd_surface()
                                     .icon(Icon::new(IconName::Terminal))
                                     .label("Local Shell")
                                     .on_click(cx.listener(|this, _, window, cx| {
@@ -315,8 +315,8 @@ impl TermivexApp {
                             )
                             .child(
                                 Button::new("import-clients-btn")
-                                    .secondary()
-                                    .small()
+                                    .hd()
+                                    .hd_surface()
                                     .icon(Icon::new(IconName::Download))
                                     .label("Import Hosts")
                                     .on_click(cx.listener(|this, _, _, cx| {
@@ -325,8 +325,8 @@ impl TermivexApp {
                             )
                             .child(
                                 Button::new("new-group-btn")
-                                    .ghost()
-                                    .small()
+                                    .hd()
+                                    .hd_outline()
                                     .icon(Icon::new(IconName::Plus))
                                     .label("Group")
                                     .on_click(cx.listener(|this, _, window, cx| {
@@ -336,7 +336,7 @@ impl TermivexApp {
                             .child(
                                 Button::new("new-host-btn")
                                     .primary()
-                                    .small()
+                                    .hd()
                                     .icon(Icon::new(IconName::Plus))
                                     .label("New Host")
                                     .on_click(cx.listener(|this, _, window, cx| {
@@ -368,7 +368,7 @@ impl TermivexApp {
                         d.child(
                             Button::new("omnibar-ssh-go")
                                 .primary()
-                                .small()
+                                .hd()
                                 .label("Quick Connect")
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.handle_omnibar_quick_connect(window, cx);
@@ -592,7 +592,7 @@ impl TermivexApp {
                                 .child(
                                     Button::new("empty-add-host")
                                         .primary()
-                                        .small()
+                                        .hd()
                                         .icon(Icon::new(IconName::Plus))
                                         .label("Add SSH Host")
                                         .on_click(cx.listener(|this, _, window, cx| {
@@ -601,8 +601,8 @@ impl TermivexApp {
                                 )
                                 .child(
                                     Button::new("empty-local-shell")
-                                        .secondary()
-                                        .small()
+                                        .hd()
+                                        .hd_surface()
                                         .icon(Icon::new(IconName::Terminal))
                                         .label("Local Terminal")
                                         .on_click(cx.listener(|this, _, window, cx| {
@@ -714,14 +714,16 @@ impl TermivexApp {
                                                                         .gap_3()
                                                                         .child(
                                                                             div()
-                                                                                .w(px(34.))
-                                                                                .h(px(34.))
+                                                                                 .w(px(36.))
+                                                                                .h(px(36.))
                                                                                 .flex_shrink_0()
                                                                                 .rounded_lg()
                                                                                 .bg(theme::c(CHROME))
                                                                                 .border_1()
                                                                                 .border_color(
-                                                                                    theme::c(LINE),
+                                                                                    theme::c(
+                                                                                        LINE_STRONG,
+                                                                                    ),
                                                                                 )
                                                                                 .flex()
                                                                                 .items_center()
@@ -805,7 +807,8 @@ impl TermivexApp {
                                                                                 ),
                                                                             )
                                                                             .ghost()
-                                                                            .xsmall()
+                                                                            .hd_icon()
+                                                                            .tooltip("Open SFTP")
                                                                             .icon(Icon::new(
                                                                                 IconName::ArrowLeftRight,
                                                                             ))
@@ -842,6 +845,7 @@ impl TermivexApp {
                                                                             )
                                                                             .ghost()
                                                                             .hd_icon()
+                                                                            .tooltip("Edit Host")
                                                                             .icon(Icon::new(
                                                                                 IconName::Pencil,
                                                                             ))
@@ -872,6 +876,7 @@ impl TermivexApp {
                                                                             )
                                                                             .ghost()
                                                                             .hd_icon()
+                                                                            .tooltip("Delete Host")
                                                                             .icon(Icon::new(
                                                                                 IconName::Trash,
                                                                             ))

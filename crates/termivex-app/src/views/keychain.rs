@@ -5,9 +5,9 @@ use crate::theme::{
     SOFT, SURFACE,
 };
 use gpui_kit::assets::IconName;
+use gpui_kit::component::Icon;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{InputState, TextareaState};
-use gpui_kit::component::{Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use termivex_core::clipboard_manager::write_clipboard_text;
@@ -96,8 +96,8 @@ impl TermivexApp {
                             .when(!self.ssh_keys.is_empty(), |d| {
                                 d.child(
                                     Button::new("backup-all-keys")
-                                        .ghost()
-                                        .small()
+                                        .hd()
+                                        .hd_outline()
                                         .icon(Icon::new(IconName::Upload))
                                         .label("Backup All")
                                         .on_click(cx.listener(|this, _, window, cx| {
@@ -107,8 +107,8 @@ impl TermivexApp {
                             })
                             .child(
                                 Button::new("import-key-btn")
-                                    .secondary()
-                                    .small()
+                                    .hd()
+                                    .hd_surface()
                                     .icon(Icon::new(IconName::Download))
                                     .label("Import PEM")
                                     .on_click(cx.listener(|this, _, window, cx| {
@@ -118,7 +118,7 @@ impl TermivexApp {
                             .child(
                                 Button::new("gen-key-btn")
                                     .primary()
-                                    .small()
+                                    .hd()
                                     .icon(Icon::new(IconName::Plus))
                                     .label("Generate Key")
                                     .on_click(cx.listener(|this, _, window, cx| {

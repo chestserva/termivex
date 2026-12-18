@@ -825,8 +825,9 @@ impl TermivexApp {
                             .when(is_connected, |d| {
                                 d.child(
                                     Button::new("sftp-reconnect-btn")
-                                        .secondary()
-                                        .small()
+                                        .hd_surface()
+                                        .hd_icon()
+                                        .tooltip("Reconnect SFTP")
                                         .icon(Icon::new(IconName::RefreshCw))
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.connect_sftp_selected(cx);
@@ -834,8 +835,8 @@ impl TermivexApp {
                                 )
                                 .child(
                                     Button::new("sftp-disconnect-btn")
-                                        .ghost()
-                                        .small()
+                                        .hd_outline()
+                                        .hd_compact()
                                         .icon(Icon::new(IconName::X))
                                         .label("Disconnect")
                                         .on_click(cx.listener(|this, _, _, cx| {

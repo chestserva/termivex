@@ -7,7 +7,7 @@ use crate::theme::{
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::input::{InputState, TextareaState};
-use gpui_kit::component::{Disableable as _, Icon, Sizable as _};
+use gpui_kit::component::{Disableable as _, Icon};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::collections::{HashMap, HashSet};
@@ -319,7 +319,7 @@ impl TermivexApp {
                                         } else {
                                             ButtonVariant::Ghost
                                         })
-                                        .small()
+                                        .hd_compact()
                                         .w_full()
                                         .icon(Icon::new(IconName::Terminal))
                                         .label("Active Terminal")
@@ -342,7 +342,7 @@ impl TermivexApp {
                                         } else {
                                             ButtonVariant::Ghost
                                         })
-                                        .small()
+                                        .hd_compact()
                                         .w_full()
                                         .icon(Icon::new(IconName::Server))
                                         .label("Multi-Host Exec")
@@ -882,7 +882,7 @@ impl TermivexApp {
                             div().mt_2().child(
                                 Button::new("empty-new-snippet")
                                     .primary()
-                                    .small()
+                                    .hd()
                                     .icon(Icon::new(IconName::Plus))
                                     .label("New Snippet")
                                     .on_click(cx.listener(|this, _, window, cx| {

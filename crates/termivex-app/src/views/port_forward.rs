@@ -4,9 +4,9 @@ use crate::theme::{
     self, ACCENT_SOFT, CHROME, DANGER_SOFT, FG, HdButtonExt as _, LINE, MUTED, OK, SOFT, SURFACE,
 };
 use gpui_kit::assets::IconName;
+use gpui_kit::component::Icon;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::InputState;
-use gpui_kit::component::{Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -100,7 +100,7 @@ impl TermivexApp {
                     .child(
                         Button::new("new-pf-btn")
                             .primary()
-                            .small()
+                            .hd()
                             .icon(Icon::new(IconName::Plus))
                             .label("New Tunnel Rule")
                             .on_click(cx.listener(|this, _, window, cx| {
@@ -128,7 +128,7 @@ impl TermivexApp {
                                 div().mt_2().child(
                                     Button::new("empty-new-pf")
                                         .primary()
-                                        .small()
+                                        .hd()
                                         .icon(Icon::new(IconName::Plus))
                                         .label("New Tunnel Rule")
                                         .on_click(cx.listener(|this, _, window, cx| {

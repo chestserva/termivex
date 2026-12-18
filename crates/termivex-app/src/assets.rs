@@ -5,7 +5,7 @@ use gpui_kit::assets::AllAssets;
 use gpui_kit::{AssetSource, Result, SharedString};
 use std::borrow::Cow;
 
-const LOGO_PNG_64: &[u8] = include_bytes!("../../../assets/icons/64x64.png");
+const LOGO_PNG_128: &[u8] = include_bytes!("../../../assets/icons/128x128.png");
 
 const AGENT_CLAUDE_PNG: &[u8] = include_bytes!("../../../assets/agents/claude-code.png");
 const AGENT_CODEX_PNG: &[u8] = include_bytes!("../../../assets/agents/codex.png");
@@ -20,7 +20,7 @@ pub struct TermivexAssets;
 impl AssetSource for TermivexAssets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
         let embedded = match path {
-            "termivex/logo.png" => Some(LOGO_PNG_64),
+            "termivex/logo.png" => Some(LOGO_PNG_128),
             "agents/claude-code.png" => Some(AGENT_CLAUDE_PNG),
             "agents/codex.png" => Some(AGENT_CODEX_PNG),
             "agents/opencode.png" => Some(AGENT_OPENCODE_PNG),

@@ -3461,6 +3461,7 @@ impl TermivexApp {
                         };
                         div()
                             .id(SharedString::from(format!("nav-{label}")))
+                            .relative()
                             .flex()
                             .flex_row()
                             .items_center()
@@ -3470,14 +3471,14 @@ impl TermivexApp {
                             .rounded_lg()
                             .border_1()
                             .border_color(if is_active {
-                                theme::c(theme::LINE)
+                                theme::c(theme::LINE_STRONG)
                             } else {
                                 theme::c(theme::CHROME)
                             })
                             .cursor_pointer()
                             .text_sm()
                             .font_weight(if is_active {
-                                FontWeight::MEDIUM
+                                FontWeight::SEMIBOLD
                             } else {
                                 FontWeight::NORMAL
                             })
@@ -3506,6 +3507,17 @@ impl TermivexApp {
                                 }
                                 cx.notify();
                             }))
+                            .when(is_active, |d| {
+                                d.child(
+                                    div()
+                                        .absolute()
+                                        .left(px(0.))
+                                        .w(px(3.))
+                                        .h(px(16.))
+                                        .rounded_r_full()
+                                        .bg(theme::c(theme::ACCENT)),
+                                )
+                            })
                             .child(
                                 div()
                                     .flex()
@@ -4507,6 +4519,13 @@ impl TermivexApp {
                                         );
                                     })),
                             )
+                            .child(
+                                div()
+                                    .w(px(1.))
+                                    .h(px(16.))
+                                    .mx_0p5()
+                                    .bg(theme::c(theme::LINE)),
+                            )
                             .when(pane_count >= 2, |d| {
                                 d.child(
                                     Button::new(SharedString::from(format!(
@@ -4605,6 +4624,13 @@ impl TermivexApp {
                                         })),
                                 )
                             })
+                            .child(
+                                div()
+                                    .w(px(1.))
+                                    .h(px(16.))
+                                    .mx_0p5()
+                                    .bg(theme::c(theme::LINE)),
+                            )
                             .when(is_ssh_pane, |d| {
                                 d.child(
                                     Button::new(SharedString::from(format!(
@@ -4780,6 +4806,27 @@ impl TermivexApp {
                             let cpu_col = snap.cpu_pct.map(pct_color).unwrap_or(theme::MUTED);
                             let mem_col = pct_color(snap.mem_pct);
                             let disk_col = pct_color(snap.disk_pct);
+                            let cpu_fill_w = snap
+                                .cpu_pct
+                                .map(|p| (p.clamp(0.0, 100.0) / 100.0) * 26.0)
+                                .unwrap_or(0.0);
+                            let mem_fill_w = (snap.mem_pct.clamp(0.0, 100.0) / 100.0) * 26.0;
+                            let disk_fill_w = (snap.disk_pct.clamp(0.0, 100.0) / 100.0) * 26.0;
+                            let mini_bar = |fill_w: f32, col: u32| {
+                                div()
+                                    .w(px(26.))
+                                    .h(px(4.))
+                                    .rounded_full()
+                                    .bg(theme::c(theme::SURFACE))
+                                    .overflow_hidden()
+                                    .child(
+                                        div()
+                                            .w(px(fill_w.max(2.0)))
+                                            .h_full()
+                                            .rounded_full()
+                                            .bg(theme::c(col)),
+                                    )
+                            };
                             div()
                                 .flex()
                                 .flex_row()
@@ -4793,10 +4840,11 @@ impl TermivexApp {
                                         .flex()
                                         .flex_row()
                                         .items_center()
-                                        .gap_1()
+                                        .gap_1p5()
                                         .child(
                                             div().text_color(theme::c(theme::FAINT)).child("CPU"),
                                         )
+                                        .child(mini_bar(cpu_fill_w, cpu_col))
                                         .child(
                                             div()
                                                 .font_weight(FontWeight::SEMIBOLD)
@@ -4809,10 +4857,11 @@ impl TermivexApp {
                                         .flex()
                                         .flex_row()
                                         .items_center()
-                                        .gap_1()
+                                        .gap_1p5()
                                         .child(
                                             div().text_color(theme::c(theme::FAINT)).child("RAM"),
                                         )
+                                        .child(mini_bar(mem_fill_w, mem_col))
                                         .child(div().text_color(theme::c(mem_col)).child(format!(
                                             "{}/{} ({:.0}%)",
                                             format_bytes_compact(snap.mem_used_bytes),
@@ -4825,12 +4874,11 @@ impl TermivexApp {
                                         .flex()
                                         .flex_row()
                                         .items_center()
-                                        .gap_1()
+                                        .gap_1p5()
                                         .child(
-                                            div()
-                                                .text_color(theme::c(theme::FAINT))
-                                                .child("DISK /"),
+                                            div().text_color(theme::c(theme::FAINT)).child("DISK"),
                                         )
+                                        .child(mini_bar(disk_fill_w, disk_col))
                                         .child(div().text_color(theme::c(disk_col)).child(
                                             format!(
                                                 "{}/{} ({:.0}%)",

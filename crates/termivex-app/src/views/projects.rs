@@ -2,9 +2,9 @@ use crate::TermivexApp;
 use crate::app_models::{ActiveModal, ProjectFormModal};
 use crate::theme::{self, ACCENT, CHROME, FG, HdButtonExt as _, LINE, MUTED, SOFT, SURFACE};
 use gpui_kit::assets::IconName;
+use gpui_kit::component::Icon;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::InputState;
-use gpui_kit::component::{Icon, Sizable as _};
 use gpui_kit::*;
 use termivex_core::db::ProjectRecord;
 
@@ -74,7 +74,7 @@ impl TermivexApp {
                     .child(
                         Button::new("new-project-btn")
                             .primary()
-                            .small()
+                            .hd()
                             .icon(Icon::new(IconName::Plus))
                             .label("New Project")
                             .on_click(cx.listener(|this, _, window, cx| {
@@ -98,7 +98,7 @@ impl TermivexApp {
                             div().mt_2().child(
                                 Button::new("empty-new-project")
                                     .primary()
-                                    .small()
+                                    .hd()
                                     .icon(Icon::new(IconName::Plus))
                                     .label("New Project")
                                     .on_click(cx.listener(|this, _, window, cx| {

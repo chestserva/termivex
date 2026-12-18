@@ -2,6 +2,19 @@
 
 All notable changes to **Termivex** will be documented in this file.
 
+## [0.3.11] - 2026-12-19
+
+New **Tunnel Hex Core** brand icon, HD desktop UI polish, and updated README with an interactive 1:1 live-data demo GIF.
+
+### Added & Changed
+- **New Brand Icon (`Tunnel Hex Core`)**:
+  - Replaced all app icons (`assets/icons/icon.png`, `32/64/128/256/512.png`, `icon.ico`) with the new brushed-titanium hexagonal tunnel & terracotta `>_` emblem on a clean transparent superellipse silhouette, and upgraded the embedded in-app titlebar logo to `128x128` for crisp HiDPI rendering.
+- **HD UI Polish Across Vault, Terminal & AI Chat (`termivex-app`)**:
+  - Standardized page header CTAs to `.hd()` (`32px`) and toolbar controls to `.hd_compact()` / `.hd_icon()` across Hosts, Projects, Keychain, Port Forwarding, Snippets, and SFTP.
+  - Added a 3px terracotta left accent indicator on active sidebar navigation items, vertical group dividers in the terminal workspace action bar, mini progress gauges (`CPU`, `RAM`, `DISK`) in the Linux Server Status Bar, subtle elevation/border polish on Host cards and the AI composer card, and crisp vector attachment badges in chat bubbles.
+- **README & GitHub Repo Showcase (`README.md`, `assets/demo.gif`)**:
+  - Replaced the outdated `v0.3.1` static `social-preview.png` with a lightweight 1:1 (`760x760`, 233 KB) animated demo GIF (`assets/demo.gif`) showcasing Vault hosts, native SSH terminal telemetry, and Claude Code live screen context + interactive approval cards, and updated feature docs to match `v0.3.11`.
+
 ## [0.3.10] - 2026-12-18
 
 Live workspace & terminal screen awareness for AI agents, unified Agent titlebar switcher, and clean Antigravity model + effort selection.
